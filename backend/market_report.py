@@ -1125,26 +1125,72 @@ class MarketReportEngine:
         return out
 
     # ---------- 报表: 次日重点关注 ----------
-    def build_focus(self, now: Optional[datetime] = None) -> Dict[str, Any]:
+    def build_focus(self, target_date: Optional[str] = None, now: Optional[datetime] = None) -> Dict[str, Any]:
         cal = self.resolve_dates(now)
-        return self._cached_singleflight(f"focus:{cal['base']}:{cal['focus']}", 600, lambda: self._build_focus(cal))
+        if not target_date or target_date == cal["base"]:
+            return self._cached_singleflight(f"focus:{cal['base']}:{cal['focus']}", 600, lambda: self._build_focus(cal))
 
-    def _build_focus(self, cal: Dict[str, Any]) -> Dict[str, Any]:
+        datetime.strptime(target_date, "%Y-%m-%d")
+        if target_date > cal["base"]:
+            return self._cached_singleflight(f"focus:{cal['base']}:{cal['focus']}", 600, lambda: self._build_focus(cal))
+
+        def _load_replay() -> Dict[str, Any]:
+            disk = self._disk_load(f"focus_{target_date}.json")
+            if isinstance(disk, dict) and disk.get("base_date") == target_date:
+                rep = dict(disk)
+                rep["is_replay"] = True
+                rep["replay_source"] = "archive"
+                return rep
+
+            trading_dates = cal.get("trading_dates") or []
+            after = [x for x in trading_dates if x > target_date]
+            if after:
+                focus_day = after[0]
+            else:
+                d_obj = datetime.strptime(target_date, "%Y-%m-%d").date() + timedelta(days=1)
+                while d_obj.weekday() >= 5:
+                    d_obj += timedelta(days=1)
+                focus_day = d_obj.isoformat()
+            replay_cal = {
+                "base": target_date,
+                "focus": focus_day,
+                "focus_word": "下一交易日",
+                "today": target_date,
+            }
+            rep = self._build_focus(replay_cal, is_replay=True)
+            rep["is_replay"] = True
+            rep["replay_source"] = "reconstructed"
+            return rep
+
+        return self._cached_singleflight(f"focus_replay:{target_date}", 1800, _load_replay)
+
+    def _build_focus(self, cal: Dict[str, Any], is_replay: bool = False) -> Dict[str, Any]:
         t0 = time.time()
         d = cal["base"]
         review = self.build_review(d)
         sw = review["sw"]["rows"]
-        glb = self.global_quotes()
-        news = review.get("news") or self.news_highlights()
-
-        tone = self._global_tone(glb, news)
+        if is_replay:
+            glb: List[Dict[str, Any]] = []
+            news: Dict[str, Any] = {"global": [], "policy": []}
+            tone = {
+                "label": "未存档",
+                "score": 0.0,
+                "lines": [f"历史交易日 {d} 未留存外围即时报价与新闻快照，已严格隔离今日外围行情以免前视泄漏。"],
+            }
+        else:
+            glb = self.global_quotes()
+            news = review.get("news") or self.news_highlights()
+            tone = self._global_tone(glb, news)
         im = {i["symbol"]: i for i in review["indices"]}
         sh = im.get("sh000001", {})
 
         levels = {}
         if self.index_engine is not None:
             try:
-                res = self.index_engine.analyze_index_macro("sh000001", scale="240") or {}
+                if is_replay:
+                    res = self.index_engine.analyze_index_macro("sh000001", scale="240", asof_date=d) or {}
+                else:
+                    res = self.index_engine.analyze_index_macro("sh000001", scale="240") or {}
                 cl = res.get("clustered_levels") or {}
                 sup, resist = cl.get("supports") or [], cl.get("resistances") or []
                 levels = {"s1": sup[0]["center_price"] if sup else None, "s2": sup[1]["center_price"] if len(sup) > 1 else None,

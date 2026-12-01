@@ -63,7 +63,7 @@ async def lifespan(_app: FastAPI):
 
 app = FastAPI(
     title="A股规则筛选技术指标与多维支撑压力位量化分析系统",
-    version="4.0.0",
+    version="4.1.0",
     lifespan=lifespan,
 )
 
@@ -87,7 +87,14 @@ if os.path.exists(FRONTEND_DIR):
 
     @app.get("/")
     def serve_index():
-        return FileResponse(os.path.join(FRONTEND_DIR, "index.html"))
+        return FileResponse(
+            os.path.join(FRONTEND_DIR, "index.html"),
+            headers={
+                "Cache-Control": "no-cache, no-store, must-revalidate",
+                "Pragma": "no-cache",
+                "Expires": "0",
+            },
+        )
 
 
 if __name__ == "__main__":

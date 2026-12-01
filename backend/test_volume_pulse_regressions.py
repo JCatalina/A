@@ -227,6 +227,37 @@ class VolumePulseTests(unittest.TestCase):
         self.assertTrue(out_stale["stale"])
         self.assertEqual(out_stale["indices"]["sh000852"]["status"], "ok")
 
+    def test_volume_pulse_archive_and_historical_replay(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmpdir:
+            eng = VolumePulseEngine(cache_dir=tmpdir)
+            days = [f"2026-11-{d:02d}" for d in range(18, 28)]
+            all_bars = []
+            for d in days:
+                all_bars.extend(_make_full_day(d, base_price=3200.0))
+            eng.fetch_5m_kline = lambda sym, datalen=360: (list(all_bars), "qq_mkline")
+
+            # 1. 截断到历史日期 2026-11-24（排除未来日期 25~27）
+            replay = eng.build(target_date="2026-11-24")
+            self.assertTrue(replay["is_replay"])
+            self.assertEqual(replay["trade_date"], "2026-11-24")
+            self.assertEqual(replay["indices"]["sh000001"]["trade_date"], "2026-11-24")
+            self.assertEqual(replay["indices"]["sh000852"]["status"], "ok")
+            self.assertIsNone(eng._cache)  # 不污染实时缓存
+
+            # 2. 收盘存档 + 读取已存档历史日
+            snap = eng.archive_daily_snapshot(force=True)
+            self.assertIsNotNone(snap)
+            self.assertIn("2026-11-27", eng.archived_pulse_dates())
+            archived_replay = eng.build(target_date="2026-11-27")
+            self.assertTrue(archived_replay["is_replay"])
+            self.assertTrue(archived_replay["archived"])
+
+            # 3. 超出 5m 窗口且无存档的历史日返回诚实 nodata
+            oob = eng.build(target_date="2026-10-01")
+            self.assertTrue(oob["is_replay"])
+            self.assertEqual(oob["indices"]["sh000001"]["status"], "nodata")
+
 
 if __name__ == "__main__":
     unittest.main()

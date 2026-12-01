@@ -14,8 +14,11 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import math
+import os
+import re
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -659,15 +662,60 @@ def summarize_cross_indices(indices_map: Dict[str, Dict[str, Any]]) -> Dict[str,
 
 
 class VolumePulseEngine:
-    """五指数 5 分钟去 U 型量价脉搏引擎（并发拉取 + 短/长双层 TTL 缓存 + 陈旧缓存兜底）"""
+    """五指数 5 分钟去 U 型量价脉搏引擎（并发拉取 + 短/长双层 TTL 缓存 + 陈旧缓存兜底 + 盘后存档与历史回放）"""
 
-    def __init__(self, timeout: float = 8.0):
+    def __init__(self, timeout: float = 8.0, cache_dir: Optional[str] = None):
         self.timeout = timeout
+        self.cache_dir = cache_dir or os.path.join(
+            os.path.dirname(os.path.abspath(__file__)), "cache", "intraday"
+        )
         self._tls = threading.local()
         self._lock = threading.RLock()
         self._cache: Optional[Dict[str, Any]] = None
         self._cache_ts: float = 0.0
         self._stale_cache: Optional[Dict[str, Any]] = None
+        self._replay_cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
+
+    def _pulse_disk_path(self, trade_date: str) -> str:
+        return os.path.join(self.cache_dir, f"volume_pulse_{trade_date}.json")
+
+    def archived_pulse_dates(self) -> List[str]:
+        """扫描本地已落盘的量价脉搏收盘快照日期，降序排列。"""
+        dates: List[str] = []
+        if not os.path.isdir(self.cache_dir):
+            return dates
+        pat = re.compile(r"^volume_pulse_(\d{4}-\d{2}-\d{2})\.json$")
+        try:
+            for name in os.listdir(self.cache_dir):
+                m = pat.match(name)
+                if m:
+                    dates.append(m.group(1))
+        except Exception:
+            pass
+        return sorted(set(dates), reverse=True)
+
+    def archive_daily_snapshot(self, force: bool = False) -> Optional[Dict[str, Any]]:
+        """将最近完整收盘交易日的五指数量价脉搏结果落盘至 cache/intraday/volume_pulse_{date}.json。"""
+        data = self.build(force=force)
+        trade_date = data.get("trade_date")
+        if not trade_date:
+            return None
+        path = self._pulse_disk_path(trade_date)
+        if not force and os.path.exists(path):
+            return data
+        try:
+            os.makedirs(self.cache_dir, exist_ok=True)
+            snap = dict(data)
+            snap["archived"] = True
+            snap["archived_at"] = datetime.now(SHANGHAI_TZ).strftime("%Y-%m-%d %H:%M:%S")
+            tmp = path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(snap, f, ensure_ascii=False)
+            os.replace(tmp, path)
+            return snap
+        except Exception as e:
+            logger.warning(f"VolumePulse archive failed for {trade_date}: {e}")
+            return None
 
     def _get_session(self) -> requests.Session:
         sess = getattr(self._tls, "session", None)
@@ -688,10 +736,10 @@ class VolumePulseEngine:
                 return 30.0
         return 1800.0
 
-    def fetch_5m_kline(self, symbol: str) -> Tuple[List[Dict[str, Any]], str]:
-        """拉取单指数近 360 根 5m K 线：腾讯 ifzq mkline 主源 + 新浪 5m 回退"""
+    def fetch_5m_kline(self, symbol: str, datalen: int = 360) -> Tuple[List[Dict[str, Any]], str]:
+        """拉取单指数近 datalen 根 5m K 线：腾讯 ifzq mkline 主源 + 新浪 5m 回退"""
         sess = self._get_session()
-        qq_url = f"https://proxy.finance.qq.com/ifzqgtimg/appstock/app/kline/mkline?param={symbol},m5,,360"
+        qq_url = f"https://proxy.finance.qq.com/ifzqgtimg/appstock/app/kline/mkline?param={symbol},m5,,{int(datalen)}"
         try:
             resp = sess.get(qq_url, headers=HEADERS_QQ, timeout=self.timeout)
             if resp.status_code == 200:
@@ -703,7 +751,7 @@ class VolumePulseEngine:
 
         sina_url = (
             "http://money.finance.sina.com.cn/quotes_service/api/json_v2.php/"
-            f"CN_MarketData.getKLineData?symbol={symbol}&scale=5&ma=no&datalen=360"
+            f"CN_MarketData.getKLineData?symbol={symbol}&scale=5&ma=no&datalen={int(datalen)}"
         )
         try:
             resp = sess.get(sina_url, headers=HEADERS_SINA, timeout=self.timeout)
@@ -716,9 +764,18 @@ class VolumePulseEngine:
 
         return [], "unavailable"
 
-    def build(self, force: bool = False, now_sh: Optional[datetime] = None) -> Dict[str, Any]:
-        """构建五指数完整分时量价脉搏快照"""
+    def build(
+        self,
+        force: bool = False,
+        now_sh: Optional[datetime] = None,
+        target_date: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """构建五指数完整分时量价脉搏快照；target_date 非空时优先读本地存档，其次拉 800 根 5m K 线截断重算。"""
         now_dt = now_sh or datetime.now(SHANGHAI_TZ)
+        d = str(target_date).strip()[:10] if target_date else None
+        if d:
+            return self._build_replay(d, force=force, now_dt=now_dt)
+
         ttl = self._ttl_seconds(now_dt)
 
         with self._lock:
@@ -759,6 +816,7 @@ class VolumePulseEngine:
             "base_day_count": any_ok.get("base_day_count", 0),
             "elapsed_sec": round(time.time() - t0, 2),
             "stale": False,
+            "is_replay": False,
             "default_symbol": "sh000001",
             "index_order": [m["symbol"] for m in PULSE_INDICES],
             "cross_summary": cross,
@@ -770,5 +828,91 @@ class VolumePulseEngine:
                 self._cache = payload
                 self._cache_ts = time.time()
                 self._stale_cache = payload
+        return payload
+
+    def _build_replay(self, d: str, force: bool, now_dt: datetime) -> Dict[str, Any]:
+        """历史交易日量价脉搏回放：先查内存与磁盘收盘存档，无存档则拉 800 根 5m K 线点时间截断重算。"""
+        with self._lock:
+            ent = self._replay_cache.get(d)
+            if not force and ent and (time.time() - ent[0]) < 3600:
+                return ent[1]
+
+        disk_path = self._pulse_disk_path(d)
+        if not force and os.path.exists(disk_path):
+            try:
+                with open(disk_path, "r", encoding="utf-8") as f:
+                    saved = json.load(f)
+                if isinstance(saved, dict) and saved.get("indices"):
+                    saved["is_replay"] = True
+                    saved["archived"] = True
+                    saved["trade_date"] = saved.get("trade_date") or d
+                    with self._lock:
+                        self._replay_cache[d] = (time.time(), saved)
+                    return saved
+            except Exception as e:
+                logger.warning(f"VolumePulse replay load {disk_path} failed: {e}")
+
+        t0 = time.time()
+        # 历史回放时以目标日 15:05 作为收盘后视角，避免盘中缩放逻辑误触发
+        replay_now = datetime.strptime(f"{d} 15:05:00", "%Y-%m-%d %H:%M:%S").replace(tzinfo=SHANGHAI_TZ)
+        indices_map: Dict[str, Dict[str, Any]] = {}
+
+        def _worker_replay(sym: str) -> Tuple[str, Dict[str, Any]]:
+            bars, src = self.fetch_5m_kline(sym, datalen=800)
+            filtered = [b for b in bars if str(b.get("date", ""))[:10] <= d]
+            pulse = compute_volume_pulse(filtered, sym, now_sh=replay_now, source_name=src)
+            if pulse.get("trade_date") != d:
+                meta = PULSE_META_MAP.get(sym, {"symbol": sym, "name": sym, "short": sym, "role": ""})
+                pulse = {
+                    "symbol": sym,
+                    "name": meta["name"],
+                    "short": meta["short"],
+                    "role": meta["role"],
+                    "status": "nodata",
+                    "source": src,
+                    "trade_date": d,
+                    "asof_time": None,
+                    "base_day_count": 0,
+                    "base_dates": [],
+                    "bars": [],
+                    "segments": [],
+                    "summary": {},
+                    "verdict": _compute_verdict(0, None, None, None, 0, 0),
+                    "reason": f"历史日期 {d} 超出 5 分钟接口约 10~15 交易日回溯窗口，且当日无盘后存档",
+                }
+            return sym, pulse
+
+        with ThreadPoolExecutor(max_workers=5) as ex:
+            futs = [ex.submit(_worker_replay, meta["symbol"]) for meta in PULSE_INDICES]
+            for fut in futs:
+                try:
+                    sym, res = fut.result()
+                    indices_map[sym] = res
+                except Exception as e:
+                    logger.warning(f"VolumePulse replay worker failed: {e}")
+
+        ok_count = sum(1 for v in indices_map.values() if v.get("status") == "ok")
+        cross = summarize_cross_indices(indices_map)
+        if ok_count == 0:
+            cross["headline"] = f"历史日期 {d} 超出 5 分钟接口约 10~15 交易日回溯窗口，且当日未生成盘后量价脉搏存档。"
+
+        any_ok = next((indices_map[m["symbol"]] for m in PULSE_INDICES if indices_map.get(m["symbol"], {}).get("status") == "ok"), {})
+        payload: Dict[str, Any] = {
+            "version": "3.9.0",
+            "generated_at": now_dt.strftime("%Y-%m-%d %H:%M:%S"),
+            "trade_date": d,
+            "asof_time": any_ok.get("asof_time") or "15:00",
+            "base_day_count": any_ok.get("base_day_count", 0),
+            "elapsed_sec": round(time.time() - t0, 2),
+            "stale": False,
+            "is_replay": True,
+            "archived": False,
+            "default_symbol": "sh000001",
+            "index_order": [m["symbol"] for m in PULSE_INDICES],
+            "cross_summary": cross,
+            "indices": indices_map,
+        }
+        with self._lock:
+            self._replay_cache[d] = (time.time(), payload)
         return payload
 

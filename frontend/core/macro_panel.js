@@ -2,6 +2,7 @@
  * A股 / 美股共用大盘多周期研判渲染与交互基座
  */
 import { escapeHtml } from "./format.js";
+import { store } from "./store.js";
 import { getOrInitChart } from "./charts.js";
 
 /**
@@ -11,18 +12,27 @@ export async function loadMacroIndexAnalysis(symbol, opts = {}) {
     const panel = opts.panel;
     if (!panel) return;
     const silent = !!opts.silent;
+    const dateStr = panel.supportsReplay
+        ? (opts.date !== undefined ? opts.date : store.selectedDate)
+        : null;
+    if (silent && dateStr) return;
     if (silent && panel.pollPending) return;
     if (silent) panel.pollPending = true;
+    const cacheKey = dateStr ? `${symbol}:${dateStr}` : symbol;
     try {
-        if (!silent && panel.cache[symbol]) renderMacroAnalysis(panel.cache[symbol], panel);
+        if (!silent && panel.cache[cacheKey]) renderMacroAnalysis(panel.cache[cacheKey], panel);
 
-        const res = await fetch(`${panel.api}?symbol=${encodeURIComponent(symbol)}&scale=${encodeURIComponent(panel.scale)}`);
+        const qs = new URLSearchParams({ symbol, scale: panel.scale });
+        if (dateStr) qs.set("date", dateStr);
+        const res = await fetch(`${panel.api}?${qs.toString()}`);
         const json = await res.json();
         if (json.status !== "success" || !json.data) {
-            if (!silent && !panel.cache[symbol]) console.warn("未能获取指数研判数据", panel.key, symbol);
+            if (!silent && !panel.cache[cacheKey]) console.warn("未能获取指数研判数据", panel.key, symbol);
             return;
         }
-        panel.cache[symbol] = json.data;
+        panel.cache[cacheKey] = json.data;
+        const activeDate = panel.supportsReplay ? (store.selectedDate || null) : null;
+        if (activeDate !== (dateStr || null)) return;
         if (symbol === panel.symbol && (!silent || json.data.update_time !== panel.renderedUpdateTime)) {
             renderMacroAnalysis(json.data, panel);
             panel.renderedUpdateTime = json.data.update_time || "";
@@ -71,7 +81,10 @@ export function renderMacroHeader(data, panel) {
             ? ` · 行情源报价: <strong style="color:#0f172a; font-family:var(--font-mono);">${escapeHtml(data.quote_time)}</strong>`
             : "";
         const updateTime = escapeHtml(String(data.update_time || new Date().toLocaleString()));
-        updateMetaEl.innerHTML = `<span style="color:var(--neon-green)">🟢 实时行情已直连</span> · 最新数据时间: <strong style="color:#0f172a; font-family:var(--font-mono);">${updateTime}</strong>${quoteTime}`;
+        const statusPrefix = data.is_replay
+            ? `<span style="color:#d97706; font-weight:700;">⏪ 历史收盘回放 (${escapeHtml(data.asof_date || "")})</span>`
+            : `<span style="color:var(--neon-green)">🟢 实时行情已直连</span>`;
+        updateMetaEl.innerHTML = `${statusPrefix} · 最新数据时间: <strong style="color:#0f172a; font-family:var(--font-mono);">${updateTime}</strong>${quoteTime}`;
     }
 }
 

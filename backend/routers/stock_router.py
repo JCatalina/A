@@ -32,9 +32,10 @@ def get_stocks(query: Optional[str] = Query(None, description="搜索关键词�
 def get_stock_analysis(
     code: str = Query(..., description="股票代码，如 600519 或 000001"),
     period: Literal["daily", "weekly"] = Query("daily", description="K线周期: daily 或 weekly"),
+    date: Optional[str] = Query(None, description="可选历史交易日 YYYY-MM-DD（点时间截断回放）"),
 ):
     """获取指定股票的完整多维指标、支撑/压力带与量化交易计划"""
-    result = services.scanner_engine.analyze_single_stock(code, period=period)
+    result = services.scanner_engine.analyze_single_stock(code, period=period, asof_date=date)
     if not result:
         return JSONResponse(status_code=404, content={"status": "error", "message": f"未找到股票 {code} 的行情数据或K线数据不足"})
     return {"status": "success", "data": result}

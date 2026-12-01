@@ -17,12 +17,16 @@ const mrdiGuard = createRequestGuard();
 let currentMrdiScale = "240";
 let mountedEl = null;
 
-export async function loadMrdiAnalysis(symbol = store.currentMrdiSymbol) {
+export async function loadMrdiAnalysis(symbol = store.currentMrdiSymbol, opts = {}) {
     const requestId = mrdiGuard.next();
+    const dateStr = opts.date !== undefined ? opts.date : store.selectedDate;
     try {
-        const res = await fetch(`/api/index/analysis?symbol=${encodeURIComponent(symbol)}&scale=240`);
+        const qs = new URLSearchParams({ symbol, scale: "240" });
+        if (dateStr) qs.set("date", dateStr);
+        const res = await fetch(`/api/index/analysis?${qs.toString()}`);
         const json = await res.json();
         if (!mrdiGuard.isLatest(requestId)) return;
+        if ((store.selectedDate || null) !== (dateStr || null)) return;
         if (json.status !== "success" || !json.data) {
             console.warn("MRDI: 未能获取指数数据");
             return;
@@ -79,7 +83,10 @@ export function renderMrdiCockpit(cockpit, mrdi, _dir) {
     setT("mrdiRhythmLabel", cockpit.rhythm);
     setT("mrdiRhythmDetail", cockpit.rhythmDetail);
     setT("mrdiNextLabel", cockpit.nextStep);
-    setT("mrdiCockpitAsOf", `数据截至 ${new Date().toLocaleDateString("zh-CN")}`);
+    const asof = store.currentMrdiData?.asof_date;
+    setT("mrdiCockpitAsOf", asof
+        ? `数据截至 ${asof}${store.currentMrdiData?.is_replay ? "（历史回放）" : ""}`
+        : `数据截至 ${new Date().toLocaleDateString("zh-CN")}`);
 
     setT("mrdiChangeLabel", mrdi.chg5d != null ? `近5日涨跌 ${mrdi.chg5d > 0 ? "+" : ""}${mrdi.chg5d.toFixed(2)}%，连续${mrdi.consecutiveDown > 0 ? "下跌" + mrdi.consecutiveDown + "日" : "上涨" + mrdi.consecutiveUp + "日"}` : "数据积累中");
 
@@ -436,10 +443,14 @@ function bindMrdiEvents() {
                 renderMrdiTechChart(store.currentMrdiData.all_kline_data[currentMrdiScale], store.currentMrdiData.clustered_levels);
             } else {
                 const requestId = mrdiGuard.next();
+                const dateStr = store.selectedDate;
                 try {
-                    const res = await fetch(`/api/index/analysis?symbol=${encodeURIComponent(store.currentMrdiSymbol)}&scale=${encodeURIComponent(currentMrdiScale)}`);
+                    const qs = new URLSearchParams({ symbol: store.currentMrdiSymbol, scale: currentMrdiScale });
+                    if (dateStr) qs.set("date", dateStr);
+                    const res = await fetch(`/api/index/analysis?${qs.toString()}`);
                     const json = await res.json();
                     if (!mrdiGuard.isLatest(requestId)) return;
+                    if ((store.selectedDate || null) !== (dateStr || null)) return;
                     if (json.data) {
                         store.currentMrdiData = json.data;
                         const kData = json.data.all_kline_data?.[currentMrdiScale] || json.data.kline_data;
@@ -480,10 +491,14 @@ export function mount(rootEl) {
     return mountedEl;
 }
 
-export function onEnter() {
+export function onEnter(opts = {}) {
     getOrInitChart("mrdiTechChart");
-    loadMrdiAnalysis(store.currentMrdiSymbol);
+    loadMrdiAnalysis(store.currentMrdiSymbol, { date: opts?.date });
     setTimeout(() => resizeCharts(["mrdiTechChart"]), 80);
+}
+
+export function onDateChange(date) {
+    loadMrdiAnalysis(store.currentMrdiSymbol, { date });
 }
 
 export function onLeave() {}

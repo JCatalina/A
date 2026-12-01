@@ -20,6 +20,9 @@ export const intradayTemplate = `
                 </div>
             </section>
 
+            <!-- 历史回放覆盖率说明条（非实时模式展示） -->
+            <div class="intraday-replay-banner" id="intradayReplayBanner" style="display: none;"></div>
+
             <!-- 1. 参与决策灯塔 + 情绪温度计 + 口径说明 -->
             <section class="intraday-hero-grid">
                 <div class="intraday-decision-hero level-cautious" id="intradayDecisionHero">

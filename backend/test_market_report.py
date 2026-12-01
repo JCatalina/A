@@ -155,5 +155,37 @@ class TestTencentKlineAdapter(unittest.TestCase):
         self.assertAlmostEqual(rows[-1]["pct"], 1.0)
 
 
+class TestHistoricalFocusReplay(unittest.TestCase):
+    def test_build_focus_replay_no_future_leak(self):
+        eng = MarketReportEngine()
+        eng._disk_load = lambda *a, **kw: None  # type: ignore
+        eng._disk_save = lambda *a, **kw: None  # type: ignore
+        eng.resolve_dates = lambda now=None: {  # type: ignore
+            "base": "2026-11-27", "focus": "2026-11-30", "focus_word": "明日",
+            "today": "2026-11-27", "trading_dates": ["2026-11-25", "2026-11-26", "2026-11-27"],
+        }
+        eng.build_review = lambda target_date=None: {  # type: ignore
+            "date": target_date or "2026-11-26",
+            "weekday": "周四",
+            "state": {"label": "震荡分化", "tone": "flat"},
+            "headline": ["上证指数微涨0.3%"],
+            "indices": [{"symbol": "sh000001", "name": "上证指数", "close": 3400.0, "pct": 0.3, "pct5": 1.1}],
+            "turnover": {"amount_yi": 15000, "prev_yi": 14000, "change_pct": 7.1, "label": "温和放量"},
+            "breadth": {"available": True, "up": 3200, "down": 1800},
+            "limits": {"limit_up": 65, "limit_down": 5},
+            "fear_greed": {"available": True, "score": 55.0, "label": "中性", "prev": 50.0},
+            "margin": {"streak": 1},
+            "sw": {"rows": [{"name": "电子", "code": "801080", "pct": 2.1, "pct5": 4.2, "pct20": 8.0, "amount_ratio": 1.25, "amount_yi": 800, "rank5": 1, "stocks": []}]},
+        }
+        eng._sector_leaders = lambda *a, **kw: []  # type: ignore
+        eng.global_quotes = lambda: (_ for _ in ()).throw(AssertionError("should not fetch live global quotes on replay"))  # type: ignore
+        out = eng.build_focus(target_date="2026-11-26")
+        self.assertTrue(out["is_replay"])
+        self.assertEqual(out["replay_source"], "reconstructed")
+        self.assertEqual(out["base_date"], "2026-11-26")
+        self.assertEqual(out["global"]["quotes"], [])
+        self.assertEqual(out["global"]["news"], [])
+
+
 if __name__ == "__main__":
     unittest.main()

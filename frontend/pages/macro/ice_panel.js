@@ -13,17 +13,24 @@ export const ICE_INDEX_NAMES = {
 
 const iceGuard = createRequestGuard();
 
-export async function loadIceRebound(symbol) {
+export async function loadIceRebound(symbol, opts = {}) {
     symbol = symbol || store.currentMacroSymbol || "sh000001";
+    const dateStr = opts.date !== undefined ? opts.date : store.selectedDate;
     const requestId = iceGuard.next();
     if (symbol === store.currentMacroSymbol) {
-        renderIcePanel({ symbol, message: "正在读取历史估计…" });
+        renderIcePanel({ symbol, message: dateStr ? `正在读取 ${dateStr} 波动率回放…` : "正在读取历史估计…" });
     }
     try {
-        const res = await fetch(`/api/index/ice?symbol=${encodeURIComponent(symbol)}`);
+        const qs = new URLSearchParams({ symbol });
+        if (dateStr) qs.set("date", dateStr);
+        const res = await fetch(`/api/index/ice?${qs.toString()}`);
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const json = await res.json();
-        if (iceGuard.isLatest(requestId) && symbol === store.currentMacroSymbol) {
+        if (
+            iceGuard.isLatest(requestId)
+            && symbol === store.currentMacroSymbol
+            && (store.selectedDate || null) === (dateStr || null)
+        ) {
             renderIcePanel({ ...json, symbol });
         }
     } catch (e) {

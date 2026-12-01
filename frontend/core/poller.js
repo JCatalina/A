@@ -6,6 +6,7 @@ const globalJobs = new Map();
 const workspaceJobs = new Map();
 let started = false;
 let currentActiveTab = "index";
+let workspacePaused = false;
 let globalBound = false;
 
 function isPageVisible() {
@@ -65,8 +66,16 @@ export function registerWorkspace(tabKey, fn, intervalMs, jobKey = `${tabKey}:${
     const job = { key: jobKey, tabKey, fn, intervalMs, timerId: null };
     workspaceJobs.set(jobKey, job);
     if (started) {
-        createTimerForJob(job, () => currentActiveTab === job.tabKey);
+        createTimerForJob(job, () => !workspacePaused && currentActiveTab === job.tabKey);
     }
+}
+
+/**
+ * 暂停或恢复全部工作区级自动轮询（历史回放模式下暂停，避免实时数据覆盖历史）
+ * @param {boolean} paused
+ */
+export function setWorkspacePollingPaused(paused) {
+    workspacePaused = Boolean(paused);
 }
 
 /**
@@ -89,9 +98,11 @@ export function tickPoller(opts = {}) {
             runSafe(job.fn, job.key);
         }
     }
-    for (const job of workspaceJobs.values()) {
-        if (job.tabKey === active) {
-            runSafe(job.fn, job.key);
+    if (!workspacePaused) {
+        for (const job of workspaceJobs.values()) {
+            if (job.tabKey === active) {
+                runSafe(job.fn, job.key);
+            }
         }
     }
 }
@@ -106,7 +117,7 @@ export function startPoller() {
         createTimerForJob(job, () => true);
     }
     for (const job of workspaceJobs.values()) {
-        createTimerForJob(job, () => currentActiveTab === job.tabKey);
+        createTimerForJob(job, () => !workspacePaused && currentActiveTab === job.tabKey);
     }
     if (!globalBound && typeof document !== "undefined" && typeof document.addEventListener === "function") {
         globalBound = true;
@@ -123,6 +134,7 @@ export function startPoller() {
  */
 export function resetPoller() {
     started = false;
+    workspacePaused = false;
     for (const job of globalJobs.values()) {
         if (job.timerId) clearInterval(job.timerId);
     }

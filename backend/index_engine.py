@@ -120,15 +120,28 @@ class IndexEngine:
             logger.warning(f"Fetch index realtime quote error {symbol}: {e}")
         return None
 
-    def fetch_index_kline(self, symbol: str, scale: str, count: int = 150) -> pd.DataFrame:
+    def fetch_index_kline(
+        self,
+        symbol: str,
+        scale: str,
+        count: int = 150,
+        include_realtime: bool = True,
+        asof_date: Optional[str] = None,
+    ) -> pd.DataFrame:
         """
         获取指定周期的指数K线 (自动合并当日最新实时数据; v2.7 原始K线 TTL 缓存: 分时20s/日K60s/周K300s)
         scale: 30(30分钟), 60(60分钟), 240(日K), 1200(周K)
+        asof_date: 非空时禁用实时合并并严格截断至 <= asof_date (YYYY-MM-DD)
         """
-        key = (symbol, str(scale), count)
+        cutoff = str(asof_date).strip()[:10] if asof_date else None
+        merge_rt = bool(include_realtime and not cutoff)
+        key = (symbol, str(scale), count, merge_rt)
         cached = self._kline_cache.get(key)
         if cached and (time.time() - cached[0]) < self.KLINE_TTL.get(str(scale), 60):
-            return cached[1]
+            df_cached = cached[1]
+            if cutoff and not df_cached.empty:
+                return df_cached[df_cached["date"].astype(str).str[:10] <= cutoff].reset_index(drop=True)
+            return df_cached
 
         url = f"http://money.finance.sina.com.cn/quotes_service/api/json_v2.php/CN_MarketData.getKLineData?symbol={symbol}&scale={scale}&ma=no&datalen={count}"
         df = pd.DataFrame()
@@ -168,8 +181,8 @@ class IndexEngine:
         except Exception as e:
             logger.error(f"Fetch index klines error {symbol} scale {scale}: {e}")
 
-        # 动态合并当日实时数据 (改进：使用完整OHLC)
-        if scale == "240" and not df.empty:
+        # 动态合并当日实时数据 (改进：使用完整OHLC；历史回放或禁用实时时跳过)
+        if merge_rt and scale == "240" and not df.empty:
             rt = self.fetch_index_realtime(symbol)
             if rt and rt["close"] > 0:
                 last_d = str(df["date"].iloc[-1]).split(" ")[0]
@@ -194,6 +207,8 @@ class IndexEngine:
 
         if not df.empty:
             self._kline_cache[key] = (time.time(), df)
+        if cutoff and not df.empty:
+            df = df[df["date"].astype(str).str[:10] <= cutoff].reset_index(drop=True)
         return df
 
     def analyze_single_period(self, df: pd.DataFrame, period_name: str) -> Dict[str, Any]:
@@ -405,16 +420,34 @@ class IndexEngine:
             })
         return kline_data
 
-    def analyze_index_macro(self, symbol: str = "sh000001", scale: str = "240") -> Dict[str, Any]:
+    def analyze_index_macro(
+        self,
+        symbol: str = "sh000001",
+        scale: str = "240",
+        asof_date: Optional[str] = None,
+    ) -> Dict[str, Any]:
         """
         大盘研判总入口 (v2.7 stale-while-revalidate):
         - 结果 TTL 内直接返回; 过期先立即返回旧结果, 后台线程刷新 (切 tab 不阻塞);
         - 原始K线另有分级 TTL 缓存, 指标计算永远在缓存之上实时进行 (数据抓取与计算分离)。
+        - asof_date (YYYY-MM-DD) 非空时进行历史交易日点时间回放，单独按键缓存，不污染实时缓存。
         """
         symbol = symbol.strip().lower()
         if symbol not in self.META_MAP:
             symbol = self.DEFAULT_SYMBOL
         scale = str(scale)
+        asof = str(asof_date).strip()[:10] if asof_date else None
+
+        if asof:
+            cache_key = f"{symbol}:{scale}:asof:{asof}"
+            cached = self._macro_cache.get(cache_key)
+            if cached and (time.time() - cached[0]) < 3600:
+                return cached[1]
+            res = self._analyze_sync(symbol, scale, asof_date=asof)
+            if res:
+                self._macro_cache[cache_key] = (time.time(), res)
+            return res
+
         cache_ttl = self.KLINE_TTL.get(scale, 60)
         cache_key = f"{symbol}:{scale}"
 
@@ -451,27 +484,42 @@ class IndexEngine:
 
         threading.Thread(target=_run, name=f"macro-refresh-{cache_key}", daemon=True).start()
 
-    def _analyze_sync(self, symbol: str, scale: str) -> Dict[str, Any]:
-        """同步计算大盘研判 (无缓存逻辑): 拉取四大周期K线 + 指标/聚类/结论"""
+    def _analyze_sync(self, symbol: str, scale: str, asof_date: Optional[str] = None) -> Dict[str, Any]:
+        """同步计算大盘研判 (无缓存逻辑): 拉取四大周期K线 + 指标/聚类/结论；asof_date 非空时严格截至该日收盘。"""
         meta = self.META_MAP[symbol]
+        asof = str(asof_date).strip()[:10] if asof_date else None
 
         # 1. 获取四大周期K线 (v2.6: 60分100→130根、周K120→260根, 保证MA120/MA250为真实窗口而非expanding伪值)
-        counts = self.PERIOD_COUNTS
-        df_30m = self.fetch_index_kline(symbol, scale="30", count=counts["30"])
-        df_60m = self.fetch_index_kline(symbol, scale="60", count=counts["60"])
-        df_daily = self.fetch_index_kline(symbol, scale="240", count=counts["240"])
-        df_weekly = self.fetch_index_kline(symbol, scale="1200", count=counts["1200"])
+        counts = dict(self.PERIOD_COUNTS)
+        if asof:
+            counts["30"] = max(counts.get("30", 120), 320)
+            counts["60"] = max(counts.get("60", 130), 260)
+            counts["240"] = max(counts.get("240", 250), 400)
+            counts["1200"] = max(counts.get("1200", 260), 300)
+            df_30m = self.fetch_index_kline(symbol, scale="30", count=counts["30"], include_realtime=False, asof_date=asof)
+            df_60m = self.fetch_index_kline(symbol, scale="60", count=counts["60"], include_realtime=False, asof_date=asof)
+            df_daily = self.fetch_index_kline(symbol, scale="240", count=counts["240"], include_realtime=False, asof_date=asof)
+            df_weekly = self.fetch_index_kline(symbol, scale="1200", count=counts["1200"], include_realtime=False, asof_date=asof)
+        else:
+            df_30m = self.fetch_index_kline(symbol, scale="30", count=counts["30"])
+            df_60m = self.fetch_index_kline(symbol, scale="60", count=counts["60"])
+            df_daily = self.fetch_index_kline(symbol, scale="240", count=counts["240"])
+            df_weekly = self.fetch_index_kline(symbol, scale="1200", count=counts["1200"])
 
         if df_daily.empty:
             return {}
 
-        rt = self.fetch_index_realtime(symbol)
-        if rt and rt["close"] > 0:
-            current_price = float(rt["close"])
-            change_pct = float(rt["change_pct"])
-        else:
+        if asof:
             current_price = float(df_daily["close"].iloc[-1])
             change_pct = round(float(df_daily["change_pct"].iloc[-1]), 2)
+        else:
+            rt = self.fetch_index_realtime(symbol)
+            if rt and rt["close"] > 0:
+                current_price = float(rt["close"])
+                change_pct = float(rt["change_pct"])
+            else:
+                current_price = float(df_daily["close"].iloc[-1])
+                change_pct = round(float(df_daily["change_pct"].iloc[-1]), 2)
 
         # 2. 计算各周期全套指标与支撑/压力价格带 (v2.3: 引入 60分钟分时波段共振)
         ind_daily = IndicatorEngine.calculate_all_indicators(df_daily)
@@ -557,7 +605,7 @@ class IndexEngine:
             },
             "compare_prev": {
                 "title": "相较上一收盘对比",
-                "content": f"今日收盘 {current_price:.2f} 点 ({'+' if change_pct >= 0 else ''}{change_pct}%)。"
+                "content": f"{f'{asof} 收盘' if asof else '今日收盘'} {current_price:.2f} 点 ({'+' if change_pct >= 0 else ''}{change_pct}%)。"
                            f"日线方向分变化为 {period_daily['direction_score']}，斜率 {period_daily['slope_text']}，短线动能{'有所改善' if change_pct >= 0 else '出现回踩'}。"
             },
             "next_step": {
@@ -567,6 +615,15 @@ class IndexEngine:
                            f"3. 保持'大周期定仓位、小周期找节拍'的纪律，不盲目追涨杀跌。"
             }
         }
+
+        if asof:
+            for pname, df_p, p_dict in (
+                ("30分钟", df_30m, period_30m),
+                ("60分钟", df_60m, period_60m),
+            ):
+                if df_p.empty or len(df_p) < 15:
+                    p_dict["status_tag"] = "历史分时超窗"
+                    p_dict["status_desc"] = f"{pname}超出约30日分时回溯窗口，日线与周线完整有效"
 
         # 5. 格式化四大周期图表数据
         all_kline_data = {
@@ -595,6 +652,7 @@ class IndexEngine:
                     "status_tag": period_30m["status_tag"], "detail": period_30m["status_desc"]},
         }
 
+        actual_asof = str(df_daily["date"].iloc[-1])[:10]
         res = {
             # 完整日K (约250根)，供 MRDI 等需要长窗口的指标/分位数计算使用；kline_data 仅为图表截断的90根
             "daily_kline_full": self._format_kline_chart_data(df_daily_ind, len(df_daily_ind)),
@@ -604,7 +662,9 @@ class IndexEngine:
             "desc": meta["desc"],
             "current_price": current_price,
             "change_pct": change_pct,
-            "update_time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "update_time": f"{actual_asof} 收盘回放" if asof else datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "asof_date": actual_asof,
+            "is_replay": bool(asof),
             "conclusion": conclusion,
             "periods": [period_30m, period_60m, period_daily, period_weekly],
             "clustered_levels": clustered_levels,

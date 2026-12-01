@@ -42,17 +42,21 @@ function getStockCharts() {
     };
 }
 
-export async function loadStockAnalysis(code, period = store.currentPeriod, autoScroll = true) {
+export async function loadStockAnalysis(code, period = store.currentPeriod, autoScroll = true, opts = {}) {
     const requestId = stockGuard.next();
+    const dateStr = opts && opts.date !== undefined ? opts.date : store.selectedDate;
     try {
         store.currentStockCode = code;
         store.currentPeriod = period;
 
-        const res = await fetch(`/api/stock/analysis?code=${encodeURIComponent(code)}&period=${encodeURIComponent(period)}`);
+        const qs = new URLSearchParams({ code, period });
+        if (dateStr) qs.set("date", dateStr);
+        const res = await fetch(`/api/stock/analysis?${qs.toString()}`);
         const json = await res.json();
         if (!stockGuard.isLatest(requestId)) return;
+        if ((store.selectedDate || null) !== (dateStr || null)) return;
         if (json.status !== "success" || !json.data) {
-            if (typeof alert === "function") alert("未能获取股票数据，请检查代码是否正确（如 600519 或 300033）");
+            if (typeof alert === "function") alert(dateStr ? `未能获取 ${code} 截至 ${dateStr} 的历史K线数据` : "未能获取股票数据，请检查代码是否正确（如 600519 或 300033）");
             return;
         }
 
@@ -75,7 +79,8 @@ export function renderStockSummary(data) {
     const set = (id, v) => { const el = document.getElementById(id); if (el) el.innerText = v; };
     set("stockTitle", data.name);
     set("stockCodeBadge", formatCodeBadge(data.code));
-    set("stockIndustryBadge", data.industry || "主板");
+    const industryBase = data.industry || "主板";
+    set("stockIndustryBadge", data.is_replay && data.asof_date ? `⏪ 回放 ${data.asof_date} · ${industryBase}` : industryBase);
 
     const priceEl = document.getElementById("currentPrice");
     const chgEl = document.getElementById("changePct");
@@ -716,15 +721,23 @@ export function mount(rootEl) {
 }
 
 export function onEnter(opts = {}) {
+    const targetDate = opts?.date !== undefined ? opts.date : store.selectedDate;
+    const loadedDate = store.currentStockData?.is_replay ? store.currentStockData.asof_date : null;
+    const dateMismatch = (targetDate || null) !== (loadedDate || null);
+
     if (opts.code && opts.code !== store.currentStockCode) {
-        loadStockAnalysis(opts.code);
-    } else if (!store.currentStockData) {
-        loadStockAnalysis(store.currentStockCode, store.currentPeriod, false);
+        loadStockAnalysis(opts.code, store.currentPeriod, true, { date: targetDate });
+    } else if (!store.currentStockData || dateMismatch) {
+        loadStockAnalysis(store.currentStockCode, store.currentPeriod, false, { date: targetDate });
     }
     if (store.resonanceData) renderScreenerEnvLink(store.resonanceData);
     setTimeout(() => {
         resizeCharts(["klineChart", "chipsChart", "probGaugeChart", "radarChart"]);
     }, 60);
+}
+
+export function onDateChange(date) {
+    loadStockAnalysis(store.currentStockCode, store.currentPeriod, false, { date });
 }
 
 export function onLeave() {}

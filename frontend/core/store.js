@@ -2,9 +2,21 @@
  * 全局轻量响应式 Store 与跨页导航事件总线
  */
 
+export const REPLAY_SUPPORTED_TABS = new Set([
+    "index",
+    "mrdi",
+    "intraday",
+    "review",
+    "focus",
+    "stock",
+]);
+
 export const store = {
     activeTab: "index",         // index | us | mrdi | news | intraday | review | focus | stock | guide
     macroSubView: "single",     // single | resonance | volume_pulse
+    selectedDate: null,         // null=实时/最新, "YYYY-MM-DD"=历史交易日全局回放
+    latestTradingDate: null,    // 最近交易日（来自 /api/market/trading-dates）
+    tradingDates: [],           // 最近交易日列表及本地存档覆盖信息
     currentStockCode: "600519",
     currentPeriod: "daily",
     currentSubchart: "MACD",
@@ -87,5 +99,20 @@ export function navigateToMacroIndex(symbol, market = "cn") {
  */
 export function navigateToMacroSubView(subView) {
     emit("nav:macro-subview", { subView });
+}
+
+/**
+ * 全局切换历史交易日回放（null 表示恢复实时模式）
+ * @param {string | null} dateStr
+ * @returns {string | null}
+ */
+export function setSelectedDate(dateStr) {
+    const raw = typeof dateStr === "string" ? dateStr.trim().slice(0, 10) : "";
+    const next = /^\d{4}-\d{2}-\d{2}$/.test(raw) ? raw : null;
+    const prev = store.selectedDate;
+    if (next === prev) return next;
+    store.selectedDate = next;
+    emit("date:changed", { date: next, prev });
+    return next;
 }
 

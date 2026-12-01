@@ -21,55 +21,68 @@
     <noscript>
         <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
     </noscript>
-    <link rel="stylesheet" href="/static/styles/main.css?v=4.0.0">
+    <link rel="stylesheet" href="/static/styles/main.css?v=4.1.1">
 </head>
 
 <body>
     <div class="app-container">
         <!-- 顶部导航与大盘指数条 -->
         <header class="app-header">
-            <div class="header-left">
-                <div class="logo-box">
-                    <div class="logo-glow"></div>
-                    <span class="logo-icon">⚡</span>
-                    <div class="logo-text">
-                        <span class="brand-title">A-QUANT MASTER</span>
-                        <span class="brand-subtitle">多维支撑压力·大概率预测决策系统</span>
+            <div class="header-top-row">
+                <div class="header-left">
+                    <div class="logo-box">
+                        <div class="logo-glow"></div>
+                        <span class="logo-icon">⚡</span>
+                        <div class="logo-text">
+                            <span class="brand-title">A-QUANT MASTER</span>
+                            <span class="brand-subtitle">多维支撑压力·大概率预测决策系统</span>
+                        </div>
                     </div>
                 </div>
 
-                <!-- 页面视图切换 Tab -->
-                <div class="nav-view-switch">
-                    <button class="nav-tab active" id="tabIndexView" data-target="indexWorkspace">🌐 大盘多周期研判</button>
-                    <button class="nav-tab" id="tabUsView" data-target="usWorkspace">🗽 美股大盘研判</button>
-                    <button class="nav-tab" id="tabMrdiView" data-target="mrdiWorkspace">🔬 MRDI 动量共振模型</button>
-                    <button class="nav-tab" id="tabNewsView" data-target="newsWorkspace">📰 金融消息面</button>
-                    <button class="nav-tab" id="tabIntradayView" data-target="intradayWorkspace">🔥 盘中情绪</button>
-                    <button class="nav-tab" id="tabReviewView" data-target="reviewWorkspace">📋 复盘日报</button>
-                    <button class="nav-tab" id="tabFocusView" data-target="focusWorkspace">🌅 明日重点</button>
-                    <button class="nav-tab" id="tabStockView" data-target="stockWorkspace">⚡ 个股量化看板</button>
-                    <button class="nav-tab" id="tabGuideView" data-target="guideWorkspace">📚 专业解说</button>
+                <!-- 大盘指数条 -->
+                <div class="market-ticker" id="marketTicker">
+                    <div class="ticker-loading">正在同步市场大盘指数...</div>
+                </div>
+
+                <div class="header-right">
+                    <!-- 全局交易日历切换器（历史复盘） -->
+                    <div class="global-date-bar" id="globalDateBar">
+                        <button type="button" class="global-date-btn" id="globalDateBtn" title="切换历史交易日进行全局复盘">
+                            <span class="gdb-dot" id="globalDateDot"></span>
+                            <span class="gdb-text" id="globalDateText">📅 交易日切换 (实时)</span>
+                            <span class="gdb-caret">▾</span>
+                        </button>
+                        <button type="button" class="global-prev-day-btn" id="globalPrevDayBtn" title="一键切换到上一交易日复盘" style="display: none;">⏮️ 昨日</button>
+                        <button type="button" class="global-date-clear-btn" id="globalDateClearBtn" title="返回实时模式" style="display: none;">✕ 回实时</button>
+                        <div class="global-date-dropdown" id="globalDateDropdown" style="display: none;"></div>
+                    </div>
+                    <!-- 股票搜索框 -->
+                    <div class="search-box-wrapper" id="headerSearchWrapper">
+                        <input type="text" id="stockSearchInput" placeholder="输入代码 / 拼音 (如 600519)..."
+                            autocomplete="off">
+                        <button class="search-btn" id="searchBtn">🔍 检索</button>
+                        <div class="search-dropdown" id="searchDropdown"></div>
+                    </div>
+                    <!-- 盘后全市场扫描按钮 -->
+                    <button class="scan-action-btn" id="runScanBtn">
+                        <span class="scan-pulse"></span>
+                        🚀 盘后扫描
+                    </button>
                 </div>
             </div>
 
-            <!-- 大盘指数条 -->
-            <div class="market-ticker" id="marketTicker">
-                <div class="ticker-loading">正在同步市场大盘指数...</div>
-            </div>
-
-            <div class="header-right">
-                <!-- 股票搜索框 -->
-                <div class="search-box-wrapper" id="headerSearchWrapper">
-                    <input type="text" id="stockSearchInput" placeholder="输入代码 / 拼音 (如 600519, 宁德时代)..."
-                        autocomplete="off">
-                    <button class="search-btn" id="searchBtn">🔍 检索分析</button>
-                    <div class="search-dropdown" id="searchDropdown"></div>
-                </div>
-                <!-- 盘后全市场扫描按钮 -->
-                <button class="scan-action-btn" id="runScanBtn">
-                    <span class="scan-pulse"></span>
-                    🚀 盘后批量全扫描
-                </button>
+            <!-- 页面视图切换 Tab（全宽第二排，单行不挤压） -->
+            <div class="nav-view-switch">
+                <button class="nav-tab active" id="tabIndexView" data-target="indexWorkspace">🌐 大盘多周期研判</button>
+                <button class="nav-tab" id="tabUsView" data-target="usWorkspace">🗽 美股大盘研判</button>
+                <button class="nav-tab" id="tabMrdiView" data-target="mrdiWorkspace">🔬 MRDI 动量共振模型</button>
+                <button class="nav-tab" id="tabNewsView" data-target="newsWorkspace">📰 金融消息面</button>
+                <button class="nav-tab" id="tabIntradayView" data-target="intradayWorkspace">🔥 盘中情绪</button>
+                <button class="nav-tab" id="tabReviewView" data-target="reviewWorkspace">📋 复盘日报</button>
+                <button class="nav-tab" id="tabFocusView" data-target="focusWorkspace">🌅 明日重点</button>
+                <button class="nav-tab" id="tabStockView" data-target="stockWorkspace">⚡ 个股量化看板</button>
+                <button class="nav-tab" id="tabGuideView" data-target="guideWorkspace">📚 专业解说</button>
             </div>
         </header>
 
@@ -84,12 +97,23 @@
             </div>
         </div>
 
+        <!-- 全局历史回放提示条 (历史日期锁定状态可见) -->
+        <div class="global-replay-notice" id="globalReplayNotice" style="display: none;">
+            <div class="grn-left">
+                <span class="grn-badge">⏪ 历史回放模式</span>
+                <span class="grn-text" id="globalReplayNoticeText">当前已锁定至历史交易日 --</span>
+            </div>
+            <div class="grn-actions">
+                <button type="button" class="grn-btn" id="globalReplayBackBtn">返回实时模式</button>
+            </div>
+        </div>
+
         <!-- 按需挂载主工作区容器 (Keep-Alive ES Modules) -->
         <div id="workspaceRoot" class="workspace-root"></div>
     </div>
 
     <!-- 前端模块化入口 (Native ES Modules, 零构建工具) -->
-    <script type="module" src="/static/main.js?v=4.0.0"></script>
+    <script type="module" src="/static/main.js?v=4.1.1"></script>
 </body>
 
 </html>

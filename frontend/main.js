@@ -1,9 +1,9 @@
 /**
  * A-QUANT MASTER 前端模块化应用入口（按需挂载 Keep-Alive 工作区 + Hash 路由 + 智能轮询）
  */
-import { store, on } from "./core/store.js";
+import { store, on, setSelectedDate, REPLAY_SUPPORTED_TABS } from "./core/store.js";
 import { resizeAllCharts } from "./core/charts.js";
-import { notifyTabActivated, startPoller } from "./core/poller.js";
+import { notifyTabActivated, startPoller, setWorkspacePollingPaused } from "./core/poller.js";
 import { mountHeader } from "./pages/header.js";
 import * as macroPage from "./pages/macro/index.js";
 import * as usPage from "./pages/us_macro/index.js";
@@ -31,40 +31,74 @@ const mountedWorkspaces = new Map();
 let appStarted = false;
 
 export function parseHashRoute(hashStr = "") {
-    const raw = String(hashStr || "").replace(/^#\/?/, "").trim();
-    if (!raw || raw === "macro" || raw === "macro/single") {
-        return { tab: "index", opts: { subView: "single" } };
+    const cleaned = String(hashStr || "").replace(/^#\/?/, "").trim();
+    const qIdx = cleaned.indexOf("?");
+    const raw = (qIdx >= 0 ? cleaned.slice(0, qIdx) : cleaned).trim();
+    const queryStr = qIdx >= 0 ? cleaned.slice(qIdx + 1) : "";
+    let dateOpt = null;
+    if (queryStr) {
+        const params = new URLSearchParams(queryStr);
+        const d = (params.get("date") || "").trim();
+        if (/^\d{4}-\d{2}-\d{2}$/.test(d)) {
+            dateOpt = d;
+        }
     }
-    if (raw === "macro/resonance") return { tab: "index", opts: { subView: "resonance" } };
-    if (raw === "macro/pulse") return { tab: "index", opts: { subView: "volume_pulse" } };
-    if (raw === "us") return { tab: "us", opts: {} };
-    if (raw === "mrdi") return { tab: "mrdi", opts: {} };
-    if (raw === "news") return { tab: "news", opts: {} };
-    if (raw === "intraday") return { tab: "intraday", opts: {} };
-    if (raw === "review") return { tab: "review", opts: {} };
-    if (raw === "focus") return { tab: "focus", opts: {} };
-    if (raw === "guide") return { tab: "guide", opts: {} };
-    if (raw === "stock") return { tab: "stock", opts: {} };
+    const attach = (tab, opts = {}) => {
+        if (dateOpt) opts.date = dateOpt;
+        return { tab, opts };
+    };
+
+    if (!raw || raw === "macro" || raw === "macro/single") {
+        return attach("index", { subView: "single" });
+    }
+    if (raw === "macro/resonance") return attach("index", { subView: "resonance" });
+    if (raw === "macro/pulse") return attach("index", { subView: "volume_pulse" });
+    if (raw === "us") return attach("us");
+    if (raw === "mrdi") return attach("mrdi");
+    if (raw === "news") return attach("news");
+    if (raw === "intraday") return attach("intraday");
+    if (raw === "review") return attach("review");
+    if (raw === "focus") return attach("focus");
+    if (raw === "guide") return attach("guide");
+    if (raw === "stock") return attach("stock");
     if (raw.startsWith("stock/")) {
         const code = decodeURIComponent(raw.slice(6).trim());
-        return { tab: "stock", opts: code ? { code } : {} };
+        return attach("stock", code ? { code } : {});
     }
-    return { tab: "index", opts: { subView: "single" } };
+    return attach("index", { subView: "single" });
 }
 
 export function buildHashRoute(tabKey, opts = {}) {
+    let base = "#/macro";
     if (tabKey === "index") {
         const sv = opts.subView ?? store.macroSubView;
-        if (sv === "resonance") return "#/macro/resonance";
-        if (sv === "volume_pulse") return "#/macro/pulse";
-        return "#/macro";
-    }
-    if (tabKey === "stock") {
+        if (sv === "resonance") base = "#/macro/resonance";
+        else if (sv === "volume_pulse") base = "#/macro/pulse";
+    } else if (tabKey === "stock") {
         const c = opts.code || store.currentStockCode;
-        return c ? `#/stock/${encodeURIComponent(c)}` : "#/stock";
+        base = c ? `#/stock/${encodeURIComponent(c)}` : "#/stock";
+    } else if (WORKSPACE_REGISTRY[tabKey]) {
+        base = `#/${tabKey}`;
     }
-    if (WORKSPACE_REGISTRY[tabKey]) return `#/${tabKey}`;
-    return "#/macro";
+    const d = opts.date !== undefined ? opts.date : store.selectedDate;
+    return d ? `${base}?date=${encodeURIComponent(d)}` : base;
+}
+
+export function updateReplayNotice() {
+    const notice = document.getElementById("globalReplayNotice");
+    const noticeText = document.getElementById("globalReplayNoticeText");
+    if (!notice || !noticeText) return;
+    const d = store.selectedDate;
+    if (!d) {
+        notice.style.display = "none";
+        return;
+    }
+    if (REPLAY_SUPPORTED_TABS.has(store.activeTab)) {
+        noticeText.textContent = `当前全局锁定历史交易日 ${d} 复盘模式，已暂停工作区自动轮询并隔离实时报价。`;
+    } else {
+        noticeText.textContent = `当前处于历史回放日 ${d}（本视图维持最新视角）；切至「复盘日报 / 盘中情绪 / 明日重点 / 大盘 / MRDI / 个股」生效历史快照。`;
+    }
+    notice.style.display = "flex";
 }
 
 export function switchWorkspace(tabKey, opts = {}) {
@@ -97,9 +131,10 @@ export function switchWorkspace(tabKey, opts = {}) {
 
     store.activeTab = targetKey;
     notifyTabActivated(targetKey);
+    updateReplayNotice();
 
     try {
-        entry.mod.onEnter?.(opts);
+        entry.mod.onEnter?.({ ...opts, date: store.selectedDate });
     } catch (err) {
         console.warn("[main] onEnter error:", targetKey, err);
     }
@@ -147,10 +182,35 @@ export function bootstrapApp() {
             window.history.replaceState(null, "", nextHash);
         }
     });
+    on("date:changed", ({ date }) => {
+        setWorkspacePollingPaused(Boolean(date));
+        updateReplayNotice();
+        if (typeof window !== "undefined" && window.location) {
+            const nextHash = buildHashRoute(store.activeTab, { date });
+            if (window.location.hash !== nextHash && typeof window.history?.replaceState === "function") {
+                window.history.replaceState(null, "", nextHash);
+            }
+        }
+        const reg = WORKSPACE_REGISTRY[store.activeTab];
+        if (reg && mountedWorkspaces.has(store.activeTab)) {
+            try {
+                if (typeof reg.mod.onDateChange === "function") {
+                    reg.mod.onDateChange(date);
+                } else {
+                    reg.mod.onEnter?.({ date });
+                }
+            } catch (err) {
+                console.warn("[main] onDateChange error:", store.activeTab, err);
+            }
+        }
+    });
 
     if (typeof window !== "undefined") {
         window.addEventListener("hashchange", () => {
             const { tab, opts } = parseHashRoute(window.location.hash);
+            if ((opts.date || null) !== store.selectedDate) {
+                setSelectedDate(opts.date || null);
+            }
             switchWorkspace(tab, { ...opts, fromHash: true });
         });
         window.addEventListener("resize", () => {
@@ -159,7 +219,12 @@ export function bootstrapApp() {
     }
 
     const initial = parseHashRoute(typeof window !== "undefined" ? window.location.hash : "");
+    if (initial.opts.date) {
+        setSelectedDate(initial.opts.date);
+    }
+    setWorkspacePollingPaused(Boolean(store.selectedDate));
     switchWorkspace(initial.tab, { ...initial.opts, fromHash: true });
+    updateReplayNotice();
     startPoller();
 }
 

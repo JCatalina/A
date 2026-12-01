@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import logging
 
+from typing import Optional
+
 from fastapi import APIRouter, Query
 from fastapi.responses import JSONResponse
 
@@ -14,10 +16,13 @@ router = APIRouter(tags=["intraday"])
 
 
 @router.get("/api/intraday/sentiment")
-def get_intraday_sentiment(force: bool = Query(False, description="是否跳过短TTL缓存强制拉取实时数据")):
+def get_intraday_sentiment(
+    force: bool = Query(False, description="是否跳过短TTL缓存强制拉取实时数据"),
+    date: Optional[str] = Query(None, description="历史复盘交易日 YYYY-MM-DD, 缺省取当前最新交易日"),
+):
     """盘中全维度情绪监控、昨日对比、主力主攻方向与6大风控熔断闸门"""
     try:
-        data = services.intraday_engine.build_intraday(force=force)
+        data = services.intraday_engine.build_intraday(force=force, target_date=date)
         return {"status": "success", "data": data}
     except Exception as e:
         logger.exception("intraday sentiment failed")

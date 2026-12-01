@@ -34,24 +34,42 @@ class ScannerEngine:
         self._demo_lock = threading.Lock()     # 演示数据填充互斥锁（避免并发请求重复分析/惊群）
         self._scan_lock = threading.Lock()     # 扫描状态位互斥 (检查-置位原子化, 防并发重复全池扫描)
 
-    def analyze_single_stock(self, code: str, stock_info: Optional[Dict[str, Any]] = None, period: str = "daily") -> Optional[Dict[str, Any]]:
+    def analyze_single_stock(
+        self,
+        code: str,
+        stock_info: Optional[Dict[str, Any]] = None,
+        period: str = "daily",
+        asof_date: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
         """
         深度分析单只股票：获取日周K线、计算全套指标、聚类支撑压力位、生成预测与交易计划
+        asof_date: 可选历史交易日 YYYY-MM-DD，严格点时间截断至 <= asof_date
         """
         try:
+            asof = str(asof_date).strip()[:10] if asof_date else None
             # 如果未传入 stock_info，自动从股票列表检索补全
             if not stock_info:
                 all_stocks = self.fetcher.get_stock_list()
                 stock_info = next((s for s in all_stocks if s["code"] == code), None)
 
-            # 1. 获取日K线 (默认250根，内部已合并当日实时快照)
+            # 1. 获取日K线 (回放模式取500根再截断，保证截断后仍保留>=250根分析窗口)
             #    <60根(次新股)直接放弃: 趋势/回测维度无法计算，输出只会误导
-            df_daily = self.fetcher.get_kline(code, period="daily", count=250)
+            daily_count = 500 if asof else 250
+            df_daily = self.fetcher.get_kline(code, period="daily", count=daily_count)
+            if asof and not df_daily.empty:
+                daily_attrs = dict(df_daily.attrs)
+                df_daily = df_daily[df_daily["date"].astype(str).str[:10] <= asof].reset_index(drop=True)
+                df_daily.attrs.update(daily_attrs)
             if df_daily.empty or len(df_daily) < 60:
                 return None
 
-            # 2. 获取周K线 (v2.6: 80→260根, 保证周MA120/MA250为真实窗口而非expanding伪值)
-            df_weekly = self.fetcher.get_kline(code, period="weekly", count=260)
+            # 2. 获取周K线 (v2.6: 80→260根, 回放300根, 保证周MA120/MA250为真实窗口而非expanding伪值)
+            weekly_count = 300 if asof else 260
+            df_weekly = self.fetcher.get_kline(code, period="weekly", count=weekly_count)
+            if asof and not df_weekly.empty:
+                weekly_attrs = dict(df_weekly.attrs)
+                df_weekly = df_weekly[df_weekly["date"].astype(str).str[:10] <= asof].reset_index(drop=True)
+                df_weekly.attrs.update(weekly_attrs)
 
             data_quality = {"daily": dict(df_daily.attrs), "weekly": dict(df_weekly.attrs), "warnings": []}
             if df_daily.attrs.get("adjustment") != "qfq":
@@ -69,12 +87,16 @@ class ScannerEngine:
             if not df_weekly.empty and len(df_weekly) >= 10:
                 ind_weekly = IndicatorEngine.calculate_all_indicators(df_weekly)
 
-            # 日K最后一根已由数据层合并实时快照，直接取最新值，避免重复请求实时接口
+            # 日K最后一根已由数据层合并实时快照，直接取最新值，避免重复请求实时接口；回放模式严禁混入今日 stock_info 换手率
             current_price = float(df_daily['close'].iloc[-1])
             change_pct = round(float(df_daily['change_pct'].iloc[-1]), 2)
             volume = float(df_daily['volume'].iloc[-1])
-            turnover = float(df_daily['turnover'].iloc[-1]) if 'turnover' in df_daily.columns else (
-                stock_info.get("turnover", 0.0) if stock_info else 0.0)
+            if 'turnover' in df_daily.columns and pd.notna(df_daily['turnover'].iloc[-1]):
+                turnover = float(df_daily['turnover'].iloc[-1])
+            elif not asof and stock_info:
+                turnover = float(stock_info.get("turnover", 0.0) or 0.0)
+            else:
+                turnover = 0.0
 
             # 5. 支撑位与压力位价格带聚类
             clustered_levels = ClusterEngine.cluster_support_resistance(
@@ -92,18 +114,24 @@ class ScannerEngine:
                 clustered_levels=clustered_levels
             )
 
-            # 6b. 横截面因子分 (走前验证过的量价因子模型; 池内查表, 池外用自身日K映射到池内分位)
-            factor_model = {"available": False, "reason": "factor engine not configured"}
-            if self.factor_engine is not None:
-                try:
-                    df_factor = df_daily
-                    if not self.factor_engine.in_universe(code):
-                        # 池外标的: 12-1 动量/52 周高点需要 >252 根, 单独多拉一段 (池内直接查表, 无此开销)
-                        df_factor = self.fetcher.get_kline(code, period="daily", count=330)
-                    factor_model = self.factor_engine.score(code, df_factor)
-                except Exception as e:
-                    logger.warning(f"factor score failed {code}: {e}")
-                    factor_model = {"available": False, "reason": f"error: {e}"}
+            # 6b. 横截面因子分 (走前验证过的量价因子模型; 池内查表, 池外用自身日K映射到池内分位; 回放模式禁用防前视)
+            if asof:
+                factor_model = {
+                    "available": False,
+                    "reason": "历史回放模式下横截面因子池仅基于最新截面建立，为防前视偏差已暂停展示",
+                }
+            else:
+                factor_model = {"available": False, "reason": "factor engine not configured"}
+                if self.factor_engine is not None:
+                    try:
+                        df_factor = df_daily
+                        if not self.factor_engine.in_universe(code):
+                            # 池外标的: 12-1 动量/52 周高点需要 >252 根, 单独多拉一段 (池内直接查表, 无此开销)
+                            df_factor = self.fetcher.get_kline(code, period="daily", count=330)
+                        factor_model = self.factor_engine.score(code, df_factor)
+                    except Exception as e:
+                        logger.warning(f"factor score failed {code}: {e}")
+                        factor_model = {"available": False, "reason": f"error: {e}"}
 
             # 7. 提取基础信息 (字典内为权威中文名称，字典外回退实时列表名称)
             name = self.fetcher.get_stock_name(code, fallback=(stock_info or {}).get("name"))
@@ -138,6 +166,8 @@ class ScannerEngine:
                 "code": code,
                 "name": name,
                 "industry": industry,
+                "asof_date": str(df_daily["date"].iloc[-1])[:10],
+                "is_replay": bool(asof),
                 "price": current_price,
                 "change_pct": change_pct,
                 "volume": volume,

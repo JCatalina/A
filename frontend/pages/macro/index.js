@@ -34,6 +34,7 @@ let mountedEl = null;
 
 export const CN_MACRO_PANEL = {
     key: "cn",
+    supportsReplay: true,
     api: "/api/index/analysis",
     chartTitle: "大盘指数多周期走势图",
     chartTitleSel: "#indexWorkspace .m-chart-title",
@@ -102,10 +103,11 @@ export function switchMacroSubView(view, opts = {}) {
         if (!store.reboundPicksData) loadReboundPicks();
         else renderReboundPicks(store.reboundPicksData);
     } else {
-        if (store.volumePulseData) {
+        const pulseDate = store.volumePulseData?.is_replay ? store.volumePulseData.trade_date : null;
+        if (store.volumePulseData && (pulseDate || null) === (store.selectedDate || null)) {
             renderVolumePulsePanel(store.volumePulseData);
         } else {
-            loadVolumePulseData();
+            loadVolumePulseData({ date: store.selectedDate });
         }
         setTimeout(() => resizeVolumePulseChart(), 60);
     }
@@ -164,6 +166,7 @@ export function mount(rootEl) {
     }, 200);
 
     registerWorkspace("index", () => {
+        if (store.selectedDate) return;
         loadMacroIndexAnalysis(store.currentMacroSymbol, { panel: CN_MACRO_PANEL, silent: true });
         loadResonanceData({ silent: true });
         loadReboundPicks({ silent: true });
@@ -171,6 +174,7 @@ export function mount(rootEl) {
     }, 60000, "index:macro60s");
 
     registerWorkspace("index", () => {
+        if (store.selectedDate) return;
         loadIceRebound(store.currentMacroSymbol);
     }, 120000, "index:ice120s");
 
@@ -178,8 +182,14 @@ export function mount(rootEl) {
 }
 
 export function onEnter(opts = {}) {
+    const targetDate = opts?.date !== undefined ? opts.date : store.selectedDate;
+    const loadedDate = store.currentMacroData?.is_replay ? store.currentMacroData.asof_date : null;
+    const dateMismatch = (targetDate || null) !== (loadedDate || null);
+
     if (opts.symbol && opts.symbol !== store.currentMacroSymbol) {
         selectMacroIndex(opts.symbol);
+    } else if (dateMismatch) {
+        onDateChange(targetDate);
     } else {
         loadMacroIndexAnalysis(store.currentMacroSymbol, { panel: CN_MACRO_PANEL, silent: true });
     }
@@ -192,6 +202,12 @@ export function onEnter(opts = {}) {
         resizeCharts(["macroKlineChart"]);
         if (store.macroSubView === "volume_pulse") resizeVolumePulseChart();
     }, 80);
+}
+
+export function onDateChange(date) {
+    loadMacroIndexAnalysis(store.currentMacroSymbol, { panel: CN_MACRO_PANEL, date });
+    loadIceRebound(store.currentMacroSymbol, { date });
+    loadVolumePulseData({ date });
 }
 
 export function onLeave() {}

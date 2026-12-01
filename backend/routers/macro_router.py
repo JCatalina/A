@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import logging
-from typing import Literal
+from typing import Literal, Optional
 
 from fastapi import APIRouter, Query
 from fastapi.responses import JSONResponse
@@ -20,9 +20,10 @@ USIndexSymbol = Literal["usdji", "usinx", "usixic", "usndx"]
 def get_index_macro_analysis(
     symbol: str = Query("sh000001", description="指数代码: sh000001, sz399001, sz399006, sh000688"),
     scale: Literal["30", "60", "240", "1200"] = Query("240", description="K线周期: 30, 60, 240, 1200"),
+    date: Optional[str] = Query(None, description="可选历史交易日 YYYY-MM-DD（点时间截断回放）"),
 ):
     """获取大盘指数多周期深度研判数据（含30分/60分/日K/周K、支撑压力、核心结论）"""
-    res = services.index_engine.analyze_index_macro(symbol, scale=scale)
+    res = services.index_engine.analyze_index_macro(symbol, scale=scale, asof_date=date)
     if not res:
         return JSONResponse(status_code=404, content={"status": "error", "message": f"未获取到指数 {symbol} 的多周期行情数据"})
     return {"status": "success", "data": res}
@@ -33,9 +34,10 @@ def get_index_ice_rebound(
     symbol: Literal["sh000001", "sz399001", "sz399006", "sh000688"] = Query(
         "sh000001", description="指数代码: 每个指数使用各自独立的历史校准表"
     ),
+    date: Optional[str] = Query(None, description="可选历史交易日 YYYY-MM-DD（点时间回放）"),
 ):
     """大盘冰点反弹概率: 该指数自身历史的分箱校准(近250日相对冰度) + 当日情绪面快照"""
-    return services.ice_engine.predict(symbol)
+    return services.ice_engine.predict(symbol, asof_date=date)
 
 
 @router.get("/api/index/resonance")
@@ -61,10 +63,13 @@ def get_rebound_picks(force: bool = Query(False, description="是否跳过短TTL
 
 
 @router.get("/api/index/volume-pulse")
-def get_index_volume_pulse(force: bool = Query(False, description="是否跳过短TTL缓存强制重算五指数分时量价脉搏")):
+def get_index_volume_pulse(
+    force: bool = Query(False, description="是否跳过短TTL缓存强制重算五指数分时量价脉搏"),
+    date: Optional[str] = Query(None, description="可选历史交易日 YYYY-MM-DD（优先读取盘后存档，次选5m窗口截断重算）"),
+):
     """五指数分时量价脉搏: 去U型同时段中位基线、拉升/下跌带量比与连续波段诊断（上证/深成/创指/科创50/中证1000）"""
     try:
-        data = services.volume_pulse_engine.build(force=force)
+        data = services.volume_pulse_engine.build(force=force, target_date=date)
         return {"status": "success", "data": data}
     except Exception as e:
         logger.exception("volume pulse failed")

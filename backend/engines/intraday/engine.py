@@ -181,7 +181,7 @@ class IntradaySentimentEngine:
         }
 
     # ---------- 1. 两市同刻成交量 ----------
-    def fetch_turnover_comparison(self, today: str, prev: Optional[str]) -> Dict[str, Any]:
+    def fetch_turnover_comparison(self, today: str, prev: Optional[str], is_replay: bool = False) -> Dict[str, Any]:
         def _trends(secid: str) -> List[str]:
             sym = "sh" + secid.split(".", 1)[1] if secid.startswith("1.") else (
                 "sz" + secid.split(".", 1)[1] if secid.startswith("0.") else ""
@@ -205,13 +205,23 @@ class IntradaySentimentEngine:
             )
             return ((js or {}).get("data") or {}).get("trends") or []
 
-        with ThreadPoolExecutor(4) as ex:
-            f_sh = ex.submit(_trends, "1.000001")
-            f_sz = ex.submit(_trends, "0.399001")
-            f_sh_d = ex.submit(self._index_daily_kline, "1.000001", 15)
-            f_sz_d = ex.submit(self._index_daily_kline, "0.399001", 15)
-            sh_t, sz_t = f_sh.result(), f_sz.result()
-            sh_d, sz_d = f_sh_d.result(), f_sz_d.result()
+        daily_lmt = 60 if is_replay else 15
+        if is_replay:
+            with ThreadPoolExecutor(2) as ex:
+                f_sh_d = ex.submit(self._index_daily_kline, "1.000001", daily_lmt)
+                f_sz_d = ex.submit(self._index_daily_kline, "0.399001", daily_lmt)
+                f_sh = ex.submit(_trends, "1.000001")
+                f_sz = ex.submit(_trends, "0.399001")
+                sh_d, sz_d = f_sh_d.result(), f_sz_d.result()
+                sh_t, sz_t = f_sh.result(), f_sz.result()
+        else:
+            with ThreadPoolExecutor(4) as ex:
+                f_sh = ex.submit(_trends, "1.000001")
+                f_sz = ex.submit(_trends, "0.399001")
+                f_sh_d = ex.submit(self._index_daily_kline, "1.000001", daily_lmt)
+                f_sz_d = ex.submit(self._index_daily_kline, "0.399001", daily_lmt)
+                sh_t, sz_t = f_sh.result(), f_sz.result()
+                sh_d, sz_d = f_sh_d.result(), f_sz_d.result()
 
         sz_map = {r["date"]: r.get("amount") for r in sz_d}
         hist_amts = [
@@ -220,7 +230,64 @@ class IntradaySentimentEngine:
             if r["date"] < today and r.get("amount") and sz_map.get(r["date"])
         ]
         ma5_yi = statistics.mean(hist_amts[-5:]) if len(hist_amts) >= 5 else None
-        return compute_turnover_comparison(sh_t, sz_t, today, prev, ma5_yi=ma5_yi)
+        comp = compute_turnover_comparison(sh_t, sz_t, today, prev, ma5_yi=ma5_yi)
+        if comp.get("available") or not is_replay:
+            return comp
+
+        # 超出腾讯 5 日分时窗口的历史日，使用日K累计两市成交额构造全天对照
+        day_amts = {
+            r["date"]: (r["amount"] + sz_map[r["date"]]) / 1e8
+            for r in sh_d
+            if r.get("amount") and sz_map.get(r["date"])
+        }
+        today_amt = day_amts.get(today)
+        if today_amt is None:
+            return comp
+        prev_amt = day_amts.get(prev or "")
+        if prev_amt is None:
+            earlier = sorted(d for d in day_amts if d < today)
+            if earlier:
+                prev = earlier[-1]
+                prev_amt = day_amts[prev]
+        today_r = _r(today_amt, 1)
+        prev_r = _r(prev_amt, 1) if prev_amt is not None else None
+        diff_yi = _r(today_r - prev_r, 1) if prev_r is not None else None
+        diff_pct = _pct(today_r, prev_r)
+        ratio = _r(today_r / prev_r, 3) if (prev_r and prev_r > 0) else None
+        vs_ma5 = _pct(today_r, ma5_yi)
+        if diff_pct is None:
+            v_label = "量能待确认"
+        elif diff_pct >= 12:
+            v_label = "明显放量"
+        elif diff_pct >= 3:
+            v_label = "温和放量"
+        elif diff_pct <= -12:
+            v_label = "明显缩量"
+        elif diff_pct <= -3:
+            v_label = "温和缩量"
+        else:
+            v_label = "基本持平"
+        return {
+            "available": True,
+            "today": today,
+            "prev": prev,
+            "latest_time": "15:00",
+            "is_final": True,
+            "early_estimate": False,
+            "today_cum_yi": today_r,
+            "prev_same_time_yi": prev_r,
+            "same_time_diff_yi": diff_yi,
+            "same_time_diff_pct": diff_pct,
+            "same_time_ratio": ratio,
+            "prev_full_yi": prev_r,
+            "estimated_full_yi": today_r,
+            "est_vs_prev_pct": diff_pct,
+            "ma5_yi": _r(ma5_yi, 1) if ma5_yi else None,
+            "est_vs_ma5_pct": vs_ma5,
+            "volume_label": v_label,
+            "series": [],
+            "reason": f"{today} 超出近5日分时曲线窗口，已自动对齐日度两市总成交额",
+        }
 
     # ---------- 2. 涨停/炸板/跌停/昨涨停/强势股池 今日 vs 昨日 ----------
     def _fetch_pool(self, kind: str, d: str, sort: str, is_hist: bool) -> Tuple[int, List[Dict[str, Any]]]:
@@ -267,7 +334,7 @@ class IntradaySentimentEngine:
         out.sort(key=lambda x: -x["board"])
         return out
 
-    def fetch_limit_comparison(self, today: str, prev: Optional[str]) -> Dict[str, Any]:
+    def fetch_limit_comparison(self, today: str, prev: Optional[str], is_today_hist: bool = False) -> Dict[str, Any]:
         def _day_summary(d: str, is_hist: bool, detail: bool) -> Dict[str, Any]:
             if is_hist:
                 disk = self._disk_load(self._disk_path(f"pools_{d}.json"))
@@ -322,7 +389,7 @@ class IntradaySentimentEngine:
             return res
 
         with ThreadPoolExecutor(2) as ex:
-            ft = ex.submit(_day_summary, today, False, True)
+            ft = ex.submit(_day_summary, today, is_today_hist, True)
             fp = ex.submit(_day_summary, prev, True, True) if prev else None
             lim_today = ft.result()
             lim_prev = fp.result() if fp else {"available": False}
@@ -353,14 +420,7 @@ class IntradaySentimentEngine:
             "ladder_compare": ladder_compare,
         }
 
-    # ---------- 3. 全A实时涨跌分布 + 昨日存档 ----------
-    def fetch_breadth(self, today: str, prev: Optional[str]) -> Dict[str, Any]:
-        js = self._get_json(f"https://push2ex.eastmoney.com/getTopicZDFenBu?{UT}", timeout=8)
-        fb = ((js or {}).get("data") or {}).get("fenbu") or []
-        cur = parse_zdfenbu(fb)
-        if not cur.get("available"):
-            return cur
-
+    def _attach_prev_breadth(self, cur: Dict[str, Any], prev: Optional[str]) -> Dict[str, Any]:
         prev_up_ratio = None
         prev_up = None
         prev_down = None
@@ -408,8 +468,98 @@ class IntradaySentimentEngine:
         cur["prev_distribution_available"] = bool(prev_dist)
         return cur
 
+    # ---------- 3. 全A实时涨跌分布 + 昨日存档 ----------
+    def fetch_breadth(self, today: str, prev: Optional[str], is_replay: bool = False) -> Dict[str, Any]:
+        if is_replay:
+            arc = self._disk_load(self._disk_path(f"prev_close_{today}.json")) or {}
+            cur = dict(arc.get("breadth") or {})
+            if not cur.get("available"):
+                snap = self._disk_load(os.path.join(REPORT_DIR, f"snapshot_{today}.json")) or {}
+                if snap.get("available"):
+                    cur = {
+                        "available": True,
+                        "up": snap.get("up"),
+                        "down": snap.get("down"),
+                        "flat": snap.get("flat"),
+                        "up_ratio": snap.get("up_ratio"),
+                        "gt5": snap.get("gt5"),
+                        "lt5": snap.get("lt5"),
+                        "median_pct_est": snap.get("median_pct"),
+                        "distribution": snap.get("distribution") or [],
+                    }
+            if not cur.get("available"):
+                rev = self._disk_load(os.path.join(REPORT_DIR, f"review_{today}.json")) or {}
+                r_br = rev.get("breadth") or {}
+                if r_br.get("available"):
+                    cur = dict(r_br)
+            if not cur.get("available"):
+                return {"available": False, "reason": f"历史日 {today} 未存档全A涨跌分布"}
+            return self._attach_prev_breadth(cur, prev)
+
+        js = self._get_json(f"https://push2ex.eastmoney.com/getTopicZDFenBu?{UT}", timeout=8)
+        fb = ((js or {}).get("data") or {}).get("fenbu") or []
+        cur = parse_zdfenbu(fb)
+        if not cur.get("available"):
+            return cur
+        return self._attach_prev_breadth(cur, prev)
+
     # ---------- 4. 大盘主力资金分时 & 昨日对比 ----------
-    def fetch_capital_flow(self, today: str, prev: Optional[str]) -> Dict[str, Any]:
+    def fetch_capital_flow(self, today: str, prev: Optional[str], is_replay: bool = False) -> Dict[str, Any]:
+        if is_replay:
+            arc = self._disk_load(self._disk_path(f"prev_close_{today}.json")) or {}
+            arc_cf = arc.get("capital_flow") or {}
+            day_js = self._get_json(
+                "https://push2his.eastmoney.com/api/qt/stock/fflow/daykline/get"
+                "?lmt=60&klt=101&secid=1.000001&secid2=0.399001&fields1=f1,f2,f3,f7&fields2=f51,f52,f53,f54,f55,f56",
+                timeout=8.0,
+            )
+            day_lines = ((day_js or {}).get("data") or {}).get("klines") or []
+            cur_row: Dict[str, Any] = {}
+            prev_row: Dict[str, Any] = {}
+            for line in day_lines:
+                p = str(line).split(",")
+                if len(p) < 6:
+                    continue
+                d_s = p[0].strip()[:10]
+                vals = [_f(x) for x in p[1:6]]
+                if vals[0] is None:
+                    continue
+                item = {
+                    "date": d_s,
+                    "main_yi": _r(vals[0] / 1e8, 2),
+                    "small_yi": _r(vals[1] / 1e8, 2) if vals[1] is not None else None,
+                    "medium_yi": _r(vals[2] / 1e8, 2) if vals[2] is not None else None,
+                    "large_yi": _r(vals[3] / 1e8, 2) if vals[3] is not None else None,
+                    "super_yi": _r(vals[4] / 1e8, 2) if vals[4] is not None else None,
+                }
+                if d_s == today:
+                    cur_row = item
+                elif (prev and d_s == prev) or (d_s < today and (not prev or prev_row.get("date") != prev)):
+                    prev_row = item
+            if not cur_row and arc_cf.get("main_yi") is not None:
+                cur_row = {
+                    "date": today,
+                    "main_yi": arc_cf.get("main_yi"),
+                    "super_yi": arc_cf.get("super_yi"),
+                    "small_yi": arc_cf.get("small_yi"),
+                }
+            if not cur_row:
+                return {"available": False, "prev_main_yi": prev_row.get("main_yi"), "series": []}
+            return {
+                "available": True,
+                "time": "15:00",
+                "main_yi": cur_row.get("main_yi"),
+                "super_yi": cur_row.get("super_yi"),
+                "large_yi": cur_row.get("large_yi"),
+                "medium_yi": cur_row.get("medium_yi"),
+                "small_yi": cur_row.get("small_yi"),
+                "prev_date": prev_row.get("date"),
+                "prev_main_yi": prev_row.get("main_yi"),
+                "prev_super_yi": prev_row.get("super_yi"),
+                "prev_small_yi": prev_row.get("small_yi"),
+                "series": [],
+            }
+
         with ThreadPoolExecutor(2) as ex:
             f_min = ex.submit(
                 self._get_json,
@@ -520,7 +670,44 @@ class IntradaySentimentEngine:
         zt_stock_map: Optional[Dict[str, Dict[str, Any]]] = None,
         market_turnover_yi: Optional[float] = None,
         total_zt_count: int = 0,
+        target_date: Optional[str] = None,
     ) -> Dict[str, Any]:
+        if target_date:
+            arc = self._disk_load(self._disk_path(f"prev_close_{target_date}.json")) or {}
+            arc_th = arc.get("themes")
+            if isinstance(arc_th, dict) and any(len(arc_th.get(k) or []) > 0 for k in ("main_attack", "concept_inflow", "industry_inflow")):
+                prev_archive = self._disk_load(self._disk_path(f"prev_close_{prev}.json")) if prev else None
+                out = identify_main_attack(
+                    arc_th.get("concept_inflow") or [],
+                    arc_th.get("concept_hot") or [],
+                    arc_th.get("industry_inflow") or [],
+                    arc_th.get("industry_hot") or [],
+                    zt_ind_today,
+                    prev_archive=prev_archive,
+                    zt_stocks_today=zt_stocks_today,
+                )
+                if arc_th.get("main_attack"):
+                    out["main_attack"] = arc_th["main_attack"]
+                for k in ("concept_inflow", "concept_hot", "concept_outflow", "industry_inflow", "industry_hot", "industry_outflow"):
+                    out[k] = arc_th.get(k) or []
+                out["available"] = True
+                out["prev_theme_note"] = f"已从 {target_date} 收盘快照还原当日主攻题材与大资金龙头结构。"
+                return out
+
+            return {
+                "available": False,
+                "main_attack": [],
+                "concept_inflow": [],
+                "concept_hot": [],
+                "concept_outflow": [],
+                "industry_inflow": [],
+                "industry_hot": [],
+                "industry_outflow": [],
+                "prev_hot_tracking": [],
+                "prev_theme_archive_available": False,
+                "prev_theme_note": f"历史日 {target_date} 未存档当日板块与概念实时资金快照，以下严格隔离今日热点数据以免混淆。",
+            }
+
         raw: Dict[str, List[Dict[str, Any]]] = {
             "concept_inflow": [], "concept_hot": [], "concept_outflow": [],
             "industry_inflow": [], "industry_hot": [], "industry_outflow": [],
@@ -626,34 +813,54 @@ class IntradaySentimentEngine:
         return out
 
     # ---------- 6. 核心指数与风格剪刀差 ----------
-    def fetch_indices_and_style(self) -> Dict[str, Any]:
-        codes = ",".join(c for c, _ in INTRADAY_INDEX_CODES)
-        txt = self._get_text(f"https://qt.gtimg.cn/q={codes}", timeout=8.0, encoding="gbk")
-        if not txt:
-            return {"available": False, "indices": []}
+    def fetch_indices_and_style(self, target_date: Optional[str] = None) -> Dict[str, Any]:
+        if target_date:
+            def _one(sym_name: Tuple[str, str]) -> Optional[Dict[str, Any]]:
+                sym, cname = sym_name
+                secid = ("1." if sym.startswith("sh") else "0.") + sym[2:]
+                rows = [r for r in self._index_daily_kline(secid, 60) if r.get("date") and r["date"] <= target_date]
+                if not rows or rows[-1]["date"] != target_date:
+                    return None
+                last = rows[-1]
+                amt = last.get("amount")
+                return {
+                    "symbol": sym,
+                    "name": cname,
+                    "price": _r(last.get("close"), 2),
+                    "pct": _r(last.get("pct"), 2),
+                    "amount_yi": _r(amt / 1e8, 1) if amt is not None else None,
+                }
 
-        name_map = dict(INTRADAY_INDEX_CODES)
-        indices = []
-        for line in txt.strip().splitlines():
-            if "=" not in line or "~" not in line:
-                continue
-            var, body = line.split("=", 1)
-            sym = var.replace("v_", "").strip()
-            parts = body.strip('"; ').split("~")
-            if len(parts) < 38:
-                continue
-            price = _f(parts[3])
-            pct = _f(parts[32])
-            amt_wan = _f(parts[37])
-            if price is None:
-                continue
-            indices.append({
-                "symbol": sym,
-                "name": name_map.get(sym, parts[1]),
-                "price": _r(price, 2),
-                "pct": _r(pct, 2),
-                "amount_yi": _r(amt_wan / 1e4, 1) if amt_wan is not None else None,
-            })
+            with ThreadPoolExecutor(4) as ex:
+                indices = [r for r in ex.map(_one, INTRADAY_INDEX_CODES) if r is not None]
+        else:
+            codes = ",".join(c for c, _ in INTRADAY_INDEX_CODES)
+            txt = self._get_text(f"https://qt.gtimg.cn/q={codes}", timeout=8.0, encoding="gbk")
+            if not txt:
+                return {"available": False, "indices": []}
+
+            name_map = dict(INTRADAY_INDEX_CODES)
+            indices = []
+            for line in txt.strip().splitlines():
+                if "=" not in line or "~" not in line:
+                    continue
+                var, body = line.split("=", 1)
+                sym = var.replace("v_", "").strip()
+                parts = body.strip('"; ').split("~")
+                if len(parts) < 38:
+                    continue
+                price = _f(parts[3])
+                pct = _f(parts[32])
+                amt_wan = _f(parts[37])
+                if price is None:
+                    continue
+                indices.append({
+                    "symbol": sym,
+                    "name": name_map.get(sym, parts[1]),
+                    "price": _r(price, 2),
+                    "pct": _r(pct, 2),
+                    "amount_yi": _r(amt_wan / 1e4, 1) if amt_wan is not None else None,
+                })
 
         imap = {x["symbol"]: x for x in indices}
         small = (imap.get("sh000852") or {}).get("pct")
@@ -729,15 +936,29 @@ class IntradaySentimentEngine:
             self._disk_save(path, pts)
         return pts
 
+    def archived_intraday_dates(self) -> Dict[str, List[str]]:
+        if not os.path.isdir(self.cache_dir):
+            return {"full": [], "prev_close": [], "timeline": []}
+        names = os.listdir(self.cache_dir)
+
+        def _pick(prefix: str) -> List[str]:
+            return sorted(
+                (f[len(prefix):len(prefix) + 10] for f in names if f.startswith(prefix) and f.endswith(".json") and len(f) >= len(prefix) + 15),
+                reverse=True,
+            )
+
+        return {"full": _pick("full_"), "prev_close": _pick("prev_close_"), "timeline": _pick("timeline_")}
+
     def archive_close_snapshot(self, force: bool = False, now: Optional[datetime] = None) -> Optional[Dict[str, Any]]:
-        """收盘后归档当日热点/资金/宽度/情绪基线, 供次日作为昨日对比依据"""
+        """收盘后归档当日热点/资金/宽度/情绪基线及完整全貌, 供次日对比与历史复盘"""
         now = now or datetime.now()
         cal = self.resolve_dates(now)
         d = cal["today"]
         if not force and d == now.strftime("%Y-%m-%d") and now.time() < dtime(15, 2):
             return None
         path = self._disk_path(f"prev_close_{d}.json")
-        if not force and os.path.exists(path):
+        full_path = self._disk_path(f"full_{d}.json")
+        if not force and os.path.exists(path) and os.path.exists(full_path):
             return self._disk_load(path)
         rep = self.build_intraday(force=True, now=now)
         snap = {
@@ -753,12 +974,23 @@ class IntradaySentimentEngine:
             "limits_today": rep.get("limits", {}).get("today"),
         }
         self._disk_save(path, snap)
+        self._disk_save(full_path, rep)
         return snap
 
     # ---------- 主装配入口 ----------
-    def build_intraday(self, force: bool = False, now: Optional[datetime] = None) -> Dict[str, Any]:
+    def build_intraday(
+        self,
+        force: bool = False,
+        now: Optional[datetime] = None,
+        target_date: Optional[str] = None,
+    ) -> Dict[str, Any]:
         now = now or datetime.now()
         cal = self.resolve_dates(now)
+        if target_date and target_date != cal["today"]:
+            datetime.strptime(target_date, "%Y-%m-%d")
+            if target_date < cal["today"]:
+                return self._build_intraday_replay(target_date, cal, force=force, now=now)
+
         today, prev, phase = cal["today"], cal["prev"], cal["phase"]
         ttl = 20.0 if phase in ("trading_am", "trading_pm") else 180.0
         key = f"intraday:{today}"
@@ -815,7 +1047,8 @@ class IntradaySentimentEngine:
 
             return {
                 "type": "intraday",
-                "version": "4.0.0",
+                "version": "4.1.0",
+                "is_replay": False,
                 "date": today,
                 "weekday": _weekday(today),
                 "prev_date": prev,
@@ -847,6 +1080,136 @@ class IntradaySentimentEngine:
 
         with self._build_lock:
             return self._cached(key, ttl, _compute, force=force)
+
+    def _resolve_prev_for_replay(self, target_date: str, cal: Dict[str, Any]) -> Optional[str]:
+        dates = list(cal.get("dates") or [])
+        prev_list = [d for d in dates if d < target_date]
+        if prev_list:
+            return prev_list[-1]
+        rows = self._index_daily_kline("1.000001", 120)
+        longer = [r["date"] for r in rows if r.get("date") and r["date"] < target_date]
+        return longer[-1] if longer else None
+
+    def _build_intraday_replay(
+        self,
+        target_date: str,
+        cal: Dict[str, Any],
+        force: bool = False,
+        now: Optional[datetime] = None,
+    ) -> Dict[str, Any]:
+        now = now or datetime.now()
+        key = f"intraday_replay:{target_date}"
+
+        def _load() -> Dict[str, Any]:
+            if not force:
+                full_disk = self._disk_load(self._disk_path(f"full_{target_date}.json"))
+                if isinstance(full_disk, dict) and full_disk.get("date") == target_date:
+                    rep = dict(full_disk)
+                    rep["is_replay"] = True
+                    rep["replay_source"] = "full_archive"
+                    rep["phase"] = "replay"
+                    rep["phase_label"] = "历史完整归档复盘"
+                    rep["replay_coverage"] = {
+                        "source": "full_archive",
+                        "label": "100% 完整收盘归档回放（全维度含盘中分时曲线、宽度、资金与主攻题材）",
+                    }
+                    return rep
+
+            t0 = time.time()
+            prev = self._resolve_prev_for_replay(target_date, cal)
+            with ThreadPoolExecutor(5) as ex:
+                f_tv = ex.submit(self.fetch_turnover_comparison, target_date, prev, True)
+                f_lim = ex.submit(self.fetch_limit_comparison, target_date, prev, True)
+                f_br = ex.submit(self.fetch_breadth, target_date, prev, True)
+                f_cf = ex.submit(self.fetch_capital_flow, target_date, prev, True)
+                f_idx = ex.submit(self.fetch_indices_and_style, target_date)
+                turnover = f_tv.result()
+                limits = f_lim.result()
+                breadth = f_br.result()
+                capital_flow = f_cf.result()
+                indices_style = f_idx.result()
+
+            lim_today = limits.get("today") or {}
+            lim_prev = limits.get("prev") or {}
+            zt_names = [s.get("name") for g in (lim_today.get("ladder") or []) for s in (g.get("stocks") or []) if s.get("name")]
+            themes = self.fetch_themes_and_main_attack(
+                prev,
+                lim_today.get("industries") or [],
+                zt_stocks_today=zt_names,
+                zt_stock_map=lim_today.get("zt_stock_map"),
+                market_turnover_yi=turnover.get("today_cum_yi"),
+                total_zt_count=int(lim_today.get("limit_up") or 0),
+                target_date=target_date,
+            )
+
+            score_today = compute_sentiment_score(lim_today, breadth, turnover, capital_flow, themes, is_prev=False)
+            score_prev = compute_sentiment_score(lim_prev, breadth, turnover, capital_flow, themes, is_prev=True)
+
+            timeline = self.load_timeline(target_date)
+            prev_timeline = self.load_timeline(prev) if prev else []
+
+            decision = evaluate_participation_decision(
+                turnover, lim_today, lim_prev, breadth, capital_flow, indices_style,
+                themes, score_today, score_prev, timeline,
+            )
+            compare_rows = _build_compare_rows(
+                turnover, lim_today, lim_prev, breadth, capital_flow, score_today, score_prev,
+            )
+
+            has_tv_series = bool(turnover.get("series"))
+            has_br = bool(breadth.get("available"))
+            has_cf = bool(capital_flow.get("available"))
+            has_th = bool(themes.get("available"))
+            cov_parts = ["涨跌停/连板/昨涨停池:已回溯", "指数风格:已回溯"]
+            cov_parts.append("成交额:" + ("分时对齐" if has_tv_series else "日度汇总"))
+            cov_parts.append("涨跌分布:" + ("已还原" if has_br else "未存档"))
+            cov_parts.append("主力资金:" + ("日频已还原" if has_cf else "未存档"))
+            cov_parts.append("主攻题材:" + ("已还原" if has_th else "未存档"))
+
+            return {
+                "type": "intraday",
+                "version": "4.1.0",
+                "is_replay": True,
+                "replay_source": "reconstructed",
+                "replay_coverage": {
+                    "source": "reconstructed",
+                    "label": " · ".join(cov_parts),
+                    "has_turnover_series": has_tv_series,
+                    "has_breadth": has_br,
+                    "has_capital_flow": has_cf,
+                    "has_themes": has_th,
+                },
+                "date": target_date,
+                "weekday": _weekday(target_date),
+                "prev_date": prev,
+                "prev_weekday": _weekday(prev) if prev else None,
+                "phase": "replay",
+                "phase_label": "历史收盘复盘",
+                "generated_at": f"{target_date} 收盘复盘（还原于 {now.strftime('%H:%M:%S')}）",
+                "color_rule": "红涨绿跌",
+                "decision": decision,
+                "sentiment": {
+                    **score_today,
+                    "prev_score": score_prev.get("score"),
+                    "prev_label": score_prev.get("label"),
+                    "prev_used_dims": score_prev.get("used_dims"),
+                    "delta": decision.get("delta_score"),
+                },
+                "compare_rows": compare_rows,
+                "turnover": turnover,
+                "limits": limits,
+                "breadth": breadth,
+                "capital_flow": capital_flow,
+                "themes": themes,
+                "indices_style": indices_style,
+                "timeline": timeline,
+                "prev_timeline": prev_timeline,
+                "elapsed_sec": round(time.time() - t0, 2),
+                "disclaimer": "历史复盘模式：严格隔离未来数据，未存档维度的情绪权重已自动重归一化，不保证与盘中瞬间完全一致。",
+            }
+
+        with self._build_lock:
+            return self._cached(key, 1800.0, _load, force=force)
 
     def sample_intraday(self) -> Optional[Dict[str, Any]]:
         """供调度器盘中定时保活并采样轨迹点"""

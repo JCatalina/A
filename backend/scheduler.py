@@ -284,6 +284,8 @@ class RefreshScheduler(threading.Thread):
                     self.report.build_focus()
                     if self.intraday is not None:
                         self.intraday.archive_close_snapshot(force=True)
+                    if self.volume_pulse is not None:
+                        self.volume_pulse.archive_daily_snapshot(force=True)
                     if self.journal is not None:
                         self.journal.sync_and_verify_all()
                     logger.info("Post-close market report finished")

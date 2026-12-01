@@ -7,6 +7,7 @@ import { getOrInitChart, resizeCharts } from "../../core/charts.js";
 import { store } from "../../core/store.js";
 
 const pulseGuard = createRequestGuard();
+const pulseCacheByDate = new Map();
 let currentPulseSymbol = "sh000001";
 let selectedPulseSegId = null;
 
@@ -32,15 +33,33 @@ function _formatBarReadout(bar) {
 export async function loadVolumePulseData(opts = {}) {
     const force = !!opts.force;
     const silent = !!opts.silent;
+    const dateStr = opts.date !== undefined ? opts.date : store.selectedDate;
+    if (silent && dateStr) return;
+
     const reqId = pulseGuard.next();
     const metaEl = document.getElementById("pulseMetaInfo");
-    if (!silent && metaEl) metaEl.textContent = "拉取五指数 5m 分时…";
+    if (!force && dateStr && pulseCacheByDate.has(dateStr)) {
+        store.volumePulseData = pulseCacheByDate.get(dateStr);
+        if (!store.volumePulseData.indices?.[currentPulseSymbol]) {
+            currentPulseSymbol = store.volumePulseData.default_symbol || "sh000001";
+        }
+        renderVolumePulsePanel(store.volumePulseData);
+        return;
+    }
+
+    if (!silent && metaEl) metaEl.textContent = dateStr ? `回放 ${dateStr} 五指数 5m 分时…` : "拉取五指数 5m 分时…";
     try {
-        const res = await fetch(`/api/index/volume-pulse${force ? "?force=true" : ""}`);
+        const qs = new URLSearchParams();
+        if (force) qs.set("force", "true");
+        if (dateStr) qs.set("date", dateStr);
+        const qStr = qs.toString();
+        const res = await fetch(`/api/index/volume-pulse${qStr ? `?${qStr}` : ""}`);
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const js = await res.json();
         if (!pulseGuard.isLatest(reqId)) return;
+        if ((store.selectedDate || null) !== (dateStr || null)) return;
         if (js.status !== "success" || !js.data) throw new Error(js.message || "分时量价数据拉取失败");
+        if (dateStr) pulseCacheByDate.set(dateStr, js.data);
         store.volumePulseData = js.data;
         if (!store.volumePulseData.indices?.[currentPulseSymbol]) {
             currentPulseSymbol = store.volumePulseData.default_symbol || "sh000001";
@@ -110,10 +129,17 @@ export function renderVolumePulsePanel(data) {
 
     const item = indicesMap[currentPulseSymbol];
     if (!item || item.status !== "ok") {
+        const liveEl = document.getElementById("pulseLiveText");
+        if (liveEl) liveEl.textContent = data.is_replay ? `历史回放 · ${data.trade_date || "--"}` : "5m分时实时";
+        const metaEl = document.getElementById("pulseMetaInfo");
+        if (metaEl && data.is_replay) {
+            metaEl.textContent = `${data.trade_date || "--"} · ${item?.reason || "超出5m接口约10~15交易日回溯窗口且无存档"}`;
+        }
         const banner = document.getElementById("pulseDiagnosisBanner");
         if (banner) {
             banner.className = "pulse-diag-banner tone-neutral";
-            banner.innerHTML = `<div class="pulse-diag-top"><span class="pulse-verdict-pill tone-neutral">该指数数据暂缺</span></div><p class="pulse-diag-desc">未能获取到 ${escapeHtml(currentPulseSymbol)} 的 5 分钟历史序列。</p>`;
+            const msg = item?.reason || `未能获取到 ${currentPulseSymbol} 的 5 分钟历史序列。`;
+            banner.innerHTML = `<div class="pulse-diag-top"><span class="pulse-verdict-pill tone-neutral">${data.is_replay ? "历史5m超窗/无存档" : "该指数数据暂缺"}</span></div><p class="pulse-diag-desc">${escapeHtml(msg)}</p>`;
         }
         const segGrid = document.getElementById("pulseSegmentsGrid");
         if (segGrid) segGrid.innerHTML = `<div class="report-empty">暂无波段数据</div>`;
@@ -122,7 +148,11 @@ export function renderVolumePulsePanel(data) {
     }
 
     const liveEl = document.getElementById("pulseLiveText");
-    if (liveEl) liveEl.textContent = `5m分时实时 · ${item.asof_time || "--"}`;
+    if (liveEl) {
+        liveEl.textContent = data.is_replay
+            ? `⏪ 历史收盘回放 · ${item.trade_date || data.trade_date || "--"}${data.archived ? "（盘后存档）" : ""}`
+            : `5m分时实时 · ${item.asof_time || "--"}`;
+    }
     const metaEl = document.getElementById("pulseMetaInfo");
     if (metaEl) {
         const srcTag = item.source === "sina_5m" ? "新浪兜底" : "腾讯直连";

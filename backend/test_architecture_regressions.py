@@ -66,6 +66,7 @@ class ArchitectureContractTests(unittest.TestCase):
             "/api/report/review": "GET",
             "/api/report/focus": "GET",
             "/api/report/dates": "GET",
+            "/api/market/trading-dates": "GET",
             "/api/report/archive-snapshot": "POST",
             "/api/intraday/sentiment": "GET",
             "/api/intraday/archive": "POST",
@@ -73,7 +74,7 @@ class ArchitectureContractTests(unittest.TestCase):
             "/api/prediction/generate": "POST",
             "/api/prediction/verify": "POST",
         }
-        self.assertEqual(len(expected), 30)
+        self.assertEqual(len(expected), 31)
         for path, method in expected.items():
             self.assertIn(path, route_map, f"Missing route: {path}")
             self.assertIn(method, route_map[path], f"Method {method} missing on {path}")
@@ -154,6 +155,102 @@ class ArchitectureContractTests(unittest.TestCase):
         sched.register_intraday_job("good", _good_job)
         sched.warm_intraday()
         self.assertEqual(called, ["bad", "good"])
+
+    def test_point_in_time_replay_isolation_index_ice_scanner(self):
+        import pandas as pd
+        from index_engine import IndexEngine
+        from ice_engine import IceEngine
+        from scanner_engine import ScannerEngine
+
+        # 1. IndexEngine 点时间截断且不调用实时行情、不污染实时缓存
+        idx = IndexEngine()
+        dates = [f"2026-11-{d:02d}" for d in range(1, 29)]
+        sample_df = pd.DataFrame({
+            "date": dates,
+            "open": [3000 + i for i in range(len(dates))],
+            "close": [3005 + i for i in range(len(dates))],
+            "high": [3010 + i for i in range(len(dates))],
+            "low": [2995 + i for i in range(len(dates))],
+            "volume": [100000 + i * 100 for i in range(len(dates))],
+            "amount": [1e9 for _ in dates],
+            "change_pct": [0.5 for _ in dates],
+        })
+        idx.fetch_index_kline = lambda symbol, scale, count=150, include_realtime=True, asof_date=None: (
+            sample_df[sample_df["date"] <= asof_date].reset_index(drop=True) if asof_date else sample_df.copy()
+        )
+        rt_called = []
+        idx.fetch_index_realtime = lambda sym: rt_called.append(sym) or {"close": 9999.0, "change_pct": 9.9, "date": "2026-11-28"}
+        replay_res = idx.analyze_index_macro("sh000001", "240", asof_date="2026-11-20")
+        self.assertEqual(rt_called, [])
+        self.assertTrue(replay_res["is_replay"])
+        self.assertEqual(replay_res["asof_date"], "2026-11-20")
+        self.assertEqual(replay_res["daily_kline_full"][-1]["date"], "2026-11-20")
+        self.assertNotIn("sh000001:240", idx._macro_cache)
+
+        # 2. IceEngine 点时间截断、禁止触发 calibrate、禁止调用 fetch_live_sentiment
+        ice = IceEngine()
+        ice._load_calibration = lambda sym: {
+            "symbol": sym, "asof_date": "2026-11-28",
+            "baseline_rebound_hit_10d_pct": 40.0,
+            "vol_model": {"validation": {"status": "insufficient_oos", "n": 20}},
+        }
+        ice.build_frame = lambda sym, lookback=4000: pd.DataFrame({
+            "date": ["2026-11-26", "2026-11-27", "2026-11-28"],
+            "sigma10_pct": [3.5, 4.0, 9.5],
+            "ret20": [-1.0, -2.0, 5.0],
+            "dev_ma20": [-1.0, -1.5, 3.0],
+            "ret60": [1.0, 0.5, 4.0],
+            "consec_down": [1, 2, 0],
+            "vol_ratio20": [0.9, 1.1, 1.8],
+            "margin5d_pct": [0.2, 0.1, 1.0],
+            "ice_p_ret20": [0.3, 0.4, 0.8],
+            "ice_p_dev": [0.3, 0.4, 0.8],
+            "ice_p_vol": [0.4, 0.5, 0.9],
+            "ice_p_margin": [0.4, 0.5, 0.8],
+            "ice_p_ret60": [0.5, 0.5, 0.7],
+            "ice_p_consec": [0.6, 0.7, 0.2],
+        })
+        calib_calls = []
+        live_calls = []
+        ice.calibrate = lambda sym: calib_calls.append(sym) or {}
+        ice.fetch_live_sentiment = lambda: live_calls.append(1) or {"up_count": 9999}
+        ice_res = ice.predict("sh000001", asof_date="2026-11-27")
+        self.assertEqual(ice_res["status"], "success")
+        self.assertTrue(ice_res["is_replay"])
+        self.assertEqual(ice_res["asof_date"], "2026-11-27")
+        self.assertEqual(calib_calls, [])
+        self.assertEqual(live_calls, [])
+        self.assertNotIn("sh000001", ice._pred_cache)
+
+        # 3. ScannerEngine 点时间截断、禁用 factor_model 防前视、禁用今日 stock_info 换手率
+        fake_fetcher = MagicMock()
+        all_days = [f"2026-08-{(i % 28) + 1:02d}" for i in range(65)]
+        all_days = pd.date_range("2026-08-01", periods=90, freq="B").strftime("%Y-%m-%d").tolist()
+        stock_df = pd.DataFrame({
+            "date": all_days,
+            "open": [100.0 + i * 0.2 for i in range(len(all_days))],
+            "close": [100.5 + i * 0.2 for i in range(len(all_days))],
+            "high": [101.0 + i * 0.2 for i in range(len(all_days))],
+            "low": [99.5 + i * 0.2 for i in range(len(all_days))],
+            "volume": [10000.0 + i * 50 for i in range(len(all_days))],
+            "change_pct": [0.4 for _ in all_days],
+        })
+        stock_df.attrs["adjustment"] = "qfq"
+        fake_fetcher.get_stock_list.return_value = [{"code": "600519", "name": "贵州茅台", "turnover": 9.99}]
+        fake_fetcher.get_kline.return_value = stock_df
+        fake_fetcher.get_stock_name.return_value = "贵州茅台"
+        fake_fetcher.get_stock_industry.return_value = "白酒"
+        fake_factor = MagicMock()
+        scanner = ScannerEngine(fake_fetcher, factor_engine=fake_factor)
+        cutoff = all_days[-5]
+        st_res = scanner.analyze_single_stock("600519", period="daily", asof_date=cutoff)
+        self.assertIsNotNone(st_res)
+        self.assertTrue(st_res["is_replay"])
+        self.assertEqual(st_res["asof_date"], cutoff)
+        self.assertEqual(st_res["kline_chart_data"][-1]["date"], cutoff)
+        self.assertEqual(st_res["turnover"], 0.0)
+        self.assertFalse(st_res["factor_model"]["available"])
+        fake_factor.score.assert_not_called()
 
 
 if __name__ == "__main__":

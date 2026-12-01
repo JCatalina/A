@@ -30,7 +30,7 @@ def qq_multiday_to_trends(days_list: Any) -> List[str]:
 
     parsed_days.sort(key=lambda x: x[0])
     out: List[str] = []
-    for iso_date, rows in parsed_days[-3:]:
+    for iso_date, rows in parsed_days[-5:]:
         prev_cum_amt: Optional[float] = None
         for line in rows:
             parts = str(line).strip().split()

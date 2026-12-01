@@ -139,6 +139,7 @@ globalThis.fetch = async () => {
 // 动态导入真实 ES Modules
 // ---------------------------------------------------------------------------
 const formatMod = await import("./core/format.js");
+const storeMod = await import("./core/store.js");
 const pollerMod = await import("./core/poller.js");
 const mainMod = await import("./main.js");
 const stockMod = await import("./pages/stock/index.js");
@@ -183,8 +184,12 @@ async function main() {
     assert.ok(allCss.includes("@media (max-width: 768px)"));
 
     const shellHtml = fs.readFileSync(path.join(__dirname, "index.html"), "utf8");
-    assert.ok(shellHtml.includes('/static/styles/main.css?v=4.0.0'));
-    assert.ok(shellHtml.includes('type="module" src="/static/main.js?v=4.0.0"'));
+    assert.ok(shellHtml.includes('/static/styles/main.css?v=4.1.1'));
+    assert.ok(shellHtml.includes('type="module" src="/static/main.js?v=4.1.1"'));
+    assert.ok(shellHtml.includes('id="globalDateBar"'));
+    assert.ok(shellHtml.includes('id="globalDateBtn"'));
+    assert.ok(shellHtml.includes('id="globalPrevDayBtn"'));
+    assert.ok(shellHtml.includes('id="globalReplayNotice"'));
     assert.ok(shellHtml.includes('id="workspaceRoot"'));
     assert.ok(!shellHtml.includes("/static/app.js") && !shellHtml.includes("/static/style.css") && !shellHtml.includes("/static/guide_data.js"));
 
@@ -192,6 +197,7 @@ async function main() {
         shellHtml, stockTemplate, macroTemplate, usMacroTemplate, mrdiTemplate,
         newsTemplate, intradayTemplate, reviewTemplate, focusTemplate, guideTemplate,
     ].join("\n");
+    assert.ok(allMarkup.includes('id="intradayReplayBanner"'));
 
     assert.ok(!allMarkup.includes("高胜率"), "forbidden word 高胜率 in markup");
     assert.ok(!allMarkup.includes("多头期望"), "forbidden word 多头期望 in markup");
@@ -210,6 +216,10 @@ async function main() {
     assert.deepEqual(mainMod.parseHashRoute("#/stock/300750"), { tab: "stock", opts: { code: "300750" } });
     assert.deepEqual(mainMod.parseHashRoute("#/intraday"), { tab: "intraday", opts: {} });
     assert.deepEqual(mainMod.parseHashRoute("#/guide"), { tab: "guide", opts: {} });
+    assert.deepEqual(mainMod.parseHashRoute("#/review?date=2026-11-27"), { tab: "review", opts: { date: "2026-11-27" } });
+    assert.deepEqual(mainMod.parseHashRoute("#/stock/600519?date=2026-11-27"), { tab: "stock", opts: { code: "600519", date: "2026-11-27" } });
+    assert.equal(mainMod.buildHashRoute("review", { date: "2026-11-27" }), "#/review?date=2026-11-27");
+    assert.equal(mainMod.buildHashRoute("stock", { code: "600519", date: "2026-11-27" }), "#/stock/600519?date=2026-11-27");
 
     // 按需挂载验证：首次切换到 index 与 us 时 workspaceRoot 子节点应分别为 1、2，再次切回 index 不重复挂载
     const rootEl = element("workspaceRoot");
@@ -240,7 +250,23 @@ async function main() {
     assert.equal(globalHits, 2);
     assert.equal(indexHits, 1);
     assert.equal(intradayHits, 1);
+    pollerMod.setWorkspacePollingPaused(true);
+    pollerMod.tickPoller();
+    assert.equal(globalHits, 3);
+    assert.equal(intradayHits, 1);
+    pollerMod.setWorkspacePollingPaused(false);
+    pollerMod.tickPoller();
+    assert.equal(intradayHits, 2);
     pollerMod.resetPoller();
+
+    // 验证全局日期 store 切换发出事件
+    const dateEvents = [];
+    const offDate = storeMod.on("date:changed", (p) => dateEvents.push(p));
+    assert.equal(storeMod.setSelectedDate("2026-11-27"), "2026-11-27");
+    assert.equal(storeMod.store.selectedDate, "2026-11-27");
+    assert.equal(storeMod.setSelectedDate(null), null);
+    assert.equal(dateEvents.length, 2);
+    offDate();
 
     // -----------------------------------------------------------------------
     // 3. 个股评分与横截面因子披露回归

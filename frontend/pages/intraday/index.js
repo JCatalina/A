@@ -17,6 +17,7 @@ const INTRADAY_CHART_IDS = [
 ];
 
 const intradayGuard = createRequestGuard();
+const intradayCacheByDate = new Map();
 let intradayThemeTab = "concept_inflow";
 let intradayLadderViewMode = "today";
 const expandedRichThemeKeys = new Set();
@@ -29,17 +30,37 @@ function resizeIntradayCharts() {
 export async function loadIntradaySentiment(opts = {}) {
     const force = !!opts.force;
     const silent = !!opts.silent;
+    const dateStr = opts.date !== undefined ? opts.date : store.selectedDate;
+    if (silent && dateStr) return;
+
     const reqId = intradayGuard.next();
     const timeEl = document.getElementById("intradayUpdateTime");
-    if (!silent && timeEl) timeEl.textContent = "同步盘中数据…";
+    if (!force && dateStr && intradayCacheByDate.has(dateStr)) {
+        store.intradayData = intradayCacheByDate.get(dateStr);
+        renderIntradaySentiment(store.intradayData);
+        if (timeEl) timeEl.textContent = `历史回放 ${store.intradayData.date || dateStr}`;
+        return;
+    }
+
+    if (!silent && timeEl) timeEl.textContent = dateStr ? `回放 ${dateStr} 盘中情绪…` : "同步盘中数据…";
     try {
-        const res = await fetch(`/api/intraday/sentiment${force ? "?force=true" : ""}`);
+        const qs = new URLSearchParams();
+        if (force) qs.set("force", "true");
+        if (dateStr) qs.set("date", dateStr);
+        const qStr = qs.toString();
+        const res = await fetch(`/api/intraday/sentiment${qStr ? `?${qStr}` : ""}`);
         const js = await res.json();
         if (!intradayGuard.isLatest(reqId)) return;
+        if ((store.selectedDate || null) !== (dateStr || null)) return;
         if (js.status !== "success" || !js.data) throw new Error(js.message || "盘中数据拉取失败");
+        if (dateStr) intradayCacheByDate.set(dateStr, js.data);
         store.intradayData = js.data;
         renderIntradaySentiment(store.intradayData);
-        if (timeEl) timeEl.textContent = `更新 ${store.intradayData.generated_at || "—"} · 耗时 ${store.intradayData.elapsed_sec ?? "—"}s`;
+        if (timeEl) {
+            timeEl.textContent = js.data.is_replay || js.data.phase === "replay"
+                ? `历史回放 ${store.intradayData.date || dateStr}`
+                : `更新 ${store.intradayData.generated_at || "—"} · 耗时 ${store.intradayData.elapsed_sec ?? "—"}s`;
+        }
     } catch (e) {
         if (!intradayGuard.isLatest(reqId)) return;
         if (timeEl) timeEl.textContent = "拉取失败: " + (e.message || e);
@@ -52,6 +73,7 @@ export async function loadIntradaySentiment(opts = {}) {
 
 export function renderIntradaySentiment(d) {
     if (!d) return;
+    const isReplay = Boolean(d.is_replay || d.phase === "replay");
     const titleEl = document.getElementById("intradayTitle");
     if (titleEl) {
         const prevTxt = d.prev_date ? ` vs 昨日 ${d.prev_date}` : "";
@@ -59,8 +81,24 @@ export function renderIntradaySentiment(d) {
     }
     const phaseEl = document.getElementById("intradayPhaseBadge");
     if (phaseEl) {
-        phaseEl.textContent = d.phase_label || "盘面同步";
-        phaseEl.className = `intraday-phase-badge phase-${d.phase || "closed"}`;
+        phaseEl.textContent = isReplay ? "历史收盘回放" : (d.phase_label || "盘面同步");
+        phaseEl.className = `intraday-phase-badge phase-${isReplay ? "replay" : (d.phase || "closed")}`;
+    }
+    const replayBanner = document.getElementById("intradayReplayBanner");
+    if (replayBanner) {
+        if (isReplay) {
+            const cov = d.replay_coverage || {};
+            const sourceDesc = cov.source === "full_archive"
+                ? "命中当日收盘全量存档（完整保留日内分时量能、涨跌停池、主攻题材与风控闸门）"
+                : "当日无收盘全量存档，已基于点时间日K、60日主力资金与存档宽度/涨跌停重构，并对缺失维度动态重归一化权重";
+            const missTxt = Array.isArray(cov.missing_dims) && cov.missing_dims.length
+                ? ` · 缺失维度：${cov.missing_dims.join("、")}`
+                : "";
+            replayBanner.innerHTML = `<strong>⏪ 历史盘面回放（${escapeHtml(d.date || "")}）：</strong>${escapeHtml(sourceDesc)}${escapeHtml(missTxt)}`;
+            replayBanner.style.display = "block";
+        } else {
+            replayBanner.style.display = "none";
+        }
     }
     const discEl = document.getElementById("intradayDisclaimer");
     if (discEl && d.disclaimer) discEl.textContent = d.disclaimer;
@@ -652,6 +690,7 @@ export function mount(rootEl) {
     bindIntradayEvents();
 
     registerWorkspace("intraday", () => {
+        if (store.selectedDate) return;
         const auto = document.getElementById("intradayAutoRefreshToggle");
         if (auto && !auto.checked) return;
         loadIntradaySentiment({ silent: true });
@@ -660,14 +699,21 @@ export function mount(rootEl) {
     return mountedEl;
 }
 
-export function onEnter() {
-    if (store.intradayData) {
+export function onEnter(opts = {}) {
+    const targetDate = opts?.date !== undefined ? opts.date : store.selectedDate;
+    if (targetDate) {
+        loadIntradaySentiment({ date: targetDate });
+    } else if (store.intradayData && !store.intradayData.is_replay && store.intradayData.phase !== "replay") {
         renderIntradaySentiment(store.intradayData);
         loadIntradaySentiment({ silent: true });
     } else {
-        loadIntradaySentiment();
+        loadIntradaySentiment({ date: null });
     }
     setTimeout(() => resizeIntradayCharts(), 120);
+}
+
+export function onDateChange(date) {
+    loadIntradaySentiment({ date });
 }
 
 export function onLeave() {}

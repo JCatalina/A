@@ -3,6 +3,7 @@
  */
 import { escapeHtml, rptPct, rptNum, rptTone, rptCard, chartTheme } from "../../core/format.js";
 import { getOrInitChart, resizeCharts } from "../../core/charts.js";
+import { store } from "../../core/store.js";
 import { registerWorkspace } from "../../core/poller.js";
 import { reviewTemplate } from "./review_template.js";
 
@@ -20,7 +21,7 @@ const REVIEW_CHART_IDS = [
 ];
 
 let reviewReportData = null;
-let reviewLoadedOnce = false;
+const reviewCacheByKey = new Map();
 let mountedEl = null;
 
 function resizeReportCharts() {
@@ -29,20 +30,37 @@ function resizeReportCharts() {
 
 export async function loadReviewReport(force = false, opts = {}) {
     const silent = !!(opts && opts.silent);
-    if (reviewLoadedOnce && !force && reviewReportData) {
+    const dateStr = opts && opts.date !== undefined ? opts.date : store.selectedDate;
+    if (silent && dateStr) return;
+    const cacheKey = dateStr || "latest";
+    if (!force && reviewCacheByKey.has(cacheKey)) {
+        reviewReportData = reviewCacheByKey.get(cacheKey);
         renderReviewReport(reviewReportData);
+        const t = document.getElementById("reviewUpdateTime");
+        if (t && reviewReportData) {
+            t.textContent = dateStr
+                ? `历史复盘 ${reviewReportData.date || dateStr}`
+                : `生成于 ${reviewReportData.generated_at || "—"} · 耗时 ${reviewReportData.elapsed_sec || "—"}s`;
+        }
         return;
     }
     const t = document.getElementById("reviewUpdateTime");
-    if (t && !silent) t.textContent = "拉取复盘日报…";
+    if (t && !silent) t.textContent = dateStr ? `加载 ${dateStr} 复盘日报…` : "拉取复盘日报…";
     try {
-        const res = await fetch("/api/report/review");
+        const qs = dateStr ? `?date=${encodeURIComponent(dateStr)}` : "";
+        const res = await fetch(`/api/report/review${qs}`);
         const js = await res.json();
         if (js.status !== "success") throw new Error(js.message || "加载失败");
+        reviewCacheByKey.set(cacheKey, js.data);
+        const activeKey = store.selectedDate || "latest";
+        if (activeKey !== cacheKey) return;
         reviewReportData = js.data;
-        reviewLoadedOnce = true;
         renderReviewReport(reviewReportData);
-        if (t) t.textContent = `生成于 ${reviewReportData.generated_at || "—"} · 耗时 ${reviewReportData.elapsed_sec || "—"}s`;
+        if (t) {
+            t.textContent = dateStr
+                ? `历史复盘 ${reviewReportData.date || dateStr}`
+                : `生成于 ${reviewReportData.generated_at || "—"} · 耗时 ${reviewReportData.elapsed_sec || "—"}s`;
+        }
     } catch (e) {
         if (!silent) {
             if (t) t.textContent = "加载失败: " + (e.message || e);
@@ -485,9 +503,13 @@ export function mount(rootEl) {
     return mountedEl;
 }
 
-export function onEnter() {
-    loadReviewReport();
+export function onEnter(opts = {}) {
+    loadReviewReport(false, { date: opts?.date });
     setTimeout(() => resizeReportCharts(), 120);
+}
+
+export function onDateChange(date) {
+    loadReviewReport(false, { date });
 }
 
 export function onLeave() {}

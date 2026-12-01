@@ -335,6 +335,54 @@ class TestSentimentAndRiskGates(unittest.TestCase):
         self.assertEqual(badges["工业富联"], "权重龙头")
         self.assertEqual(badges["蘅东光"], "弹性前排")
 
+    def test_intraday_historical_replay_archive_and_reconstruct(self):
+        import json
+        import tempfile
+        from engines.intraday.engine import IntradaySentimentEngine
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            eng = IntradaySentimentEngine(cache_dir=tmpdir)
+            eng._index_daily_kline = lambda secid, count=30: [
+                {"date": "2026-11-24", "close": 3480.0, "amount": 6000e8, "pct": 0.2},
+                {"date": "2026-11-25", "close": 3476.0, "amount": 6500e8, "pct": -0.1},
+                {"date": "2026-11-26", "close": 3477.0, "amount": 6100e8, "pct": 0.03},
+                {"date": "2026-11-27", "close": 3606.0, "amount": 9200e8, "pct": 3.71},
+            ]
+            # 1. 命中全量收盘存档 full_{date}.json 时直接读盘返回并标记 replay
+            full_path = os.path.join(tmpdir, "full_2026-11-26.json")
+            with open(full_path, "w", encoding="utf-8") as f:
+                json.dump({
+                    "date": "2026-11-26", "prev_date": "2026-11-25", "phase": "closed",
+                    "sentiment": {"score": 71.5, "label": "偏强"},
+                }, f, ensure_ascii=False)
+            archived_list = eng.archived_intraday_dates()
+            self.assertIn("2026-11-26", archived_list["full"])
+            hit = eng.build_intraday(target_date="2026-11-26")
+            self.assertTrue(hit["is_replay"])
+            self.assertEqual(hit["phase"], "replay")
+            self.assertEqual(hit["replay_coverage"]["source"], "full_archive")
+            self.assertNotIn("intraday", eng._mem)
+
+            # 2. 无 full_{date}.json 时基于点时间历史重算，缺分时维度时动态降级且不污染实时缓存键
+            eng.fetch_turnover_comparison = lambda *a, **kw: {
+                "available": True, "is_final": True, "early_estimate": False,
+                "today_cum_yi": 16000.0, "estimated_full_yi": 16000.0, "prev_full_yi": 14000.0,
+                "same_time_diff_pct": 14.3, "volume_label": "放量", "series": [],
+            }
+            eng.fetch_limit_comparison = lambda *a, **kw: {
+                "today": {"available": False}, "prev": {"available": False},
+            }
+            eng.fetch_breadth = lambda *a, **kw: {"available": True, "up": 3500, "down": 1500, "up_ratio": 70.0, "median_pct": 1.2}
+            eng.fetch_capital_flow = lambda *a, **kw: {"available": True, "main_net_yi": 120.0, "series": []}
+            eng.fetch_themes_and_main_attack = lambda *a, **kw: {"available": False, "top_concepts": [], "main_attack": []}
+            eng.fetch_indices_and_style = lambda *a, **kw: {"available": True, "indices": [], "style": {}}
+            rec = eng.build_intraday(target_date="2026-11-25")
+            self.assertTrue(rec["is_replay"])
+            self.assertEqual(rec["phase"], "replay")
+            self.assertEqual(rec["replay_coverage"]["source"], "reconstructed")
+            self.assertIsNotNone(rec["sentiment"]["score"])
+            self.assertNotIn("intraday", eng._mem)
+
 
 if __name__ == "__main__":
     unittest.main()

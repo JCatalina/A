@@ -26,13 +26,73 @@ def get_market_review(date: Optional[str] = Query(None, description="交易日 Y
 
 
 @router.get("/api/report/focus")
-def get_market_focus():
+def get_market_focus(date: Optional[str] = Query(None, description="历史复盘交易日 YYYY-MM-DD, 缺省取最新前瞻晨报")):
     """次日(或今日盘前)重点关注晨报: 全球定调 / A股盘面 / 核心板块龙头 / 盯盘要点"""
     try:
-        data = services.market_report.build_focus()
+        data = services.market_report.build_focus(target_date=date)
         return {"status": "success", "data": data}
     except Exception as e:
         logger.exception("focus report failed")
+        return JSONResponse(status_code=500, content={"status": "error", "message": str(e)})
+
+
+@router.get("/api/market/trading-dates")
+def get_trading_dates(limit: int = Query(30, ge=1, le=90, description="返回最近交易日数量")):
+    """统一全局历史交易日历与各模块存档覆盖情况"""
+    try:
+        cal = services.market_report.resolve_dates()
+        all_dates = list(cal.get("trading_dates") or [])
+        recent = list(reversed(all_dates[-limit:]))
+        latest_trade = recent[0] if recent else cal.get("base")
+        yesterday_trade = recent[1] if len(recent) > 1 else cal.get("prev")
+
+        rep_arch = services.market_report.archived_dates()
+        rev_set = set(rep_arch.get("review") or [])
+        foc_set = set(rep_arch.get("focus") or [])
+        snap_set = set(rep_arch.get("snapshot") or [])
+
+        intra_arch = services.intraday_engine.archived_intraday_dates()
+        full_set = set(intra_arch.get("full") or [])
+        prev_close_set = set(intra_arch.get("prev_close") or [])
+        tl_set = set(intra_arch.get("timeline") or [])
+
+        pulse_set = set(services.volume_pulse_engine.archived_pulse_dates())
+
+        week_cn = "一二三四五六日"
+        from datetime import datetime as _dt
+        items = []
+        for idx, d in enumerate(recent):
+            try:
+                wd = "周" + week_cn[_dt.strptime(d, "%Y-%m-%d").weekday()]
+            except Exception:
+                wd = ""
+            items.append({
+                "date": d,
+                "weekday": wd,
+                "is_latest": idx == 0,
+                "is_yesterday": idx == 1,
+                "coverage": {
+                    "review_archived": d in rev_set,
+                    "focus_archived": d in foc_set,
+                    "breadth_snapshot": d in snap_set,
+                    "intraday_full": d in full_set,
+                    "intraday_prev_close": d in prev_close_set,
+                    "intraday_timeline": d in tl_set,
+                    "pulse_archived": d in pulse_set,
+                },
+            })
+
+        return {
+            "status": "success",
+            "data": {
+                "latest": latest_trade,
+                "yesterday": yesterday_trade,
+                "base_report": cal.get("base"),
+                "dates": items,
+            },
+        }
+    except Exception as e:
+        logger.exception("trading dates failed")
         return JSONResponse(status_code=500, content={"status": "error", "message": str(e)})
 
 

@@ -752,34 +752,77 @@ class IceEngine:
     # ------------------------------------------------------------------
     # 预测: TTL 内直返，过期同步核验，失败时不返回旧概率
     # ------------------------------------------------------------------
-    def predict(self, symbol: str = "sh000001") -> Dict[str, Any]:
-        symbol = self.normalize_symbol(symbol)
-        now = time.time()
-        ent = self._pred_cache.get(symbol)
-        if ent:
-            if now - ent[0] < PRED_TTL:
-                return ent[1]
-
-        res = self._predict_sync(symbol)
-        if res.get("status") == "success":
-            self._pred_cache[symbol] = (time.time(), res)
-        else:
-            self._pred_cache.pop(symbol, None)
+    @staticmethod
+    def _load_archive_sentiment(asof_date: str) -> Dict[str, Any]:
+        """历史模式从本地收盘存档读取宽度/涨跌停，严禁抓取当日实时情绪。"""
+        d = str(asof_date).strip()[:10]
+        snap_path = os.path.join(CACHE_DIR, "reports", f"snapshot_{d}.json")
+        pools_path = os.path.join(CACHE_DIR, "intraday", f"pools_{d}.json")
+        res: Dict[str, Any] = {"available": False, "source": "archive", "asof_date": d}
+        try:
+            if os.path.exists(snap_path):
+                with open(snap_path, "r", encoding="utf-8") as f:
+                    snap = json.load(f)
+                if snap.get("available"):
+                    res.update({
+                        "available": True,
+                        "up_count": snap.get("up"),
+                        "down_count": snap.get("down"),
+                        "flat_count": snap.get("flat"),
+                        "up_ratio_pct": snap.get("up_ratio"),
+                        "amount_yi": snap.get("amount_yi"),
+                    })
+        except Exception:
+            pass
+        try:
+            if os.path.exists(pools_path):
+                with open(pools_path, "r", encoding="utf-8") as f:
+                    pools = json.load(f)
+                res["limit_up"] = pools.get("limit_up_count")
+                res["limit_down"] = pools.get("limit_down_count")
+                res["broken_count"] = pools.get("broken_count")
+                if res.get("limit_up") is not None:
+                    res["available"] = True
+        except Exception:
+            pass
+        if not res["available"]:
+            res["reason"] = f"历史日期 {d} 暂无当日盘后全市场宽度存档"
         return res
 
-    def _predict_sync(self, symbol: str) -> Dict[str, Any]:
-        """同步计算 10日阈值穿越概率 (无缓存逻辑)"""
+    def predict(self, symbol: str = "sh000001", asof_date: Optional[str] = None) -> Dict[str, Any]:
         symbol = self.normalize_symbol(symbol)
+        asof = str(asof_date).strip()[:10] if asof_date else None
+        cache_key = f"{symbol}:asof:{asof}" if asof else symbol
+        now = time.time()
+        ent = self._pred_cache.get(cache_key)
+        if ent:
+            ttl = 3600 if asof else PRED_TTL
+            if now - ent[0] < ttl:
+                return ent[1]
+
+        res = self._predict_sync(symbol, asof_date=asof)
+        if res.get("status") == "success":
+            self._pred_cache[cache_key] = (time.time(), res)
+        else:
+            self._pred_cache.pop(cache_key, None)
+        return res
+
+    def _predict_sync(self, symbol: str, asof_date: Optional[str] = None) -> Dict[str, Any]:
+        """同步计算 10日阈值穿越概率 (无缓存逻辑)；asof_date 非空时严格截断至该日且不自动触发在线校准。"""
+        symbol = self.normalize_symbol(symbol)
+        asof = str(asof_date).strip()[:10] if asof_date else None
         calib = self._load_calibration(symbol) or {}
         if "vol_model" not in calib:
             return {"status": "unavailable", "message": "校准数据缺失"}
 
         # ret60 needs 60 warm-up rows plus the full 250-row percentile window.
         frame = self.build_frame(symbol, lookback=HISTORY_BARS)
+        if asof and not frame.empty:
+            frame = frame[frame["date"].astype(str).str[:10] <= asof].reset_index(drop=True)
         if frame.empty:
             return {"status": "unavailable", "message": "指数K线获取失败"}
         row = frame.iloc[-1]
-        if str(row["date"]) != calib.get("asof_date"):
+        if not asof and str(row["date"]) != calib.get("asof_date"):
             calib = self.calibrate(symbol)
             if "vol_model" not in calib or calib.get("asof_date") != str(row["date"]):
                 return {"status": "unavailable", "symbol": symbol, "message": "校准与行情日期不一致"}
@@ -814,7 +857,7 @@ class IceEngine:
             band90 = [round(-1.645 * sigma10, 1), round(1.645 * sigma10, 1)]
             band_method = "normal_quantile_fallback"
 
-        live = self.fetch_live_sentiment()
+        live = self._load_archive_sentiment(asof) if asof else self.fetch_live_sentiment()
         factors = {
             "price_ret20_pct": round(float(row["ret20"]), 2),
             "price_dev_ma20_pct": round(float(row["dev_ma20"]), 2),
@@ -830,13 +873,14 @@ class IceEngine:
             "calibrated_on": calib.get("symbol", symbol),
             "model_version": MODEL_VERSION,
             "asof_date": str(row["date"]),
+            "is_replay": bool(asof),
             "probability_status": ("vol_conditional_validated"
                                    if validation.get("status") == "validated_oos_skill"
                                    else "vol_conditional_unvalidated"),
             "validation": {k: v for k, v in validation.items()
                            if k not in ("predictions", "baselines", "outcomes", "origins")},
             "ci_method": "oos_reliability_bucket_wilson",
-            "update_time": pd.Timestamp.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "update_time": f"{row['date']} 收盘回放" if asof else pd.Timestamp.now().strftime("%Y-%m-%d %H:%M:%S"),
             "ice_score_0_100": score,
             "ice_score_status": "state_gauge_not_in_probability" if score is not None else "incomplete_features",
             "missing_features": missing,
