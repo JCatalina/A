@@ -1,0 +1,116 @@
+"""个股检索、单股多维量化分析、全市场策略扫描、横截面因子模型与点时间评估报告路由"""
+from __future__ import annotations
+
+import json
+import os
+from typing import Literal, Optional
+
+from fastapi import APIRouter, BackgroundTasks, Query
+from fastapi.responses import JSONResponse
+
+from core.runtime import EVAL_DIR, services
+
+router = APIRouter(tags=["stock"])
+
+StrategyName = Literal["ALL", "SUPPORT_PULLBACK", "BREAKOUT_PRESSURE", "MAIN_WAVE_TREND", "OVERSOLD_DIVERGENCE"]
+
+
+@router.get("/api/stock/list")
+def get_stocks(query: Optional[str] = Query(None, description="搜索关键词：代码/名称")):
+    """获取或搜索股票列表"""
+    stocks = services.data_fetcher.get_stock_list()
+    if query:
+        q = query.strip().upper()
+        stocks = [
+            s for s in stocks
+            if q in s["code"] or q in s["name"] or q in s["industry"]
+        ]
+    return {"status": "success", "total": len(stocks), "data": stocks[:60]}
+
+
+@router.get("/api/stock/analysis")
+def get_stock_analysis(
+    code: str = Query(..., description="股票代码，如 600519 或 000001"),
+    period: Literal["daily", "weekly"] = Query("daily", description="K线周期: daily 或 weekly"),
+):
+    """获取指定股票的完整多维指标、支撑/压力带与量化交易计划"""
+    result = services.scanner_engine.analyze_single_stock(code, period=period)
+    if not result:
+        return JSONResponse(status_code=404, content={"status": "error", "message": f"未找到股票 {code} 的行情数据或K线数据不足"})
+    return {"status": "success", "data": result}
+
+
+@router.post("/api/screener/run")
+def trigger_screener(
+    background_tasks: BackgroundTasks,
+    strategy: StrategyName = Query("ALL", description="策略类别: ALL, SUPPORT_PULLBACK, BREAKOUT_PRESSURE, MAIN_WAVE_TREND, OVERSOLD_DIVERGENCE"),
+    limit: int = Query(120, ge=1, le=500, description="扫描股票数量 (1~500)"),
+):
+    """启动后台全市场/活跃池批量扫描选股"""
+    if services.scanner_engine.is_scanning:
+        return {"status": "running", "message": "已有扫描任务正在执行中", "progress": services.scanner_engine.scan_progress}
+    background_tasks.add_task(services.scanner_engine.scan_market, strategy, limit)
+    return {"status": "started", "message": f"已启动策略 {strategy} 的全市场扫描任务", "progress": 0}
+
+
+@router.get("/api/screener/status")
+def get_screener_status():
+    """获取当前扫描进度状态"""
+    return {
+        "status": "success",
+        "is_scanning": services.scanner_engine.is_scanning,
+        "progress": services.scanner_engine.scan_progress,
+    }
+
+
+@router.get("/api/screener/results")
+def get_screener_results(strategy: StrategyName = Query("ALL")):
+    """
+    获取最新选股结果。
+    联动约定：扫描结果只存于 last_results["ALL"]（全量命中），本接口按策略实时过滤，
+    保证"全部/单策略"各视图与最新一次扫描严格一致；无任何结果时填充演示数据(带 is_demo 标记)。
+    """
+    all_res = services.scanner_engine.last_results.get("ALL", [])
+    if not all_res:
+        all_res = services.scanner_engine.ensure_demo_results()
+
+    if strategy == "ALL":
+        res = all_res
+    else:
+        res = [r for r in all_res if strategy in r.get("matched_strategies", [])]
+
+    return {
+        "status": "success",
+        "strategy": strategy,
+        "total": len(res),
+        "data": res,
+    }
+
+
+@router.get("/api/factor/latest")
+def get_factor_model_report(top: int = Query(30, ge=0, le=200, description="附带综合分位最高的前 N 只")):
+    """横截面因子模型的走前评估报告 (factor_engine) + 最新截面综合分位最高的标的"""
+    if not services.factor_engine.report:
+        return JSONResponse(
+            status_code=404,
+            content={"status": "error", "message": "因子模型尚未构建 (启动后后台构建约 1~2 分钟, 或执行 python run_factor_eval.py)"},
+        )
+    return {
+        "status": "success",
+        "data": {
+            "report": services.factor_engine.report,
+            "top": services.factor_engine.top_table(top),
+            "asof_date": services.factor_engine._asof,
+        },
+    }
+
+
+@router.get("/api/eval/latest")
+def get_latest_eval():
+    """读取最近一次点时间评估报告 (由 `python run_eval.py` 离线生成)"""
+    path = os.path.join(EVAL_DIR, "latest.json")
+    if not os.path.exists(path):
+        return JSONResponse(status_code=404, content={"status": "error", "message": "尚无评估报告，请在 backend 目录执行 python run_eval.py"})
+    with open(path, "r", encoding="utf-8") as fh:
+        return {"status": "success", "data": json.load(fh)}
+

@@ -1,0 +1,218 @@
+export const stockTemplate = `
+        <main class="main-workspace" id="stockWorkspace">
+
+            <!-- 左侧核心分析看板 (占 70% 宽) -->
+            <section class="left-chart-panel">
+                <!-- 个股主状态卡片 -->
+                <div class="stock-summary-bar" id="stockSummaryBar">
+                    <div class="stock-name-tag">
+                        <h1 class="stock-title" id="stockTitle">贵州茅台</h1>
+                        <span class="stock-code-badge" id="stockCodeBadge">600519.SH</span>
+                        <span class="stock-industry-badge" id="stockIndustryBadge">白酒</span>
+                    </div>
+                    <div class="stock-price-box">
+                        <span class="current-price" id="currentPrice">--</span>
+                        <span class="change-pct-badge" id="changePct">--%</span>
+                    </div>
+                    <div class="stock-metrics-group">
+                        <div class="metric-item">
+                            <span class="m-label">换手率</span>
+                            <span class="m-val" id="metricTurnover">--%</span>
+                        </div>
+                        <div class="metric-item">
+                            <span class="m-label">获利盘比例</span>
+                            <span class="m-val" id="metricProfitRatio">--%</span>
+                        </div>
+                        <div class="metric-item">
+                            <span class="m-label">90%筹码集中度</span>
+                            <span class="m-val" id="metricConc90">--%</span>
+                        </div>
+                        <div class="metric-item">
+                            <span class="m-label">周K大趋势</span>
+                            <span class="m-val highlight" id="metricWeeklyTrend">--</span>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- 图表控制与副图切换栏 -->
+                <div class="chart-toolbar">
+                    <div class="period-toggle-group">
+                        <button class="tab-btn active" data-period="daily">日K线 (短线波段)</button>
+                        <button class="tab-btn" data-period="weekly">周K线 (中线大势)</button>
+                    </div>
+                    <div class="indicator-layers-group">
+                        <label class="layer-checkbox"><input type="checkbox" id="layerSupport" checked> <span>🟢
+                                强支撑带(S1-S3)</span></label>
+                        <label class="layer-checkbox"><input type="checkbox" id="layerResistance" checked> <span>🔴
+                                强压力带(R1-R3)</span></label>
+                        <label class="layer-checkbox"><input type="checkbox" id="layerBoll" checked>
+                            <span>布林通道</span></label>
+                        <label class="layer-checkbox"><input type="checkbox" id="layerChips" checked>
+                            <span>右侧筹码直方图</span></label>
+                    </div>
+                    <div class="subchart-toggle-group">
+                        <span class="sub-label">副图:</span>
+                        <button class="sub-btn active" data-sub="MACD">MACD背离</button>
+                        <button class="sub-btn" data-sub="KDJ">KDJ动量</button>
+                        <button class="sub-btn" data-sub="VOL">成交量</button>
+                    </div>
+                </div>
+
+                <!-- K线与筹码分布图表容器 -->
+                <div class="charts-master-container">
+                    <div class="kline-viewport" id="klineChart"></div>
+                    <!-- 筹码分布横向侧挂图 -->
+                    <div class="chips-viewport" id="chipsChart"></div>
+                </div>
+
+                <!-- 关键支撑/压力带共振明细表 -->
+                <div class="levels-detail-card">
+                    <div class="card-header-sm">
+                        <span class="header-icon">🎯</span>
+                        <span class="header-title">多维支撑位与压力位共振解析矩阵</span>
+                        <span class="header-tip">（基于筹码密集峰、大周期生命线、前高低结构、缺口与黄金分割共振聚类）</span>
+                    </div>
+                    <div class="levels-grid" id="levelsGrid">
+                        <!-- 动态填充支撑与压力条目 -->
+                    </div>
+                </div>
+            </section>
+
+            <!-- 右侧决策与智能选股面板 (占 30% 宽) -->
+            <aside class="right-decision-panel">
+
+                <!-- 1. AI与量化走势概率预测罗盘 -->
+                <div class="glass-card prediction-compass-card">
+                    <div class="card-header">
+                        <span class="header-badge">SCORE</span>
+                        <h2>多头综合评分与交易信号</h2>
+                    </div>
+
+                    <!-- 评分主展示 -->
+                    <div class="probability-hero-box">
+                        <div class="prob-dial-wrap">
+                            <div class="prob-gauge" id="probGaugeChart"></div>
+                            <div class="prob-score-center">
+                                <span class="prob-number" id="bullishProbNum">--</span>
+                                <span class="prob-unit">分</span>
+                                <span class="prob-subtext"
+                                    title="0–100分技术规则评分，尚未校准为概率；旧字段仅作评分兼容，不代表未来收益">多头评分（未校准）</span>
+                            </div>
+                        </div>
+
+                        <!-- 交易信号胶囊 -->
+                        <div class="signal-capsule" id="signalCapsule">
+                            <div class="signal-icon" id="signalIcon">⭐</div>
+                            <div class="signal-info">
+                                <div class="signal-title" id="signalTitle">正在计算中...</div>
+                                <div class="signal-desc" id="signalDesc">综合多维技术特征计算中</div>
+                            </div>
+                        </div>
+                    </div>
+
+                    <!-- 历史相似形态对比栏 -->
+                    <div class="historical-backtest-box">
+                        <div class="ht-title" title="单股样本内价格路径描述，未完整建模交易执行；旧报告不适用于新版评分，不代表未来胜率">📊 历史相似形态命中率（样本内 ·
+                            非可交易回测）：</div>
+                        <div class="ht-grid">
+                            <div class="ht-col">
+                                <span class="ht-lbl">5日历史命中率</span>
+                                <span class="ht-val" id="htWin5d">--%</span>
+                            </div>
+                            <div class="ht-col">
+                                <span class="ht-lbl">10日历史命中率</span>
+                                <span class="ht-val highlight" id="htWin10d">--%</span>
+                            </div>
+                            <div class="ht-col">
+                                <span class="ht-lbl">20日历史命中率</span>
+                                <span class="ht-val" id="htWin20d">--%</span>
+                            </div>
+                        </div>
+                    </div>
+
+                    <!-- 横截面因子分 (走前验证的量价因子模型, 仅为相对强弱的统计倾向) -->
+                    <div class="historical-backtest-box factor-model-box" id="factorModelBox">
+                        <div class="ht-title" id="factorTitle">🧮 横截面因子分位（走前验证 · 相对强弱倾向，非方向判断）</div>
+                        <div class="ht-grid">
+                            <div class="ht-col">
+                                <span class="ht-lbl">池内综合分位</span>
+                                <span class="ht-val highlight" id="factorPct">--</span>
+                            </div>
+                            <div class="ht-col">
+                                <span class="ht-lbl">样本外 Rank-IC / t</span>
+                                <span class="ht-val" id="factorIc">--</span>
+                            </div>
+                            <div class="ht-col">
+                                <span class="ht-lbl">Q5 vs Q1 跑赢中位数概率</span>
+                                <span class="ht-val" id="factorBeat">--</span>
+                            </div>
+                        </div>
+                        <div class="ht-note" id="factorDrivers"></div>
+                    </div>
+
+                    <!-- 四维量化评分雷达图 -->
+                    <div class="radar-chart-container" id="radarChart"></div>
+                </div>
+
+                <!-- 2. 结构化量化交易计划卡 (Trade Plan) -->
+                <div class="glass-card trade-plan-card">
+                    <div class="card-header">
+                        <span class="header-badge cyan">PLAN</span>
+                        <h2>结构化量化交易计划</h2>
+                    </div>
+                    <div class="plan-content" id="planContent">
+                        <div class="plan-row">
+                            <span class="plan-label">🎯 建议建仓区间:</span>
+                            <span class="plan-val font-mono green" id="planEntry">-- ~ --</span>
+                        </div>
+                        <div class="plan-row">
+                            <span class="plan-label">🚀 目标止盈位 (R1):</span>
+                            <span class="plan-val font-mono cyan" id="planTp1">-- (<span
+                                    id="planTp1Gain">--%</span>)</span>
+                        </div>
+                        <div class="plan-row">
+                            <span class="plan-label">🛡️ 极限防守止损 (S1):</span>
+                            <span class="plan-val font-mono red" id="planSl">-- (<span
+                                    id="planSlRisk">--%</span>)</span>
+                        </div>
+                        <div class="plan-row divider">
+                            <span class="plan-label">⚖️ 期望盈亏比 (R:R):</span>
+                            <span class="plan-val highlight-gold" id="planRr">-- : 1 (<span
+                                    id="planRrQuality">--</span>)</span>
+                        </div>
+                        <div class="plan-row">
+                            <span class="plan-label">⏱️ 建议持仓周期:</span>
+                            <span class="plan-val" id="planPeriod">--</span>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- 3. 规则筛选选股雷达池 (Screener Radar) -->
+                <div class="glass-card screener-card">
+                    <div class="card-header">
+                        <span class="header-badge gold">SCREENER</span>
+                        <h2>规则筛选选股雷达池</h2>
+                    </div>
+
+                    <!-- 全局环境联动提示条 (v3.8.0: 同步大周期 + 小周期共振 + 情绪闸门) -->
+                    <div class="screener-env-bar" id="screenerEnvBar" style="display: none;"></div>
+
+                    <!-- 策略切换标签 -->
+                    <div class="screener-tabs">
+                        <button class="sc-tab active" data-strategy="ALL">全部规则筛选</button>
+                        <button class="sc-tab" data-strategy="SUPPORT_PULLBACK">回踩强支撑</button>
+                        <button class="sc-tab" data-strategy="BREAKOUT_PRESSURE">放量突破</button>
+                        <button class="sc-tab" data-strategy="MAIN_WAVE_TREND">中线主升浪</button>
+                        <button class="sc-tab" data-strategy="OVERSOLD_DIVERGENCE">超跌背离</button>
+                    </div>
+
+                    <!-- 选股列表 -->
+                    <div class="screener-list" id="screenerList">
+                        <div class="screener-loading">正在载入规则筛选标的...</div>
+                    </div>
+                </div>
+
+            </aside>
+        </main>
+`;
+

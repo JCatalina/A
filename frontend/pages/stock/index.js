@@ -1,0 +1,731 @@
+/**
+ * 个股量化分析与选股雷达池工作区
+ */
+import { escapeHtml, formatCodeBadge } from "../../core/format.js";
+import { createRequestGuard } from "../../core/api.js";
+import { getOrInitChart, resizeCharts } from "../../core/charts.js";
+import { store, on, navigateToMacroSubView } from "../../core/store.js";
+import { registerWorkspace } from "../../core/poller.js";
+import { stockTemplate } from "./template.js";
+
+export const STOCK_NAMES = {
+    "600519": "贵州茅台", "300750": "宁德时代", "300308": "中际旭创", "002594": "比亚迪",
+    "300033": "同花顺", "601127": "赛力斯", "002475": "立讯精密", "600900": "长江电力",
+    "601318": "中国平安", "000858": "五粮液", "300059": "东方财富", "002230": "科大讯飞",
+    "601899": "紫金矿业", "600036": "招商银行", "603259": "药明康德", "002415": "海康威视",
+    "300274": "阳光电源", "002460": "赣锋锂业", "600418": "江淮汽车", "300418": "昆仑万维",
+    "601138": "工业富联", "600111": "北方稀土", "000333": "美的集团", "600030": "中信证券",
+    "002241": "歌尔股份", "603993": "洛阳钼业", "300124": "汇川技术", "601988": "中国银行",
+    "600050": "中国联通", "000001": "平安银行", "601857": "中国石油", "601288": "农业银行",
+    "600028": "中国石化", "000002": "万科A", "600276": "恒瑞医药", "601012": "隆基绿能",
+    "300760": "迈瑞医疗", "601668": "中国建筑", "601398": "工商银行", "600019": "宝钢股份",
+};
+
+const stockGuard = createRequestGuard();
+let screenerPollPending = false;
+let screenerLastSig = null;
+let mountedEl = null;
+
+const layers = {
+    support: true,
+    resistance: true,
+    boll: true,
+    chips: true,
+};
+
+function getStockCharts() {
+    return {
+        klineChartInst: getOrInitChart("klineChart"),
+        chipsChartInst: getOrInitChart("chipsChart"),
+        probGaugeInst: getOrInitChart("probGaugeChart"),
+        radarChartInst: getOrInitChart("radarChart"),
+    };
+}
+
+export async function loadStockAnalysis(code, period = store.currentPeriod, autoScroll = true) {
+    const requestId = stockGuard.next();
+    try {
+        store.currentStockCode = code;
+        store.currentPeriod = period;
+
+        const res = await fetch(`/api/stock/analysis?code=${encodeURIComponent(code)}&period=${encodeURIComponent(period)}`);
+        const json = await res.json();
+        if (!stockGuard.isLatest(requestId)) return;
+        if (json.status !== "success" || !json.data) {
+            if (typeof alert === "function") alert("未能获取股票数据，请检查代码是否正确（如 600519 或 300033）");
+            return;
+        }
+
+        store.currentStockData = json.data;
+        renderStockSummary(json.data);
+        renderKlineAndSubchart(json.data);
+        renderChipsDistribution(json.data.chips, json.data.price);
+        renderPredictionAndPlan(json.data);
+        renderLevelsMatrix(json.data.clustered_levels);
+
+        if (autoScroll && typeof window !== "undefined") {
+            window.scrollTo({ top: 0, behavior: "smooth" });
+        }
+    } catch (e) {
+        console.error("Error loading stock analysis", e);
+    }
+}
+
+export function renderStockSummary(data) {
+    const set = (id, v) => { const el = document.getElementById(id); if (el) el.innerText = v; };
+    set("stockTitle", data.name);
+    set("stockCodeBadge", formatCodeBadge(data.code));
+    set("stockIndustryBadge", data.industry || "主板");
+
+    const priceEl = document.getElementById("currentPrice");
+    const chgEl = document.getElementById("changePct");
+    const isUp = data.change_pct >= 0;
+
+    if (priceEl) {
+        priceEl.innerText = data.price.toFixed(2);
+        priceEl.style.color = isUp ? "#e11d48" : "#059669";
+    }
+    if (chgEl) {
+        chgEl.innerText = `${isUp ? "+" : ""}${data.change_pct.toFixed(2)}%`;
+        chgEl.className = `change-pct-badge ${isUp ? "up" : "down"}`;
+        chgEl.style.background = isUp ? "rgba(225, 29, 72, 0.12)" : "rgba(5, 150, 105, 0.12)";
+        chgEl.style.color = isUp ? "#e11d48" : "#059669";
+    }
+
+    set("metricTurnover", data.turnover != null ? `${data.turnover.toFixed(2)}%` : "--%");
+    set("metricProfitRatio", data.chips?.profit_ratio != null ? `${data.chips.profit_ratio}%` : "--%");
+    set("metricConc90", data.chips?.concentration_90 != null ? `${data.chips.concentration_90}%` : "--%");
+    set("metricWeeklyTrend", data.prediction?.weekly_trend_text || "数据不足");
+}
+
+export function renderKlineAndSubchart(data) {
+    const { klineChartInst } = getStockCharts();
+    if (!klineChartInst || !data?.kline_chart_data) return;
+
+    const rawK = data.kline_chart_data;
+    const dates = rawK.map(item => item.date);
+    const kValues = rawK.map(item => [item.open, item.close, item.low, item.high]);
+    const ma5 = rawK.map(item => item.ma5);
+    const ma20 = rawK.map(item => item.ma20);
+    const ma60 = rawK.map(item => item.ma60);
+    const bollUpper = rawK.map(item => item.boll_upper);
+    const bollLower = rawK.map(item => item.boll_lower);
+
+    const markLines = [];
+    const markAreas = [];
+
+    const levels = data.clustered_levels || {};
+    if (layers.support && levels.supports) {
+        levels.supports.forEach((s) => {
+            markLines.push({
+                yAxis: s.center_price,
+                lineStyle: { color: "#059669", type: "dashed", width: s.stars >= 4 ? 2 : 1 },
+                label: {
+                    show: true,
+                    formatter: `${s.label || "S"} 强支撑 ${s.center_price.toFixed(2)} (⭐${s.stars})`,
+                    position: "insideEndBottom",
+                    color: "#059669",
+                    fontSize: 11,
+                    backgroundColor: "rgba(5, 150, 105, 0.12)",
+                    padding: [2, 6],
+                    borderRadius: 3,
+                },
+            });
+            if (s.price_range && s.price_range.length === 2) {
+                markAreas.push([
+                    { yAxis: s.price_range[0], itemStyle: { color: "rgba(5, 150, 105, 0.08)" } },
+                    { yAxis: s.price_range[1] },
+                ]);
+            }
+        });
+    }
+
+    if (layers.resistance && levels.resistances) {
+        levels.resistances.forEach((r) => {
+            markLines.push({
+                yAxis: r.center_price,
+                lineStyle: { color: "#dc2626", type: "dashed", width: r.stars >= 4 ? 2 : 1 },
+                label: {
+                    show: true,
+                    formatter: `${r.label || "R"} 强压力 ${r.center_price.toFixed(2)} (⭐${r.stars})`,
+                    position: "insideEndTop",
+                    color: "#dc2626",
+                    fontSize: 11,
+                    backgroundColor: "rgba(220, 38, 38, 0.12)",
+                    padding: [2, 6],
+                    borderRadius: 3,
+                },
+            });
+            if (r.price_range && r.price_range.length === 2) {
+                markAreas.push([
+                    { yAxis: r.price_range[0], itemStyle: { color: "rgba(220, 38, 38, 0.08)" } },
+                    { yAxis: r.price_range[1] },
+                ]);
+            }
+        });
+    }
+
+    let subSeries = [];
+    const subYAxis = {
+        gridIndex: 1,
+        splitNumber: 3,
+        axisLabel: { color: "#64748b", fontSize: 10 },
+        splitLine: { lineStyle: { color: "#f1f5f9" } },
+    };
+
+    if (store.currentSubchart === "MACD") {
+        const dif = rawK.map(k => k.macd_dif);
+        const dea = rawK.map(k => k.macd_dea);
+        const hist = rawK.map(k => k.macd_hist);
+        subSeries = [
+            {
+                name: "MACD柱",
+                type: "bar",
+                xAxisIndex: 1,
+                yAxisIndex: 1,
+                data: hist.map(val => ({
+                    value: val,
+                    itemStyle: { color: val >= 0 ? "#059669" : "#dc2626", opacity: 0.85 },
+                })),
+            },
+            { name: "DIF", type: "line", xAxisIndex: 1, yAxisIndex: 1, data: dif, showSymbol: false, lineStyle: { color: "#0284c7", width: 1.5 } },
+            { name: "DEA", type: "line", xAxisIndex: 1, yAxisIndex: 1, data: dea, showSymbol: false, lineStyle: { color: "#d97706", width: 1.5 } },
+        ];
+    } else if (store.currentSubchart === "KDJ") {
+        subSeries = [
+            { name: "K", type: "line", xAxisIndex: 1, yAxisIndex: 1, data: rawK.map(k => k.kdj_k), showSymbol: false, lineStyle: { color: "#0284c7", width: 1.2 } },
+            { name: "D", type: "line", xAxisIndex: 1, yAxisIndex: 1, data: rawK.map(k => k.kdj_d), showSymbol: false, lineStyle: { color: "#d97706", width: 1.2 } },
+            { name: "J", type: "line", xAxisIndex: 1, yAxisIndex: 1, data: rawK.map(k => k.kdj_j), showSymbol: false, lineStyle: { color: "#dc2626", width: 1.5 } },
+        ];
+    } else if (store.currentSubchart === "VOL") {
+        subSeries = [{
+            name: "成交量",
+            type: "bar",
+            xAxisIndex: 1,
+            yAxisIndex: 1,
+            data: rawK.map((k) => ({
+                value: k.volume,
+                itemStyle: { color: k.close >= k.open ? "#e11d48" : "#059669" },
+            })),
+        }];
+    }
+
+    const option = {
+        backgroundColor: "transparent",
+        animation: false,
+        tooltip: {
+            trigger: "axis",
+            axisPointer: { type: "cross", lineStyle: { color: "rgba(15, 23, 42, 0.35)", type: "dashed" } },
+            backgroundColor: "rgba(255, 255, 255, 0.98)",
+            borderColor: "#e2e8f0",
+            borderWidth: 1,
+            extraCssText: "box-shadow: 0 8px 24px rgba(15, 23, 42, 0.08); border-radius: 8px;",
+            textStyle: { color: "#0f172a", fontSize: 12 },
+        },
+        axisPointer: { link: [{ xAxisIndex: "all" }] },
+        grid: [
+            { left: 45, right: 30, top: 25, height: "62%" },
+            { left: 45, right: 30, top: "74%", height: "20%" },
+        ],
+        xAxis: [
+            { type: "category", data: dates, boundaryGap: true, axisLine: { lineStyle: { color: "#cbd5e1" } }, axisLabel: { show: false }, splitLine: { show: false } },
+            { type: "category", gridIndex: 1, data: dates, boundaryGap: true, axisLine: { lineStyle: { color: "#cbd5e1" } }, axisLabel: { color: "#64748b", fontSize: 10 }, splitLine: { show: false } },
+        ],
+        yAxis: [
+            { scale: true, position: "right", axisLabel: { color: "#64748b", fontSize: 11 }, splitLine: { lineStyle: { color: "#f1f5f9" } } },
+            subYAxis,
+        ],
+        dataZoom: [{ type: "inside", xAxisIndex: [0, 1], start: 40, end: 100 }],
+        series: [
+            {
+                name: "K线",
+                type: "candlestick",
+                data: kValues,
+                itemStyle: { color: "#e11d48", color0: "#059669", borderColor: "#e11d48", borderColor0: "#059669" },
+                markLine: { symbol: ["none", "none"], data: markLines },
+                markArea: { data: markAreas },
+            },
+            { name: "MA5", type: "line", data: ma5, smooth: true, showSymbol: false, lineStyle: { color: "#2563eb", width: 1.5 } },
+            { name: "MA20", type: "line", data: ma20, smooth: true, showSymbol: false, lineStyle: { color: "#d97706", width: 1.5 } },
+            { name: "MA60", type: "line", data: ma60, smooth: true, showSymbol: false, lineStyle: { color: "#7c3aed", width: 1.5 } },
+            ...(layers.boll ? [
+                { name: "布林上轨", type: "line", data: bollUpper, smooth: true, showSymbol: false, lineStyle: { color: "rgba(100, 116, 139, 0.5)", width: 1.2, type: "dashed" } },
+                { name: "布林下轨", type: "line", data: bollLower, smooth: true, showSymbol: false, lineStyle: { color: "rgba(100, 116, 139, 0.5)", width: 1.2, type: "dashed" } },
+            ] : []),
+            ...subSeries,
+        ],
+    };
+
+    klineChartInst.setOption(option, true);
+}
+
+export function renderChipsDistribution(chips, currentPrice) {
+    const { chipsChartInst } = getStockCharts();
+    if (!chipsChartInst || !chips || !chips.bins) return;
+
+    const bins = chips.bins;
+    const prices = bins.map(b => b.price);
+    const ratios = bins.map(b => b.ratio);
+    const maxRatio = ratios.length ? Math.max(...ratios) : 0;
+
+    const option = {
+        backgroundColor: "transparent",
+        animation: false,
+        tooltip: {
+            trigger: "axis",
+            backgroundColor: "rgba(255, 255, 255, 0.98)",
+            borderColor: "#e2e8f0",
+            borderWidth: 1,
+            extraCssText: "box-shadow: 0 8px 24px rgba(15, 23, 42, 0.08); border-radius: 8px;",
+            textStyle: { color: "#0f172a", fontSize: 12 },
+            formatter: (params) => {
+                const p = params[0];
+                return `价位: <strong>${p.name}元</strong><br/>筹码占比: <strong style="color:var(--neon-green)">${p.value}%</strong>`;
+            },
+        },
+        grid: { left: 5, right: 10, top: 25, bottom: 20 },
+        xAxis: { type: "value", show: false },
+        yAxis: { type: "category", data: prices, position: "right", axisLabel: { show: false }, axisLine: { show: false }, splitLine: { show: false } },
+        series: [{
+            name: "筹码堆积",
+            type: "bar",
+            data: bins.map(b => {
+                const isProfit = b.price <= currentPrice;
+                const isPoc = b.ratio > 0 && b.ratio === maxRatio;
+                let color = isProfit ? "rgba(5, 150, 105, 0.65)" : "rgba(220, 38, 38, 0.65)";
+                if (isPoc) color = "rgba(217, 119, 6, 0.95)";
+                return { value: b.ratio, itemStyle: { color, borderRadius: [0, 2, 2, 0] } };
+            }),
+        }],
+    };
+
+    chipsChartInst.setOption(option, true);
+}
+
+export function renderPredictionAndPlan(data) {
+    const { probGaugeInst, radarChartInst } = getStockCharts();
+    const pred = data.prediction || {};
+    const score = pred.bullish_score ?? pred.bullish_probability;
+    const hasScore = Number.isFinite(score);
+
+    const probNumEl = document.getElementById("bullishProbNum");
+    if (probNumEl) probNumEl.innerText = hasScore ? score.toFixed(1) : "--";
+
+    if (probGaugeInst) {
+        probGaugeInst.setOption({
+            backgroundColor: "transparent",
+            series: [{
+                type: "gauge",
+                startAngle: 180,
+                endAngle: 0,
+                min: 0,
+                max: 100,
+                radius: "100%",
+                center: ["50%", "85%"],
+                splitNumber: 5,
+                axisLine: { lineStyle: { width: 12, color: [[0.4, "#dc2626"], [0.65, "#d97706"], [1, "#059669"]] } },
+                pointer: { icon: "path://M12.8,0.7l12,40.1H0.7L12.8,0.7z", length: "65%", width: 6, offsetCenter: [0, "-10%"], itemStyle: { color: "#0f172a" } },
+                axisTick: { show: false },
+                splitLine: { show: false },
+                axisLabel: { show: false },
+                detail: { show: false },
+                data: hasScore ? [{ value: score }] : [],
+            }],
+        }, true);
+    }
+
+    const capsule = document.getElementById("signalCapsule");
+    const sigTitle = document.getElementById("signalTitle");
+    const sigDesc = document.getElementById("signalDesc");
+    const sigIcon = document.getElementById("signalIcon");
+
+    if (sigTitle) sigTitle.innerText = pred.signal_title || "量化信号分析中";
+    if (sigDesc) sigDesc.innerText = pred.signal_action || "等待触发";
+    if (capsule) {
+        capsule.style.borderColor = pred.signal_color || "var(--neon-green)";
+        capsule.style.background = `${pred.signal_color || "#059669"}15`;
+    }
+    if (sigIcon) sigIcon.innerText = hasScore && score >= 70 ? "🚀" : (hasScore && score <= 40 ? "⚠️" : "⚖️");
+    const qualityWarnings = data.data_quality?.warnings || [];
+    if (sigDesc) sigDesc.innerText += qualityWarnings.length ? ` · ${qualityWarnings.join("；")}` : "";
+
+    const ht = pred.historical_backtest || {};
+    const htInsufficient = ht.status !== "sufficient_data";
+    const htBox = document.querySelector(".historical-backtest-box");
+    const setHt = (id, text, fontSize) => {
+        const el = document.getElementById(id);
+        if (el) {
+            el.innerText = text;
+            el.style.fontSize = fontSize;
+        }
+    };
+    if (htInsufficient) {
+        setHt("htWin5d", "样本不足", "11px");
+        setHt("htWin10d", "样本不足", "11px");
+        setHt("htWin20d", "样本不足", "11px");
+        if (htBox) htBox.title = ht.message || "相似形态样本不足，无法计算有效胜率";
+    } else {
+        setHt("htWin5d", `${ht.win_rate_5d}%`, "");
+        setHt("htWin10d", `${ht.win_rate_10d}%`, "");
+        setHt("htWin20d", `${ht.win_rate_20d}%`, "");
+        if (htBox) htBox.title = `相似样本 ${ht.sample_count} 个；样本内价格路径描述，非可执行交易回测，不代表未来胜率`;
+    }
+
+    renderFactorModel(data.factor_model);
+
+    if (radarChartInst && pred.radar_scores) {
+        const scores = pred.radar_scores;
+        radarChartInst.setOption({
+            backgroundColor: "transparent",
+            radar: {
+                indicator: [
+                    { name: "趋势大势", max: 100 },
+                    { name: "筹码沉淀", max: 100 },
+                    { name: "动量背离", max: 100 },
+                    { name: "空间位置", max: 100 },
+                ],
+                radius: "65%",
+                center: ["50%", "50%"],
+                splitArea: { show: true, areaStyle: { color: ["rgba(241, 245, 249, 0.4)", "rgba(255, 255, 255, 0.6)"] } },
+                splitLine: { lineStyle: { color: "#e2e8f0" } },
+                axisLine: { lineStyle: { color: "#cbd5e1" } },
+                axisName: { color: "#1e293b", fontSize: 11, fontWeight: "bold" },
+            },
+            series: [{
+                type: "radar",
+                data: [{
+                    value: [scores.trend, scores.chips, scores.momentum, scores.position],
+                    name: "量化特征评分",
+                    areaStyle: { color: "rgba(5, 150, 105, 0.2)" },
+                    lineStyle: { color: "#059669", width: 2 },
+                    itemStyle: { color: "#059669" },
+                }],
+            }],
+        }, true);
+    }
+
+    const plan = pred.trade_plan || {};
+    const setPlanText = (id, text) => { const el = document.getElementById(id); if (el) el.innerText = text; };
+    const setPlanHtml = (id, html) => { const el = document.getElementById(id); if (el) el.innerHTML = html; };
+    if (plan.entry_range) {
+        setPlanText("planEntry", `${plan.entry_range[0]} ~ ${plan.entry_range[1]}`);
+        setPlanHtml("planTp1", `${plan.target_tp1} (<span class="cyan">${plan.target_tp1_gain}</span>)`);
+        setPlanHtml("planSl", `${plan.stop_loss} (<span class="red">${plan.stop_loss_risk}</span>)`);
+        setPlanText("planRr", `${plan.rr_ratio} : 1 (${plan.rr_quality})`);
+        setPlanText("planPeriod", plan.holding_period || "3~10个交易日");
+    } else {
+        setPlanText("planEntry", "--");
+        setPlanText("planTp1", "--");
+        setPlanText("planSl", "--");
+        setPlanText("planRr", "--");
+        setPlanText("planPeriod", "--");
+    }
+}
+
+export function renderFactorModel(fm) {
+    const box = document.getElementById("factorModelBox");
+    if (!box) return;
+    const set = (id, text) => { const el = document.getElementById(id); if (el) el.textContent = text; };
+    if (!fm || !fm.available) {
+        set("factorPct", "不可用");
+        set("factorIc", "--");
+        set("factorBeat", "--");
+        set("factorDrivers", fm?.reason ? `原因: ${fm.reason}` : "");
+        box.title = "因子模型未构建或该股历史不足";
+        return;
+    }
+    const ev = fm.evidence || {};
+    const pct = fm.composite_percentile;
+    set("factorPct", Number.isFinite(pct) ? `${pct.toFixed(0)}%${fm.in_universe ? "" : " (池外映射)"}` : "--");
+    set("factorIc", Number.isFinite(ev.oos_rank_ic_mean)
+        ? `${ev.oos_rank_ic_mean.toFixed(3)} / t=${Number.isFinite(ev.oos_rank_ic_nw_t) ? ev.oos_rank_ic_nw_t.toFixed(1) : "--"}`
+        : "--");
+    const beat = ev.quintile_beat_median_prob_pct || {};
+    set("factorBeat", Number.isFinite(beat.Q5) && Number.isFinite(beat.Q1) ? `${beat.Q5}% vs ${beat.Q1}%` : "--");
+    const drivers = (fm.top_drivers || []).map(d => `${d.label}${d.contribution >= 0 ? "+" : "−"}`).join(" · ");
+    const statusMap = {
+        validated_rank_and_mean_spread: "样本外排序与均值价差均显著",
+        validated_rank_only: "样本外排序显著，但等权均值价差不显著（只作相对强弱概率，不是收益策略）",
+        weak_oos_skill: "样本外弱显著，仅供参考",
+        no_oos_edge: "样本外无预测力",
+        insufficient_oos_sample: "样本外样本不足",
+    };
+    set("factorDrivers", `主要驱动: ${drivers || "--"} · ${statusMap[ev.status] || ev.status || ""} · 截至 ${fm.asof_date || "--"}`);
+    box.title = `${fm.interpretation || ""}\n${(ev.caveats || []).join("\n")}`;
+}
+
+export function renderLevelsMatrix(levels) {
+    const grid = document.getElementById("levelsGrid");
+    if (!grid || !levels) return;
+
+    const supports = levels.supports || [];
+    const resistances = levels.resistances || [];
+
+    grid.innerHTML = `
+        <div class="level-column-card">
+            <div class="level-col-title support">
+                <span>🟢 核心支撑价格带 (下探低吸防守)</span>
+                <span>共 ${supports.length} 级</span>
+            </div>
+            ${supports.length === 0 ? '<div style="color: #64748b; font-size: 12px;">当前价下方暂未探测到密集支撑</div>' : supports.map(s => `
+                <div class="level-item-row s-item">
+                    <div class="level-item-header">
+                        <span class="level-label" style="color: var(--neon-green)">${escapeHtml(s.label)} [${s.price_range[0]} - ${s.price_range[1]}]</span>
+                        <span class="level-price">${s.center_price.toFixed(2)}元</span>
+                        <span class="level-stars">${"⭐".repeat(s.stars)}</span>
+                    </div>
+                    <div class="level-sources">
+                        ${s.sources.map(src => `<span class="source-tag">${escapeHtml(src)}</span>`).join("")}
+                    </div>
+                </div>
+            `).join("")}
+        </div>
+
+        <div class="level-column-card">
+            <div class="level-col-title resistance">
+                <span>🔴 核心压力价格带 (冲击冲高止盈)</span>
+                <span>共 ${resistances.length} 级</span>
+            </div>
+            ${resistances.length === 0 ? '<div style="color: #64748b; font-size: 12px;">上方空间广阔，暂无强阻力阻碍</div>' : resistances.map(r => `
+                <div class="level-item-row r-item">
+                    <div class="level-item-header">
+                        <span class="level-label" style="color: var(--neon-red)">${escapeHtml(r.label)} [${r.price_range[0]} - ${r.price_range[1]}]</span>
+                        <span class="level-price">${r.center_price.toFixed(2)}元</span>
+                        <span class="level-stars">${"⭐".repeat(r.stars)}</span>
+                    </div>
+                    <div class="level-sources">
+                        ${r.sources.map(src => `<span class="source-tag">${escapeHtml(src)}</span>`).join("")}
+                    </div>
+                </div>
+            `).join("")}
+        </div>
+    `;
+}
+
+export async function loadScreenerResults(strategy = store.currentScreenerStrategy, opts = {}) {
+    const listEl = document.getElementById("screenerList");
+    if (!listEl) return;
+    const silent = !!opts.silent;
+
+    if (silent && screenerPollPending) return;
+    if (silent) screenerPollPending = true;
+    try {
+        if (store.scanActive) {
+            if (!silent) listEl.innerHTML = '<div class="screener-loading">🚀 全市场扫描进行中，完成后将自动刷新本雷达池...</div>';
+            return;
+        }
+
+        if (!silent) listEl.innerHTML = '<div class="screener-loading">正在匹配规则筛选共振标的...</div>';
+
+        const res = await fetch(`/api/screener/results?strategy=${strategy}`);
+        const json = await res.json();
+        if (json.data && json.data.length > 0) {
+            const sig = json.data.map(i => `${i.code}:${i.price}:${i.matched_strategies?.[0] || ""}`).join("|");
+            if (silent && sig === screenerLastSig) return;
+            screenerLastSig = sig;
+
+            const strategyTagMap = {
+                "SUPPORT_PULLBACK": "回踩支撑",
+                "BREAKOUT_PRESSURE": "放量突破",
+                "MAIN_WAVE_TREND": "主升浪",
+                "OVERSOLD_DIVERGENCE": "超跌背离",
+            };
+
+            listEl.innerHTML = json.data.map(item => {
+                const pred = item.prediction || {};
+                const score = pred.bullish_score ?? pred.bullish_probability;
+                const hasScore = Number.isFinite(score);
+                const plan = pred.trade_plan || {};
+                const tag = strategyTagMap[item.matched_strategies?.[0]] || "综合共振";
+                const demoBadge = item.is_demo ? '<span class="sc-demo-tag" title="演示数据: 服务启动后的核心标的池预分析，非全市场扫描结果">演示</span>' : "";
+                const displayName = STOCK_NAMES[item.code] || item.name || `标的 ${item.code}`;
+                const chgHtml = item.change_pct != null
+                    ? `<span class="sc-chg-num ${item.change_pct >= 0 ? "up" : "down"}">(${item.change_pct >= 0 ? "+" : ""}${item.change_pct}%)</span>`
+                    : '<span class="sc-chg-num">--</span>';
+
+                return `
+                    <div class="screener-item-card" data-code="${escapeHtml(item.code)}">
+                        <div class="sc-info-left">
+                            <div class="sc-stock-name">
+                                <span class="stock-cn-name">${escapeHtml(displayName)}</span>
+                                <span class="sc-code">${escapeHtml(item.code)}</span>
+                                <span class="sc-strategy-tag">${tag}</span>
+                                ${demoBadge}
+                            </div>
+                            <div class="sc-price-line">
+                                现价: <strong class="sc-price-num">${item.price ? item.price.toFixed(2) : "--"}</strong>
+                                ${chgHtml}
+                            </div>
+                        </div>
+                        <div class="sc-info-right">
+                            <div class="sc-prob-val">${hasScore ? score.toFixed(0) : "--"} 分 · 多头评分</div>
+                            <div class="sc-rr-val">R:R ${plan.rr_ratio ?? "--"}:1</div>
+                        </div>
+                    </div>
+                `;
+            }).join("");
+
+            listEl.querySelectorAll(".screener-item-card").forEach(card => {
+                card.addEventListener("click", () => {
+                    const code = card.dataset.code;
+                    if (code) loadStockAnalysis(code);
+                });
+            });
+        } else {
+            if (!silent || screenerLastSig !== null) {
+                screenerLastSig = null;
+                listEl.innerHTML = '<div style="padding: 20px; text-align: center; color: #64748b; font-size: 12px;">暂无匹配标的，可点击上方【盘后批量全扫描】开始扫描</div>';
+            }
+        }
+    } catch (e) {
+        console.error("Error loading screener results", e);
+        if (!silent) listEl.innerHTML = '<div style="color: var(--neon-red); padding: 10px;">加载选股池失败</div>';
+    } finally {
+        if (silent) screenerPollPending = false;
+    }
+}
+
+export function renderScreenerEnvLink(d) {
+    const bar = document.getElementById("screenerEnvBar");
+    const env = d?.env_link;
+    if (!bar) return;
+    if (!env || !env.title) {
+        bar.style.display = "none";
+        bar.innerHTML = "";
+        return;
+    }
+
+    const recList = env.recommend || [];
+    const cauList = env.caution || [];
+    const recKeys = new Set(recList.map(x => x.key));
+    const cauKeys = new Set(cauList.map(x => x.key));
+
+    bar.style.display = "flex";
+    bar.className = `screener-env-bar tone-${escapeHtml(env.tone || "flat")}`;
+    bar.innerHTML = `
+        <div class="sc-env-top">
+            <span class="sc-env-badge tone-${escapeHtml(env.tone || "flat")}">🧭 ${escapeHtml(env.title)}</span>
+            <span class="sc-env-pos">环境参考仓位：<b>${escapeHtml(env.position || "—")}</b></span>
+            <button type="button" class="sc-env-goto" data-goto-resonance="1">共振详情 →</button>
+        </div>
+        <p class="sc-env-headline">${escapeHtml(env.headline || "")}</p>
+        <div class="sc-env-tags">
+            ${recList.length ? `<span class="sc-env-lbl">适配策略：</span>${recList.map(x => `<button type="button" class="sc-env-chip rec" data-pick-strategy="${escapeHtml(x.key)}">★ ${escapeHtml(x.label)}</button>`).join("")}` : ""}
+            ${cauList.length ? `<span class="sc-env-lbl">谨慎追高：</span>${cauList.map(x => `<span class="sc-env-chip cau">⚠ ${escapeHtml(x.label)}</span>`).join("")}` : ""}
+        </div>
+    `;
+
+    if (typeof document.querySelectorAll === "function") {
+        document.querySelectorAll(".screener-tabs .sc-tab").forEach(btn => {
+            const st = btn.dataset?.strategy || "";
+            btn.classList?.toggle?.("is-env-rec", recKeys.has(st));
+            btn.classList?.toggle?.("is-env-caution", cauKeys.has(st));
+        });
+    }
+}
+
+function bindStockEvents() {
+    document.querySelectorAll(".period-toggle-group .tab-btn").forEach(btn => {
+        btn.addEventListener("click", (e) => {
+            document.querySelectorAll(".period-toggle-group .tab-btn").forEach(b => b.classList.remove("active"));
+            e.target.classList.add("active");
+            store.currentPeriod = e.target.dataset.period;
+            loadStockAnalysis(store.currentStockCode, store.currentPeriod, false);
+        });
+    });
+
+    document.querySelectorAll(".subchart-toggle-group .sub-btn").forEach(btn => {
+        btn.addEventListener("click", (e) => {
+            document.querySelectorAll(".subchart-toggle-group .sub-btn").forEach(b => b.classList.remove("active"));
+            e.target.classList.add("active");
+            store.currentSubchart = e.target.dataset.sub;
+            if (store.currentStockData) renderKlineAndSubchart(store.currentStockData);
+        });
+    });
+
+    document.getElementById("layerSupport")?.addEventListener("change", (e) => {
+        layers.support = e.target.checked;
+        if (store.currentStockData) renderKlineAndSubchart(store.currentStockData);
+    });
+    document.getElementById("layerResistance")?.addEventListener("change", (e) => {
+        layers.resistance = e.target.checked;
+        if (store.currentStockData) renderKlineAndSubchart(store.currentStockData);
+    });
+    document.getElementById("layerBoll")?.addEventListener("change", (e) => {
+        layers.boll = e.target.checked;
+        if (store.currentStockData) renderKlineAndSubchart(store.currentStockData);
+    });
+    document.getElementById("layerChips")?.addEventListener("change", (e) => {
+        layers.chips = e.target.checked;
+        const chipsDom = document.getElementById("chipsChart");
+        if (chipsDom) {
+            chipsDom.style.display = layers.chips ? "block" : "none";
+            resizeCharts(["klineChart"]);
+        }
+    });
+
+    document.querySelectorAll(".screener-tabs .sc-tab").forEach(tab => {
+        tab.addEventListener("click", (e) => {
+            document.querySelectorAll(".screener-tabs .sc-tab").forEach(t => t.classList.remove("active"));
+            e.target.classList.add("active");
+            store.currentScreenerStrategy = e.target.dataset.strategy;
+            loadScreenerResults(store.currentScreenerStrategy);
+        });
+    });
+
+    document.getElementById("screenerEnvBar")?.addEventListener("click", (e) => {
+        const pick = e.target.closest("[data-pick-strategy]");
+        if (pick) {
+            const st = pick.dataset.pickStrategy;
+            document.querySelector(`.screener-tabs .sc-tab[data-strategy="${st}"]`)?.click();
+            return;
+        }
+        if (e.target.closest("[data-goto-resonance]")) {
+            navigateToMacroSubView("resonance");
+            if (typeof window !== "undefined") window.scrollTo({ top: 0, behavior: "smooth" });
+        }
+    });
+
+    on("scan:state", () => {
+        loadScreenerResults(store.currentScreenerStrategy);
+    });
+
+    on("resonance:updated", (d) => {
+        if (mountedEl) renderScreenerEnvLink(d);
+    });
+}
+
+export function mount(rootEl) {
+    if (mountedEl) return mountedEl;
+    const tmp = document.createElement("div");
+    tmp.innerHTML = stockTemplate.trim();
+    mountedEl = tmp.firstElementChild;
+    mountedEl.style.display = "none";
+    rootEl.appendChild(mountedEl);
+
+    getStockCharts();
+    bindStockEvents();
+    loadScreenerResults(store.currentScreenerStrategy);
+    if (store.resonanceData) renderScreenerEnvLink(store.resonanceData);
+
+    registerWorkspace("stock", () => {
+        loadScreenerResults(store.currentScreenerStrategy, { silent: true });
+    }, 60000, "stock:screener");
+
+    return mountedEl;
+}
+
+export function onEnter(opts = {}) {
+    if (opts.code && opts.code !== store.currentStockCode) {
+        loadStockAnalysis(opts.code);
+    } else if (!store.currentStockData) {
+        loadStockAnalysis(store.currentStockCode, store.currentPeriod, false);
+    }
+    if (store.resonanceData) renderScreenerEnvLink(store.resonanceData);
+    setTimeout(() => {
+        resizeCharts(["klineChart", "chipsChart", "probGaugeChart", "radarChart"]);
+    }, 60);
+}
+
+export function onLeave() {}
+

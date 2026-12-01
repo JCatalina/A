@@ -6,6 +6,7 @@
 
 | 版本 | 日期 | 核心主题 | 关键模块 | 详情文档 |
 | :--- | :--- | :--- | :--- | :--- |
+| **v4.0.0** | 2026-11-27 | **前后端全栈模块化架构重构（零构建原生 ES Modules + 后端四层解耦）**：后端抽取 `core/`（线程局部 HTTP/服务容器）与 `engines/intraday/` 6 个子模块，将 `app.py` 30 条路由拆分为 5 个领域 `routers/*`，`scheduler.py` 改造成任务注册表，API 与算法数值 100% 保持不变；前端将 `style.css` 拆为 `styles/` 11 模块、抽取 `core/` 8 个基础设施与共享组件，将 9 大工作区拆至 `pages/*` 并实现 Hash 路由（`#/macro` 等）、按需首次挂载 Keep-Alive、智能可见 Tab 隔离轮询与自适应图表 ResizeObserver | `backend/core/*`, `backend/engines/intraday/*`, `backend/routers/*`, `frontend/core/*`, `frontend/pages/*`, `frontend/styles/*`, `frontend/main.js` | — |
 | **v3.9.0** | 2026-11-27 | **五指数分时量价脉搏 · 去U型同时段带量诊断（含中证1000）**：新增 `volume_pulse_engine.py` 并发分析上证/深成/创指/科创50/中证1000 近6日去U型5分钟同时段中位量比（腾讯 `mkline` 主源+新浪回退、盘中未收盘折算防爆表），输出拉砸均量比、涨跌量质比、6级诊断、连续波段卡片及 ECharts 双轨联动图表（含波段高亮与移动端自适应） | `backend/volume_pulse_engine.py`, `backend/app.py`, `backend/scheduler.py`, `frontend/*` | — |
 | **v3.8.4** | 2026-11-27 | **盘中成交额分时高可用修复 + ECharts防重叠 + 标的池桌面防裁切**：`fetch_turnover_comparison` 切换腾讯 `day/query` 多日 1 分钟差分主源(`qq_multiday_to_trends`)修复左图空白；两张盘中图标题/图例分层增大 `grid.top` 消除重叠；标的池改紧凑双行、桌面全宽自适应与 `padding-right` 防右栏滚动条裁切 | `backend/intraday_engine.py`, `backend/test_intraday_regressions.py`, `frontend/app.js`, `frontend/style.css`, `frontend/index.html` | — |
 | **v3.8.3** | 2026-11-27 | **标的池固定标题/吸顶滚动、回测卡防溢出与移动端全面适配**：回测卡片单列全宽与表内横滑防溢出；标的池改为固定角色头部+表头吸顶独立滚动窗；新增 `≤1199px`/`≤768px` 单行可滑角色栏、滑动提示与第 2 列标的左冻结 | `frontend/index.html`, `frontend/style.css`, `frontend/app.js`, `frontend/test_display_regressions.cjs` | — |

@@ -1,0 +1,101 @@
+"""大盘多周期研判 / 美股大盘 / 冰点波动率 / 六指数共振 / 反抽主攻选股 / 五指数分时量价脉搏路由"""
+from __future__ import annotations
+
+import logging
+from typing import Literal
+
+from fastapi import APIRouter, Query
+from fastapi.responses import JSONResponse
+
+from core.runtime import services
+
+logger = logging.getLogger("A-Stock-Quant-Server")
+
+router = APIRouter(tags=["macro"])
+
+USIndexSymbol = Literal["usdji", "usinx", "usixic", "usndx"]
+
+
+@router.get("/api/index/analysis")
+def get_index_macro_analysis(
+    symbol: str = Query("sh000001", description="指数代码: sh000001, sz399001, sz399006, sh000688"),
+    scale: Literal["30", "60", "240", "1200"] = Query("240", description="K线周期: 30, 60, 240, 1200"),
+):
+    """获取大盘指数多周期深度研判数据（含30分/60分/日K/周K、支撑压力、核心结论）"""
+    res = services.index_engine.analyze_index_macro(symbol, scale=scale)
+    if not res:
+        return JSONResponse(status_code=404, content={"status": "error", "message": f"未获取到指数 {symbol} 的多周期行情数据"})
+    return {"status": "success", "data": res}
+
+
+@router.get("/api/index/ice")
+def get_index_ice_rebound(
+    symbol: Literal["sh000001", "sz399001", "sz399006", "sh000688"] = Query(
+        "sh000001", description="指数代码: 每个指数使用各自独立的历史校准表"
+    ),
+):
+    """大盘冰点反弹概率: 该指数自身历史的分箱校准(近250日相对冰度) + 当日情绪面快照"""
+    return services.ice_engine.predict(symbol)
+
+
+@router.get("/api/index/resonance")
+def get_index_resonance(force: bool = Query(False, description="是否跳过短TTL缓存强制重算")):
+    """六指数小周期共振低点博弈引擎 (15m/30m/60m 矩阵 + 假底过滤 + 情绪否决 + 点时间历史回测 + 环境联动)"""
+    try:
+        data = services.resonance_engine.build(force=force)
+        return {"status": "success", "data": data}
+    except Exception as e:
+        logger.exception("index resonance failed")
+        return JSONResponse(status_code=500, content={"status": "error", "message": str(e)})
+
+
+@router.get("/api/index/rebound-picks")
+def get_rebound_picks(force: bool = Query(False, description="是否跳过短TTL缓存强制拉取主攻题材与成分股")):
+    """反抽主攻题材、三大角色精选标的池及 10 年活跃股点时间历史回测对比"""
+    try:
+        data = services.rebound_picks_engine.build(force=force)
+        return {"status": "success", "data": data}
+    except Exception as e:
+        logger.exception("rebound picks failed")
+        return JSONResponse(status_code=500, content={"status": "error", "message": str(e)})
+
+
+@router.get("/api/index/volume-pulse")
+def get_index_volume_pulse(force: bool = Query(False, description="是否跳过短TTL缓存强制重算五指数分时量价脉搏")):
+    """五指数分时量价脉搏: 去U型同时段中位基线、拉升/下跌带量比与连续波段诊断（上证/深成/创指/科创50/中证1000）"""
+    try:
+        data = services.volume_pulse_engine.build(force=force)
+        return {"status": "success", "data": data}
+    except Exception as e:
+        logger.exception("volume pulse failed")
+        return JSONResponse(status_code=500, content={"status": "error", "message": str(e)})
+
+
+@router.get("/api/us/index/analysis")
+def get_us_index_macro_analysis(
+    symbol: USIndexSymbol = Query("usdji", description="美股指数: usdji(道指), usinx(标普500), usixic(纳指综合), usndx(纳指100)"),
+    scale: Literal["day", "week", "month"] = Query("day", description="K线周期: day(日K), week(周K), month(月K)"),
+):
+    """
+    美股大盘多周期研判 (日K/周K/月K)。
+    腾讯美股行情无 30/60 分钟K线接口, 故不提供分时级别; 改为向上取真实月K,
+    形成"月线定战略 / 周线定波段 / 日线定节拍"的三周期结构。
+    """
+    res = services.us_index_engine.analyze_index_macro(symbol, scale=scale)
+    if not res:
+        return JSONResponse(status_code=404, content={"status": "error", "message": f"未获取到美股指数 {symbol} 的多周期行情数据"})
+    return {"status": "success", "data": res}
+
+
+@router.get("/api/us/market/indices")
+def get_us_indices():
+    """美股四大核心指数行情条快照"""
+    return {"status": "success", "data": services.us_index_engine.get_us_indices()}
+
+
+@router.get("/api/market/indices")
+def get_indices():
+    """获取大盘指数数据"""
+    indices = services.data_fetcher.get_market_indices()
+    return {"status": "success", "data": indices}
+

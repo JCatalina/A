@@ -1,0 +1,98 @@
+"""
+全局服务容器与启动后台预热编排 (core.runtime)
+"""
+from __future__ import annotations
+
+import logging
+import os
+import threading
+from typing import Callable, List, Tuple
+
+from data_fetcher import DataFetcher
+from factor_engine import FactorEngine
+from ice_engine import IceEngine
+from index_engine import IndexEngine
+from intraday_engine import IntradaySentimentEngine
+from market_report import MarketReportEngine
+from news_engine import news_engine
+from prediction_journal import PredictionJournalEngine
+from rebound_picks_engine import ReboundPicksEngine
+from resonance_engine import ResonanceEngine
+from scanner_engine import ScannerEngine
+from us_index_engine import USIndexEngine
+from volume_pulse_engine import VolumePulseEngine
+
+logger = logging.getLogger("A-Stock-Quant-Server")
+
+BACKEND_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+EVAL_DIR = os.path.join(BACKEND_DIR, "eval_reports")
+FRONTEND_DIR = os.path.abspath(os.path.join(BACKEND_DIR, "..", "frontend"))
+
+
+class ServiceContainer:
+    """集中装配全部算法与数据引擎，供 routers 与 scheduler 共享"""
+
+    def __init__(self) -> None:
+        self.data_fetcher = DataFetcher()
+        self.factor_engine = FactorEngine(self.data_fetcher)
+        self.scanner_engine = ScannerEngine(self.data_fetcher, self.factor_engine)
+        self.index_engine = IndexEngine()
+        self.us_index_engine = USIndexEngine()
+        self.ice_engine = IceEngine()
+        self.news_engine = news_engine
+        self.market_report = MarketReportEngine(index_engine=self.index_engine, news_engine=self.news_engine)
+        self.intraday_engine = IntradaySentimentEngine(market_report=self.market_report)
+        self.prediction_journal = PredictionJournalEngine(market_report=self.market_report, news_engine=self.news_engine)
+        self.resonance_engine = ResonanceEngine(index_engine=self.index_engine, intraday_engine=self.intraday_engine)
+        self.rebound_picks_engine = ReboundPicksEngine(
+            intraday_engine=self.intraday_engine,
+            resonance_engine=self.resonance_engine,
+            data_fetcher=self.data_fetcher,
+        )
+        self.volume_pulse_engine = VolumePulseEngine()
+
+
+services = ServiceContainer()
+
+
+def _safe_run(name: str, fn: Callable[[], None]) -> None:
+    try:
+        fn()
+        logger.info("%s prewarm finished", name)
+    except Exception as e:
+        logger.warning("%s prewarm failed: %s", name, e)
+
+
+def start_prewarm_threads(container: ServiceContainer = services) -> None:
+    """并发启动全部非阻塞后台预热线程"""
+    def _warm_factor() -> None:
+        if container.factor_engine.panel_is_fresh():
+            return
+        container.factor_engine.rebuild(progress=lambda m: logger.info(f"factor prewarm: {m}"))
+
+    def _warm_report() -> None:
+        container.market_report.build_review()
+        container.market_report.build_focus()
+
+    jobs: List[Tuple[str, Callable[[], None]]] = [
+        ("demo-prewarm", container.scanner_engine.ensure_demo_results),
+        ("ice-prewarm", container.ice_engine.warm_all),
+        ("index-prewarm", container.index_engine.warm_all),
+        ("us-index-prewarm", container.us_index_engine.warm_all),
+        ("factor-prewarm", _warm_factor),
+        ("news-prewarm", lambda: container.news_engine.refresh(force=True)),
+        ("report-prewarm", _warm_report),
+        ("intraday-prewarm", container.intraday_engine.build_intraday),
+        ("journal-prewarm", container.prediction_journal.sync_and_verify_all),
+        ("resonance-prewarm", container.resonance_engine.build),
+        ("rebound-picks-prewarm", container.rebound_picks_engine.build),
+        ("volume-pulse-prewarm", container.volume_pulse_engine.build),
+    ]
+    for name, fn in jobs:
+        threading.Thread(
+            target=_safe_run,
+            args=(name, fn),
+            daemon=True,
+            name=name,
+        ).start()
+

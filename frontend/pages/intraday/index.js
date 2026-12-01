@@ -1,0 +1,674 @@
+/**
+ * A股盘中数据分析与情绪监控工作区
+ */
+import { escapeHtml, rptPct, rptNum, rptTone, rptCard, fmtSigned, chartTheme } from "../../core/format.js";
+import { createRequestGuard } from "../../core/api.js";
+import { getOrInitChart, resizeCharts } from "../../core/charts.js";
+import { renderRichThemeCard } from "../../core/theme_card.js";
+import { store, navigateToStock, navigateToMacroSubView } from "../../core/store.js";
+import { registerWorkspace } from "../../core/poller.js";
+import { intradayTemplate } from "./template.js";
+
+const INTRADAY_CHART_IDS = [
+    "intradayTurnoverChart",
+    "intradayFlowMoodChart",
+    "intradayEcologyChart",
+    "intradayDistChart",
+];
+
+const intradayGuard = createRequestGuard();
+let intradayThemeTab = "concept_inflow";
+let intradayLadderViewMode = "today";
+const expandedRichThemeKeys = new Set();
+let mountedEl = null;
+
+function resizeIntradayCharts() {
+    resizeCharts(INTRADAY_CHART_IDS);
+}
+
+export async function loadIntradaySentiment(opts = {}) {
+    const force = !!opts.force;
+    const silent = !!opts.silent;
+    const reqId = intradayGuard.next();
+    const timeEl = document.getElementById("intradayUpdateTime");
+    if (!silent && timeEl) timeEl.textContent = "同步盘中数据…";
+    try {
+        const res = await fetch(`/api/intraday/sentiment${force ? "?force=true" : ""}`);
+        const js = await res.json();
+        if (!intradayGuard.isLatest(reqId)) return;
+        if (js.status !== "success" || !js.data) throw new Error(js.message || "盘中数据拉取失败");
+        store.intradayData = js.data;
+        renderIntradaySentiment(store.intradayData);
+        if (timeEl) timeEl.textContent = `更新 ${store.intradayData.generated_at || "—"} · 耗时 ${store.intradayData.elapsed_sec ?? "—"}s`;
+    } catch (e) {
+        if (!intradayGuard.isLatest(reqId)) return;
+        if (timeEl) timeEl.textContent = "拉取失败: " + (e.message || e);
+        if (!store.intradayData) {
+            const hero = document.getElementById("intradayDecisionHero");
+            if (hero) hero.innerHTML = `<div class="report-error">${escapeHtml(e.message || String(e))}</div>`;
+        }
+    }
+}
+
+export function renderIntradaySentiment(d) {
+    if (!d) return;
+    const titleEl = document.getElementById("intradayTitle");
+    if (titleEl) {
+        const prevTxt = d.prev_date ? ` vs 昨日 ${d.prev_date}` : "";
+        titleEl.textContent = `A股盘中情绪监控 · ${d.date || "—"}${d.weekday ? `（${d.weekday}）` : ""}${prevTxt}`;
+    }
+    const phaseEl = document.getElementById("intradayPhaseBadge");
+    if (phaseEl) {
+        phaseEl.textContent = d.phase_label || "盘面同步";
+        phaseEl.className = `intraday-phase-badge phase-${d.phase || "closed"}`;
+    }
+    const discEl = document.getElementById("intradayDisclaimer");
+    if (discEl && d.disclaimer) discEl.textContent = d.disclaimer;
+
+    renderIntradayDecisionAndScore(d);
+    renderIntradayGates(d);
+    renderIntradayCompare(d);
+    renderIntradayCharts(d);
+    renderIntradayThemes(d);
+    renderIntradayEcology(d);
+    setTimeout(() => resizeIntradayCharts(), 80);
+}
+
+function renderIntradayDecisionAndScore(d) {
+    const dec = d.decision || {};
+    const sent = d.sentiment || {};
+    const hero = document.getElementById("intradayDecisionHero");
+    const level = dec.level || "cautious";
+    const levelIcons = { no_go: "🚫", cautious: "⚠️", selective: "🟡", active: "🟢" };
+    if (hero) {
+        hero.className = `intraday-decision-hero level-${level}`;
+        const warnList = (dec.warnings || []).map(w => `<li>${escapeHtml(w)}</li>`).join("");
+        hero.innerHTML = `
+            <div class="intraday-hero-top">
+                <div class="intraday-hero-badge">${levelIcons[level] || "⚖️"} ${escapeHtml(dec.title || "评估中")}</div>
+                <span class="intraday-cycle-pill">周期：${escapeHtml(dec.cycle_stage || "—")}</span>
+                <span class="intraday-gate-summary">绿灯 ${dec.pass_count ?? 0} · 黄灯 ${dec.warn_count ?? 0} · 红灯 ${dec.block_count ?? 0}</span>
+            </div>
+            <div class="intraday-hero-pos">
+                <span>参考仓位上限：</span>
+                <strong>${escapeHtml(dec.position || "—")}</strong>
+                ${dec.drawdown != null ? `<small>日内峰值 ${rptNum(dec.peak_score, 1)} 分 · 回落 ${rptNum(dec.drawdown, 1)} 分</small>` : ""}
+            </div>
+            <p class="intraday-hero-headline">${escapeHtml(dec.headline || "正在汇总盘面信号…")}</p>
+            ${warnList ? `<ul class="intraday-hero-warnings">${warnList}</ul>` : ""}
+            <div class="intraday-rule-box">
+                <strong>📐 参与决策判定口径：</strong>
+                <span>${escapeHtml(dec.rule_summary || "客观规则评估")}</span>
+            </div>
+        `;
+    }
+
+    const scorePanel = document.getElementById("intradayScorePanel");
+    if (scorePanel) {
+        const sc = sent.score;
+        const delta = sent.delta;
+        const comps = sent.components || [];
+        scorePanel.innerHTML = `
+            <div class="intraday-score-head">
+                <div>
+                    <div class="intraday-score-kicker">情绪温度计（0~100 · 非概率）</div>
+                    <div class="intraday-score-main">
+                        <span class="intraday-score-num">${sc != null ? Number(sc).toFixed(1) : "—"}</span>
+                        <span class="intraday-score-label">${escapeHtml(sent.label || "数据不足")}</span>
+                    </div>
+                </div>
+                <div class="intraday-score-compare">
+                    <div>昨日对照：<b>${sent.prev_score != null ? Number(sent.prev_score).toFixed(1) + "分" : "—"}</b></div>
+                    <div>较昨日：<span class="rpt-pct ${rptTone(delta)}">${delta != null ? fmtSigned(delta, 1, "分") : "—"}</span></div>
+                </div>
+            </div>
+            <div class="intraday-dims-list">
+                ${comps.map(c => `
+                    <div class="intraday-dim-row" title="${escapeHtml(c.formula || "")}">
+                        <div class="intraday-dim-meta">
+                            <span>${escapeHtml(c.name || "")} <small>(${c.weight_pct ?? 0}%)</small></span>
+                            <b>${c.score != null ? Number(c.score).toFixed(1) : "缺"}</b>
+                        </div>
+                        <div class="intraday-dim-track">
+                            <div class="intraday-dim-fill" style="width:${c.score != null ? Math.max(0, Math.min(100, c.score)) : 0}%"></div>
+                        </div>
+                        <div class="intraday-dim-formula">${escapeHtml(c.formula || "")}</div>
+                    </div>
+                `).join("")}
+            </div>
+        `;
+    }
+}
+
+function renderIntradayGates(d) {
+    const grid = document.getElementById("intradayGatesGrid");
+    if (!grid) return;
+    const gates = (d.decision || {}).gates || [];
+    if (!gates.length) {
+        grid.innerHTML = `<div class="report-empty">暂无风控闸门数据</div>`;
+        return;
+    }
+    grid.innerHTML = gates.map(g => `
+        <article class="intraday-gate-card gate-${escapeHtml(g.status || "warn")}">
+            <header class="intraday-gate-head">
+                <strong>${escapeHtml(g.name || "")}</strong>
+                <span class="intraday-gate-badge status-${escapeHtml(g.status || "warn")}">${escapeHtml(g.status_label || "—")}</span>
+            </header>
+            <div class="intraday-gate-vals">
+                <div class="gate-cur">今日：<b>${escapeHtml(g.current_text || "—")}</b></div>
+                <div class="gate-prev">${escapeHtml(g.prev_text || "昨 —")}</div>
+            </div>
+            <p class="intraday-gate-reason">${escapeHtml(g.reason || "")}</p>
+            <div class="intraday-gate-rule"><span>口径：</span>${escapeHtml(g.rule_text || "")}</div>
+        </article>
+    `).join("");
+}
+
+function renderIntradayCompare(d) {
+    const tv = d.turnover || {};
+    const lim = (d.limits || {}).today || {};
+    const lp = (d.limits || {}).prev || {};
+    const br = d.breadth || {};
+    const cf = d.capital_flow || {};
+    const style = d.indices_style || {};
+
+    const sub = document.getElementById("intradayCompareSub");
+    if (sub) {
+        sub.textContent = `今日 ${d.date || "—"} vs 上一交易日 ${d.prev_date || "—"} ｜ 截至 ${tv.latest_time || cf.time || "最新"}`;
+    }
+
+    const cards = document.getElementById("intradayCompareCards");
+    if (cards) {
+        const diffPct = tv.same_time_diff_pct;
+        const yztDelta = (lim.prev_zt_avg_pct != null && lp.prev_zt_avg_pct != null)
+            ? lim.prev_zt_avg_pct - lp.prev_zt_avg_pct : null;
+        cards.innerHTML = [
+            rptCard(
+                `同刻成交额 (${tv.latest_time || "--"})`,
+                tv.today_cum_yi != null ? `${(tv.today_cum_yi / 10000).toFixed(2)}万亿` : "—",
+                `昨同刻 ${tv.prev_same_time_yi != null ? (tv.prev_same_time_yi / 10000).toFixed(2) + "万亿" : "—"} · ${rptPct(diffPct)} · 预计 ${tv.estimated_full_yi != null ? (tv.estimated_full_yi / 10000).toFixed(2) + "万亿" : "—"}`
+            ),
+            rptCard(
+                "昨涨停隔日溢价",
+                rptPct(lim.prev_zt_avg_pct),
+                `红盘 ${rptNum(lim.prev_zt_up_ratio, 1)}% · 昨均 ${rptPct(lp.prev_zt_avg_pct)} · 大面率 ${rptNum(lim.big_loss_rate, 1)}%`
+            ),
+            rptCard(
+                "涨停 / 连板高度",
+                `<span class="rpt-pct up">${lim.limit_up ?? "—"}</span> / <b>${lim.max_board ?? "—"}板</b>`,
+                `昨 ${lp.limit_up ?? "—"}涨停 / ${lp.max_board ?? "—"}板 · 封板率 ${rptNum(lim.seal_rate, 1)}% (昨${rptNum(lp.seal_rate, 1)}%)`
+            ),
+            rptCard(
+                "跌停 / 炸板风险",
+                `<span class="rpt-pct down">${lim.limit_down ?? "—"}跌停</span> / ${lim.broken ?? "—"}炸板`,
+                `昨 ${lp.limit_down ?? "—"}跌停 / ${lp.broken ?? "—"}炸板 · 昨涨停Δ ${yztDelta != null ? fmtSigned(yztDelta, 2, "pp") : "—"}`
+            ),
+            rptCard(
+                "全A涨跌分布",
+                br.available ? `<span class="rpt-pct up">${br.up}涨</span> / <span class="rpt-pct down">${br.down}跌</span>` : "—",
+                br.available ? `上涨占比 ${rptNum(br.up_ratio, 1)}% · 昨占比 ${br.prev_up_ratio != null ? rptNum(br.prev_up_ratio, 1) + "%" : "未存档"}` : "分布暂不可用"
+            ),
+            rptCard(
+                "大盘主力资金净流入",
+                cf.available ? `<span class="rpt-pct ${rptTone(cf.main_yi)}">${fmtSigned(cf.main_yi, 1, "亿")}</span>` : "—",
+                `超大单 ${fmtSigned(cf.super_yi, 1, "亿")} · 昨全天 ${cf.prev_main_yi != null ? fmtSigned(cf.prev_main_yi, 1, "亿") : "—"}`
+            ),
+        ].join("");
+    }
+
+    const styleBar = document.getElementById("intradayStyleBar");
+    if (styleBar) {
+        const idxs = style.indices || [];
+        styleBar.innerHTML = idxs.length ? `
+            <div class="intraday-idx-strip">
+                ${idxs.map(x => `<span class="intraday-idx-chip">
+                    <b>${escapeHtml(x.name)}</b>
+                    <span>${rptNum(x.price, 2)}</span>
+                    ${rptPct(x.pct)}
+                </span>`).join("")}
+            </div>
+            <div class="intraday-style-spreads">
+                <span>大小盘差(中证1000-上证50)：<b>${fmtSigned(style.small_vs_large, 2, "%")}</b>（${escapeHtml(style.small_vs_large_label || "—")}）</span>
+                <span>成长防御差(创指-红利)：<b>${fmtSigned(style.growth_vs_def, 2, "%")}</b>（${escapeHtml(style.growth_vs_def_label || "—")}）</span>
+            </div>
+        ` : "";
+    }
+
+    const tbl = document.getElementById("intradayCompareTable");
+    if (tbl) {
+        const rows = d.compare_rows || [];
+        tbl.innerHTML = `<table class="report-table">
+            <thead><tr><th>维度</th><th>指标</th><th>今日实时</th><th>上一交易日</th><th>日环比 Δ</th><th>盘面解读</th></tr></thead>
+            <tbody>${rows.map(r => `<tr>
+                <td><span class="intraday-cat-pill">${escapeHtml(r.category || "")}</span></td>
+                <td>${escapeHtml(r.name || "")}</td>
+                <td><strong>${escapeHtml(r.today || "—")}</strong></td>
+                <td>${escapeHtml(r.prev || "—")}</td>
+                <td><span class="rpt-pct ${escapeHtml(r.tone || "flat")}">${escapeHtml(r.delta || "—")}</span></td>
+                <td class="muted">${escapeHtml(r.signal || "—")}</td>
+            </tr>`).join("") || "<tr><td colspan=6>暂无对比数据</td></tr>"}</tbody>
+        </table>`;
+    }
+}
+
+function renderIntradayCharts(d) {
+    const tv = d.turnover || {};
+    const tSeries = tv.series || [];
+    const ch1 = getOrInitChart("intradayTurnoverChart");
+    if (ch1) {
+        const th = chartTheme();
+        ch1.setOption({
+            ...th,
+            title: { text: "两市累计成交额同刻对比（亿）", left: 0, top: 0, textStyle: { fontSize: 13, fontWeight: 700 } },
+            legend: { data: ["今日累计", "昨日同刻", "同刻量差"], left: 0, top: 24, itemWidth: 14, itemHeight: 8, itemGap: 12, textStyle: { fontSize: 11.5 } },
+            grid: { left: 58, right: 56, top: 76, bottom: 28 },
+            xAxis: { type: "category", data: tSeries.map(x => x.time), axisLabel: { fontSize: 11 } },
+            yAxis: [
+                { type: "value", name: "累计(亿)", nameGap: 12, nameTextStyle: { fontSize: 11, color: "#64748b" } },
+                { type: "value", name: "差值(亿)", nameGap: 12, nameTextStyle: { fontSize: 11, color: "#64748b" }, splitLine: { show: false } },
+            ],
+            graphic: tSeries.length ? [] : [{
+                type: "text", left: "center", top: "middle",
+                style: { text: tv.reason || "两市分时成交额暂不可用", fill: "#94a3b8", fontSize: 13, fontWeight: 600 },
+            }],
+            series: [
+                { name: "今日累计", type: "line", showSymbol: false, data: tSeries.map(x => x.today_yi), itemStyle: { color: "#e11d48" }, lineStyle: { width: 2.2 } },
+                { name: "昨日同刻", type: "line", showSymbol: false, data: tSeries.map(x => x.prev_yi), itemStyle: { color: "#64748b" }, lineStyle: { width: 1.8, type: "dashed" } },
+                {
+                    name: "同刻量差", type: "bar", yAxisIndex: 1, barMaxWidth: 6,
+                    data: tSeries.map(x => x.diff_yi),
+                    itemStyle: { color: (p) => (Number(p.value) >= 0 ? "rgba(225,29,72,0.45)" : "rgba(5,150,105,0.45)") },
+                },
+            ],
+        }, true);
+    }
+
+    const cf = d.capital_flow || {};
+    const cfSeries = cf.series || [];
+    const tl = d.timeline || [];
+    const prevTl = d.prev_timeline || [];
+    const prevScore = (d.sentiment || {}).prev_score;
+    const timeSet = Array.from(new Set([
+        ...cfSeries.map(x => x.time),
+        ...tl.map(x => x.time),
+        ...prevTl.map(x => x.time),
+    ])).sort();
+    const cfMap = Object.fromEntries(cfSeries.map(x => [x.time, x]));
+    const tlMap = Object.fromEntries(tl.map(x => [x.time, x]));
+    const prevTlMap = Object.fromEntries(prevTl.map(x => [x.time, x]));
+    const ch2 = getOrInitChart("intradayFlowMoodChart");
+    if (ch2) {
+        const th = chartTheme();
+        const legendItems = ["主力净流入", "小单净流入", "情绪温度"];
+        if (prevTl.length) legendItems.push("昨日情绪");
+        const moodSeries = {
+            name: "情绪温度", type: "line", yAxisIndex: 1, connectNulls: true,
+            data: timeSet.map(t => tlMap[t]?.score ?? null),
+            itemStyle: { color: "#f59e0b" }, lineStyle: { width: 2.2 },
+        };
+        if (!prevTl.length && prevScore != null) {
+            moodSeries.markLine = {
+                symbol: "none",
+                label: { formatter: `昨收情绪 ${Number(prevScore).toFixed(1)}分`, position: "insideEndTop", fontSize: 10.5, color: "#64748b" },
+                lineStyle: { color: "#94a3b8", type: "dashed", width: 1.4 },
+                data: [{ yAxis: Number(prevScore) }],
+            };
+        }
+        const mainSeries = {
+            name: "主力净流入", type: "line", showSymbol: false,
+            data: timeSet.map(t => cfMap[t]?.main_yi ?? null),
+            itemStyle: { color: "#e11d48" }, lineStyle: { width: 2 },
+        };
+        if (cf.prev_main_yi != null) {
+            mainSeries.markLine = {
+                symbol: "none",
+                label: { formatter: `昨全天主力 ${fmtSigned(cf.prev_main_yi, 0, "亿")}`, position: "insideStartTop", fontSize: 10.5, color: "#475569" },
+                lineStyle: { color: "#cbd5e1", type: "dotted", width: 1.3 },
+                data: [{ yAxis: Number(cf.prev_main_yi) }],
+            };
+        }
+        const seriesList = [
+            mainSeries,
+            { name: "小单净流入", type: "line", showSymbol: false, data: timeSet.map(t => cfMap[t]?.small_yi ?? null), itemStyle: { color: "#0284c7" }, lineStyle: { width: 1.5, type: "dashed" } },
+            moodSeries,
+        ];
+        if (prevTl.length) {
+            seriesList.push({
+                name: "昨日情绪", type: "line", yAxisIndex: 1, connectNulls: true, showSymbol: false,
+                data: timeSet.map(t => prevTlMap[t]?.score ?? null),
+                itemStyle: { color: "#94a3b8" }, lineStyle: { width: 1.6, type: "dashed" },
+            });
+        }
+        ch2.setOption({
+            ...th,
+            title: { text: "大盘主力净流入（亿）与盘中情绪轨迹（含昨日对照）", left: 0, top: 0, textStyle: { fontSize: 13, fontWeight: 700 } },
+            legend: { data: legendItems, left: 0, top: 24, itemWidth: 14, itemHeight: 8, itemGap: 12, textStyle: { fontSize: 11.5 } },
+            grid: { left: 56, right: 50, top: 76, bottom: 28 },
+            xAxis: { type: "category", data: timeSet, axisLabel: { fontSize: 11 } },
+            yAxis: [
+                { type: "value", name: "资金(亿)", nameGap: 12, nameTextStyle: { fontSize: 11, color: "#64748b" } },
+                { type: "value", name: "情绪分", min: 0, max: 100, nameGap: 12, nameTextStyle: { fontSize: 11, color: "#64748b" }, splitLine: { show: false } },
+            ],
+            series: seriesList,
+        }, true);
+    }
+
+    const lim = (d.limits || {}).today || {};
+    const lp = (d.limits || {}).prev || {};
+    const chEco = getOrInitChart("intradayEcologyChart");
+    if (chEco) {
+        const th = chartTheme();
+        const ecoLabels = ["涨停家数", "连板股数", "首板家数", "炸板家数", "跌停家数", "最高连板", "昨涨停大面"];
+        const tVals = [lim.limit_up ?? 0, lim.continuous ?? 0, lim.first_board ?? 0, lim.broken ?? 0, lim.limit_down ?? 0, lim.max_board ?? 0, lim.big_loss_count ?? 0];
+        const pVals = [lp.limit_up ?? 0, lp.continuous ?? 0, lp.first_board ?? 0, lp.broken ?? 0, lp.limit_down ?? 0, lp.max_board ?? 0, lp.big_loss_count ?? 0];
+        const prevDateTag = d.prev_date ? ` (${d.prev_date})` : "";
+        chEco.setOption({
+            ...th,
+            title: { text: `情绪与涨跌停生态对比：今日 (${d.date || "—"}) vs 上一交易日${prevDateTag}`, left: 0, top: 0, textStyle: { fontSize: 13, fontWeight: 700 } },
+            legend: { data: ["今日实时", "上一交易日"], left: 0, top: 24, itemWidth: 14, itemHeight: 8, itemGap: 14, textStyle: { fontSize: 11.5 } },
+            grid: { left: 48, right: 20, top: 72, bottom: 28 },
+            tooltip: { trigger: "axis", axisPointer: { type: "shadow" } },
+            xAxis: { type: "category", data: ecoLabels, axisLabel: { fontSize: 11.5 } },
+            yAxis: { type: "value", name: "家数/板数", nameGap: 10, nameTextStyle: { fontSize: 11, color: "#64748b" } },
+            series: [
+                { name: "今日实时", type: "bar", barMaxWidth: 24, data: tVals, itemStyle: { color: "#e11d48", borderRadius: [4, 4, 0, 0] }, label: { show: true, position: "top", fontSize: 10.5 } },
+                { name: "上一交易日", type: "bar", barMaxWidth: 24, data: pVals, itemStyle: { color: "#94a3b8", borderRadius: [4, 4, 0, 0] }, label: { show: true, position: "top", fontSize: 10.5, color: "#64748b" } },
+            ],
+        }, true);
+    }
+
+    const br = d.breadth || {};
+    const dist = br.distribution || [];
+    const prevDist = br.prev_distribution || [];
+    const prevDistMap = Object.fromEntries(prevDist.map(x => [x.range, x.count]));
+    const ch3 = getOrInitChart("intradayDistChart");
+    if (ch3) {
+        const th = chartTheme();
+        const hasPrevDist = !!(br.prev_distribution_available && prevDist.length);
+        const subText = hasPrevDist
+            ? `已对比昨日(${d.prev_date || "前一日"}) 11档完整分布（今日上涨占比 ${rptNum(br.up_ratio, 1)}% vs 昨 ${rptNum(br.prev_up_ratio, 1)}%）`
+            : (br.prev_available
+                ? `昨日(${d.prev_date || "前一日"})参照：${br.prev_up ?? "—"}涨 / ${br.prev_down ?? "—"}跌（上涨占比 ${rptNum(br.prev_up_ratio, 1)}% · 完整11档分布待昨日收盘存档后呈现）`
+                : "完整11档分布将于每个交易日收盘自动存档后次日起双柱对照");
+        const distSeries = [{
+            name: "今日家数", type: "bar", data: dist.map(x => x.count), barMaxWidth: 26,
+            label: { show: true, position: "top", fontSize: 10 },
+            itemStyle: {
+                color: (p) => {
+                    const lab = dist[p.dataIndex]?.range || "";
+                    if (lab === "平") return "#94a3b8";
+                    return lab.startsWith("-") || lab.startsWith("跌") ? "#059669" : "#e11d48";
+                },
+            },
+        }];
+        if (hasPrevDist) {
+            distSeries.push({
+                name: "昨日家数", type: "bar", barMaxWidth: 20,
+                data: dist.map(x => prevDistMap[x.range] ?? null),
+                itemStyle: { color: "rgba(100,116,139,0.45)", borderRadius: [3, 3, 0, 0] },
+                label: { show: false },
+            });
+        }
+        ch3.setOption({
+            ...th,
+            title: { text: "全A实时涨跌幅分布（今日 vs 昨日）", subtext: subText, left: 0, top: 0, textStyle: { fontSize: 13, fontWeight: 700 }, subtextStyle: { fontSize: 11, color: "#64748b" } },
+            legend: hasPrevDist ? { data: ["今日家数", "昨日家数"], right: 0, top: 4, itemWidth: 12, itemHeight: 8 } : undefined,
+            grid: { left: 48, right: 20, top: 68, bottom: 32 },
+            xAxis: { type: "category", data: dist.map(x => x.range), axisLabel: { fontSize: 11 } },
+            yAxis: { type: "value" },
+            series: distSeries,
+        }, true);
+    }
+}
+
+export function renderIntradayThemes(d) {
+    const th = d.themes || {};
+    const noteEl = document.getElementById("intradayThemeNote");
+    if (noteEl && th.prev_theme_note) noteEl.textContent = th.prev_theme_note;
+
+    const grid = document.getElementById("intradayMainAttackGrid");
+    const attacks = th.main_attack || [];
+    if (grid) {
+        grid.innerHTML = attacks.length
+            ? attacks.map((a, i) => renderRichThemeCard(a, i, { prefix: "intraday_th", expandedSet: expandedRichThemeKeys })).join("")
+            : `<div class="report-empty">当前无明显主力净流入与大资金放量共振的主攻方向（盘面分散或弱势轮动）</div>`;
+    }
+
+    const prevTrackEl = document.getElementById("intradayPrevHotTrack");
+    if (prevTrackEl) {
+        const track = th.prev_hot_tracking || [];
+        prevTrackEl.innerHTML = track.length ? `
+            <div class="intraday-track-title">昨日热点今日持续性追踪：</div>
+            <div class="intraday-track-chips">
+                ${track.map(t => `<span class="intraday-track-chip status-${escapeHtml(t.status)}">
+                    <b>${escapeHtml(t.name)}</b>
+                    ${t.today_pct != null ? rptPct(t.today_pct) : "<span>—</span>"}
+                    <em>${escapeHtml(t.status)}</em>
+                </span>`).join("")}
+            </div>
+        ` : "";
+    }
+
+    renderIntradayThemeTable(d);
+}
+
+export function renderIntradayThemeTable(d) {
+    const tbl = document.getElementById("intradayThemeTable");
+    if (!tbl || !d) return;
+    const th = d.themes || {};
+    const ztCmp = (d.limits || {}).zt_theme_compare || [];
+
+    if (intradayThemeTab === "zt_themes") {
+        tbl.innerHTML = `<table class="report-table">
+            <thead><tr><th>涨停行业</th><th>今日涨停数</th><th>昨日涨停数</th><th>变化 Δ</th><th>持续性状态</th></tr></thead>
+            <tbody>${ztCmp.map(r => `<tr>
+                <td><strong>${escapeHtml(r.name)}</strong></td>
+                <td>${r.today_zt}只</td>
+                <td>${r.prev_zt}只</td>
+                <td><span class="rpt-pct ${rptTone(r.delta)}">${r.delta > 0 ? "+" + r.delta : r.delta}只</span></td>
+                <td><span class="intraday-cont-tag">${escapeHtml(r.status)}</span></td>
+            </tr>`).join("") || "<tr><td colspan=5>暂无涨停行业对比</td></tr>"}</tbody>
+        </table>`;
+        return;
+    }
+
+    const renderBoardTable = (rows, emptyMsg) => `<table class="report-table">
+        <thead><tr><th>板块/题材</th><th>类别</th><th>涨跌幅</th><th>主力净流入</th><th>近5日净流入</th><th>净占比</th><th>领涨股</th><th>涨停数</th><th>持续性</th></tr></thead>
+        <tbody>${(rows || []).slice(0, 15).map(r => `<tr>
+            <td><strong>${escapeHtml(r.name)}</strong></td>
+            <td>${escapeHtml(r.kind || "")}</td>
+            <td>${rptPct(r.pct)}</td>
+            <td><span class="rpt-pct ${rptTone(r.net_yi)}">${fmtSigned(r.net_yi, 2, "亿")}</span></td>
+            <td>${r.net_d5_yi != null ? `<span class="rpt-pct ${rptTone(r.net_d5_yi)}">${fmtSigned(r.net_d5_yi, 1, "亿")}</span>` : "—"}</td>
+            <td>${rptPct(r.net_ratio_pct)}</td>
+            <td>${escapeHtml(r.leader_name || "—")} ${rptPct(r.leader_pct)}</td>
+            <td>${r.zt_count ?? 0}</td>
+            <td><span class="intraday-cont-tag">${escapeHtml(r.continuity_tag || "—")}</span></td>
+        </tr>`).join("") || `<tr><td colspan=9>${escapeHtml(emptyMsg)}</td></tr>`}</tbody>
+    </table>`;
+
+    if (intradayThemeTab === "concept_inflow") {
+        tbl.innerHTML = renderBoardTable(th.concept_inflow, "暂无概念资金净流入数据");
+    } else if (intradayThemeTab === "concept_hot") {
+        tbl.innerHTML = renderBoardTable(th.concept_hot, "暂无盘中热点概念数据");
+    } else {
+        const inflow = renderBoardTable(th.industry_inflow, "暂无行业净流入数据");
+        const outflowRows = (th.industry_outflow || []).slice(0, 10);
+        const outflow = `<h4 class="intraday-sub-h">主力资金净流出重灾区（行业 Top 10）</h4>` + renderBoardTable(outflowRows, "暂无行业净流出数据");
+        tbl.innerHTML = inflow + outflow;
+    }
+}
+
+export function renderIntradayEcology(d) {
+    const lt = (d.limits || {}).today || {};
+    const lp = (d.limits || {}).prev || {};
+    const ladCmp = (d.limits || {}).ladder_compare || [];
+    const ladderEl = document.getElementById("intradayLadderPanel");
+    if (ladderEl) {
+        const isPrev = intradayLadderViewMode === "prev";
+        const activeLim = isPrev ? lp : lt;
+        const ladders = activeLim.ladder || [];
+        const maxStocks = (activeLim.max_board_stocks || []).map(s => `${s.name}(${s.industry || ""})`).join("、");
+        const cmpBarHtml = ladCmp.length ? `
+            <div class="ladder-cmp-strip">
+                <span class="ladder-cmp-title">📊 今/昨阶梯数对照：</span>
+                ${ladCmp.slice(0, 6).map(x => `
+                    <span class="ladder-cmp-chip">
+                        <b>${x.board}板</b>
+                        <span class="rpt-pct up">${x.today_count}</span><small class="muted">vs昨${x.prev_count}</small>
+                    </span>`).join("")}
+            </div>` : "";
+        ladderEl.innerHTML = `
+            <div class="ladder-panel-head">
+                <div>
+                    <h3>🪜 连板梯队（今 ${lt.max_board ?? "—"}板 vs 昨 ${lp.max_board ?? "—"}板）</h3>
+                    <small class="muted">${activeLim.max_board ? `最高 ${activeLim.max_board}板：${escapeHtml(maxStocks || "—")}` : "当前暂无更高连板"} · 今连板 ${lt.continuous ?? "—"}只 / 昨 ${lp.continuous ?? "—"}只</small>
+                </div>
+                <div class="ladder-mode-tabs">
+                    <button type="button" class="ladder-mode-btn${!isPrev ? " active" : ""}" data-ladder-mode="today">今日(${lt.limit_up ?? 0})</button>
+                    <button type="button" class="ladder-mode-btn${isPrev ? " active" : ""}" data-ladder-mode="prev">昨日(${lp.limit_up ?? "—"})</button>
+                </div>
+            </div>
+            ${cmpBarHtml}
+            ${ladders.length ? ladders.map(g => `
+                <div class="ladder-group">
+                    <div class="ladder-h">${g.board}板 · ${g.count ?? g.stocks.length}只</div>
+                    <div class="ladder-stocks">
+                        ${(g.stocks || []).map(s => `<span class="ladder-chip" title="首封 ${escapeHtml(s.seal_time || "--")} · 封单 ${rptNum(s.fund_yi, 2)}亿 · ${escapeHtml(s.industry || "")}">
+                            ${escapeHtml(s.name)} ${rptPct(s.pct)}
+                            <small>${escapeHtml(s.seal_time || "")}</small>
+                        </span>`).join("")}
+                    </div>
+                </div>
+            `).join("") : `<p class='report-empty'>${isPrev ? "昨日连板梯队明细暂未存档" : "当前暂无涨停封板梯队"}</p>`}
+        `;
+    }
+
+    const premEl = document.getElementById("intradayPremiumPanel");
+    if (premEl) {
+        const winners = lt.yzt_winners || [];
+        const losers = lt.yzt_losers || [];
+        const dtList = lt.dt_list || [];
+        const zbList = lt.zb_list || [];
+        const cmpPairs = [
+            { k: "昨涨停均涨", t: lt.prev_zt_avg_pct != null ? fmtSigned(lt.prev_zt_avg_pct, 2, "%") : "—", p: lp.prev_zt_avg_pct != null ? fmtSigned(lp.prev_zt_avg_pct, 2, "%") : "—" },
+            { k: "红盘率", t: lt.prev_zt_up_ratio != null ? `${rptNum(lt.prev_zt_up_ratio, 1)}%` : "—", p: lp.prev_zt_up_ratio != null ? `${rptNum(lp.prev_zt_up_ratio, 1)}%` : "—" },
+            { k: "昨连板均涨", t: lt.prev_lianban_avg_pct != null ? fmtSigned(lt.prev_lianban_avg_pct, 2, "%") : "—", p: lp.prev_lianban_avg_pct != null ? fmtSigned(lp.prev_lianban_avg_pct, 2, "%") : "—" },
+            { k: "大面率(≤-5%)", t: lt.big_loss_rate != null ? `${rptNum(lt.big_loss_rate, 1)}%` : "—", p: lp.big_loss_rate != null ? `${rptNum(lp.big_loss_rate, 1)}%` : "—" },
+            { k: "跌停家数", t: `${lt.limit_down ?? "—"}只`, p: `${lp.limit_down ?? "—"}只` },
+            { k: "炸板 / 封板率", t: `${lt.broken ?? "—"}炸 (${rptNum(lt.seal_rate, 0)}%)`, p: `${lp.broken ?? "—"}炸 (${rptNum(lp.seal_rate, 0)}%)` },
+        ];
+        premEl.innerHTML = `
+            <h3>💰 昨日涨停今日盈亏两极（今 vs 昨接力对照）</h3>
+            <div class="eco-prev-cmp-grid">
+                ${cmpPairs.map(m => `
+                    <div class="eco-cmp-cell">
+                        <span class="eco-cmp-lbl">${escapeHtml(m.k)}</span>
+                        <div class="eco-cmp-vals"><b>${escapeHtml(m.t)}</b> <small class="muted">昨 ${escapeHtml(m.p)}</small></div>
+                    </div>`).join("")}
+            </div>
+            <div class="intraday-polar-grid">
+                <div>
+                    <h4>大肉榜 Top 6</h4>
+                    <ul class="report-mini-list">${winners.slice(0, 6).map(s =>
+            `<li><span>${escapeHtml(s.name)} <small>(${s.ylbc}板)</small></span>${rptPct(s.pct)}</li>`).join("") || "<li>暂无</li>"}</ul>
+                </div>
+                <div>
+                    <h4>大面 / 核按钮榜 Top 6</h4>
+                    <ul class="report-mini-list">${losers.slice(0, 6).map(s =>
+                `<li><span>${escapeHtml(s.name)} <small>(${s.ylbc}板)</small></span>${rptPct(s.pct)}</li>`).join("") || "<li>暂无</li>"}</ul>
+                </div>
+            </div>
+            <div class="intraday-polar-grid" style="margin-top:14px">
+                <div>
+                    <h4>跌停风险样本（今 ${lt.limit_down ?? 0}只 vs 昨 ${lp.limit_down ?? "—"}只）</h4>
+                    <ul class="report-mini-list">${dtList.slice(0, 6).map(s =>
+                    `<li><span>${escapeHtml(s.name)} <small>${escapeHtml(s.industry || "")}</small></span>${rptPct(s.pct)}</li>`).join("") || "<li>今日无跌停</li>"}</ul>
+                </div>
+                <div>
+                    <h4>炸板样本（今 ${lt.broken ?? 0}只 vs 昨 ${lp.broken ?? "—"}只）</h4>
+                    <ul class="report-mini-list">${zbList.slice(0, 6).map(s =>
+                        `<li><span>${escapeHtml(s.name)} <small>炸${s.open_times}次</small></span>${rptPct(s.pct)}</li>`).join("") || "<li>今日无炸板</li>"}</ul>
+                </div>
+            </div>
+        `;
+    }
+}
+
+function bindIntradayEvents() {
+    document.getElementById("intradayRefreshBtn")?.addEventListener("click", async (e) => {
+        const btn = e.currentTarget;
+        btn.classList.add("is-loading");
+        try { await loadIntradaySentiment({ force: true }); } finally { btn.classList.remove("is-loading"); }
+    });
+
+    document.getElementById("intradayWorkspace")?.addEventListener("click", (e) => {
+        const ladBtn = e.target.closest("[data-ladder-mode]");
+        if (ladBtn) {
+            intradayLadderViewMode = ladBtn.dataset.ladderMode || "today";
+            if (store.intradayData) renderIntradayEcology(store.intradayData);
+            return;
+        }
+        const stBtn = e.target.closest("[data-jump-stock]");
+        if (stBtn) {
+            const code = stBtn.dataset.jumpStock;
+            if (code) navigateToStock(code);
+            return;
+        }
+        const moreBtn = e.target.closest("[data-toggle-more-theme]");
+        if (moreBtn) {
+            const k = moreBtn.dataset.toggleMoreTheme || "";
+            if (k) {
+                if (expandedRichThemeKeys.has(k)) expandedRichThemeKeys.delete(k);
+                else expandedRichThemeKeys.add(k);
+                if (store.intradayData) renderIntradayThemes(store.intradayData);
+            }
+            return;
+        }
+        if (e.target.closest("[data-goto-volume-pulse]")) {
+            navigateToMacroSubView("volume_pulse");
+            if (typeof window !== "undefined") window.scrollTo({ top: 0, behavior: "smooth" });
+        }
+    });
+
+    document.getElementById("intradayThemeTabs")?.addEventListener("click", (e) => {
+        const btn = e.target.closest("[data-theme-tab]");
+        if (!btn) return;
+        document.querySelectorAll("#intradayThemeTabs [data-theme-tab]").forEach(b => b.classList.remove("active"));
+        btn.classList.add("active");
+        intradayThemeTab = btn.dataset.themeTab || "concept_inflow";
+        renderIntradayThemeTable(store.intradayData);
+    });
+}
+
+export function mount(rootEl) {
+    if (mountedEl) return mountedEl;
+    const tmp = document.createElement("div");
+    tmp.innerHTML = intradayTemplate.trim();
+    mountedEl = tmp.firstElementChild;
+    mountedEl.style.display = "none";
+    rootEl.appendChild(mountedEl);
+
+    bindIntradayEvents();
+
+    registerWorkspace("intraday", () => {
+        const auto = document.getElementById("intradayAutoRefreshToggle");
+        if (auto && !auto.checked) return;
+        loadIntradaySentiment({ silent: true });
+    }, 45000, "intraday:poll");
+
+    return mountedEl;
+}
+
+export function onEnter() {
+    if (store.intradayData) {
+        renderIntradaySentiment(store.intradayData);
+        loadIntradaySentiment({ silent: true });
+    } else {
+        loadIntradaySentiment();
+    }
+    setTimeout(() => resizeIntradayCharts(), 120);
+}
+
+export function onLeave() {}
+

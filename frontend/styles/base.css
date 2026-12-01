@@ -1,0 +1,329 @@
+/* ==========================================================================
+   顶部导航与大盘指数条 & 全局滚动条
+   ========================================================================== */
+.app-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 12px 24px;
+    background: rgba(255, 255, 255, 0.95);
+    backdrop-filter: blur(16px);
+    border-bottom: 1px solid var(--border-color);
+    box-shadow: 0 2px 10px rgba(15, 23, 42, 0.03);
+    position: sticky;
+    top: 0;
+    z-index: 100;
+    gap: 20px;
+}
+
+.header-left {
+    display: flex;
+    align-items: center;
+    gap: 18px;
+}
+
+.logo-box {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    position: relative;
+}
+
+.logo-icon {
+    font-size: 24px;
+    background: linear-gradient(135deg, var(--neon-cyan), var(--neon-green));
+    -webkit-background-clip: text;
+    -webkit-text-fill-color: transparent;
+    filter: drop-shadow(0 2px 4px var(--neon-cyan-glow));
+}
+
+.logo-text {
+    display: flex;
+    flex-direction: column;
+}
+
+.brand-title {
+    font-size: 17px;
+    font-weight: 800;
+    letter-spacing: 0.8px;
+    background: linear-gradient(90deg, #0f172a, #0369a1);
+    -webkit-background-clip: text;
+    -webkit-text-fill-color: transparent;
+}
+
+.brand-subtitle {
+    font-size: 11px;
+    color: var(--color-text-dim);
+    letter-spacing: 0.3px;
+    font-weight: 500;
+}
+
+/* 导航视图切换 Tab */
+.nav-view-switch {
+    display: flex;
+    align-items: center;
+    background: #f1f5f9;
+    border: 1px solid var(--border-color);
+    border-radius: var(--radius-md);
+    padding: 3px;
+}
+
+.nav-tab {
+    background: transparent;
+    border: none;
+    color: var(--color-text-muted);
+    padding: 6px 14px;
+    font-size: 13px;
+    font-weight: 700;
+    border-radius: var(--radius-sm);
+    cursor: pointer;
+    transition: all 0.2s ease;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+}
+
+.nav-tab:hover {
+    color: var(--color-text-main);
+}
+
+.nav-tab.active {
+    background: #ffffff;
+    border: 1px solid var(--border-color);
+    color: var(--neon-cyan);
+    box-shadow: 0 2px 6px rgba(15, 23, 42, 0.06);
+}
+
+/* 大盘指数滚动展示条 */
+.market-ticker {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    flex: 1;
+    overflow-x: auto;
+    padding: 4px 8px;
+}
+
+.ticker-loading {
+    font-size: 12px;
+    color: var(--color-text-dim);
+}
+
+.ticker-item {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 6px 12px;
+    background: #ffffff;
+    border: 1px solid var(--border-color);
+    border-radius: var(--radius-sm);
+    font-size: 13px;
+    white-space: nowrap;
+    box-shadow: 0 1px 4px rgba(15, 23, 42, 0.03);
+    transition: all 0.2s ease;
+}
+
+.ticker-item:hover {
+    border-color: #cbd5e1;
+    box-shadow: 0 2px 8px rgba(15, 23, 42, 0.06);
+}
+
+.ticker-name {
+    color: var(--color-text-muted);
+    font-weight: 600;
+}
+
+.ticker-price {
+    font-family: var(--font-mono);
+    font-weight: 700;
+}
+
+.ticker-chg {
+    font-family: var(--font-mono);
+    font-size: 12px;
+    font-weight: 700;
+    padding: 2px 6px;
+    border-radius: 4px;
+}
+
+.ticker-chg.up {
+    background: rgba(225, 29, 72, 0.12);
+    color: #e11d48;
+}
+
+.ticker-chg.down {
+    background: rgba(5, 150, 105, 0.12);
+    color: #059669;
+}
+
+/* 头部右侧操作区 */
+.header-right {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+}
+
+.search-box-wrapper {
+    position: relative;
+    display: flex;
+    align-items: center;
+}
+
+.search-box-wrapper input {
+    background: #ffffff;
+    border: 1px solid var(--border-color);
+    border-radius: var(--radius-md) 0 0 var(--radius-md);
+    padding: 8px 14px;
+    color: #0f172a;
+    font-size: 13px;
+    width: 220px;
+    transition: all 0.2s ease;
+}
+
+.search-box-wrapper input::placeholder {
+    color: #94a3b8;
+}
+
+.search-box-wrapper input:focus {
+    outline: none;
+    border-color: var(--neon-cyan);
+    box-shadow: 0 0 0 3px rgba(2, 132, 199, 0.15);
+    width: 260px;
+}
+
+.search-btn {
+    background: #f1f5f9;
+    border: 1px solid var(--border-color);
+    border-left: none;
+    border-radius: 0 var(--radius-md) var(--radius-md) 0;
+    color: #334155;
+    padding: 8px 12px;
+    font-size: 12px;
+    font-weight: 700;
+    cursor: pointer;
+    transition: all 0.2s ease;
+}
+
+.search-btn:hover {
+    background: var(--neon-cyan);
+    color: #ffffff;
+    border-color: var(--neon-cyan);
+}
+
+.search-dropdown {
+    position: absolute;
+    top: 105%;
+    left: 0;
+    right: 0;
+    background: #ffffff;
+    border: 1px solid var(--border-color);
+    border-radius: var(--radius-md);
+    box-shadow: 0 10px 25px rgba(15, 23, 42, 0.12);
+    max-height: 280px;
+    overflow-y: auto;
+    display: none;
+    z-index: 200;
+}
+
+.search-item {
+    display: flex;
+    justify-content: space-between;
+    padding: 9px 12px;
+    font-size: 13px;
+    color: #1e293b;
+    cursor: pointer;
+    border-bottom: 1px solid #f1f5f9;
+    transition: background 0.15s ease;
+}
+
+.search-item:hover {
+    background: #f0f9ff;
+    color: var(--neon-cyan);
+}
+
+.scan-action-btn {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    background: linear-gradient(135deg, #059669, #0284c7);
+    border: 1px solid transparent;
+    color: #ffffff;
+    padding: 8px 16px;
+    border-radius: var(--radius-md);
+    font-size: 13px;
+    font-weight: 700;
+    cursor: pointer;
+    box-shadow: 0 2px 10px rgba(5, 150, 105, 0.25);
+    transition: all 0.25s ease;
+}
+
+.scan-action-btn:hover {
+    transform: translateY(-1px);
+    box-shadow: 0 4px 16px rgba(5, 150, 105, 0.35);
+    filter: brightness(1.08);
+}
+
+.scan-pulse {
+    width: 8px;
+    height: 8px;
+    background: #ffffff;
+    border-radius: 50%;
+    box-shadow: 0 0 8px rgba(255, 255, 255, 0.8);
+    animation: pulse 1.5s infinite;
+}
+
+@keyframes pulse {
+    0% { transform: scale(0.95); opacity: 0.8; }
+    50% { transform: scale(1.4); opacity: 1; box-shadow: 0 0 12px #ffffff; }
+    100% { transform: scale(0.95); opacity: 0.8; }
+}
+
+/* 扫描进度条 */
+.scan-progress-bar-wrap {
+    padding: 8px 24px;
+    background: #e0f2fe;
+    border-bottom: 1px solid #bae6fd;
+}
+
+.progress-info {
+    display: flex;
+    justify-content: space-between;
+    font-size: 12px;
+    margin-bottom: 4px;
+    color: #0369a1;
+    font-weight: 700;
+}
+
+.progress-track {
+    height: 6px;
+    background: #cbd5e1;
+    border-radius: 3px;
+    overflow: hidden;
+}
+
+.progress-fill {
+    height: 100%;
+    background: linear-gradient(90deg, var(--neon-cyan), var(--neon-green));
+    box-shadow: 0 0 8px var(--neon-green-glow);
+    transition: width 0.3s ease;
+}
+
+/* 滚动条美化 */
+::-webkit-scrollbar {
+    width: 6px;
+    height: 6px;
+}
+
+::-webkit-scrollbar-track {
+    background: #f1f5f9;
+}
+
+::-webkit-scrollbar-thumb {
+    background: #cbd5e1;
+    border-radius: 3px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+    background: #94a3b8;
+}
+

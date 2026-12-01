@@ -1,0 +1,218 @@
+/**
+ * A股大盘多周期研判、冰点波动概率、六指数共振与五指数量价脉搏主工作区
+ */
+import { store, emit } from "../../core/store.js";
+import { getChart, resizeCharts } from "../../core/charts.js";
+import { registerWorkspace } from "../../core/poller.js";
+import {
+    loadMacroIndexAnalysis,
+    renderMacroAnalysis,
+    renderMacroHeader,
+    renderMacroConclusion,
+    renderMacroLevels,
+    renderPeriodsQuad,
+    renderMacroKlineChart,
+    bindMacroCapsules,
+    bindMacroScaleButtons,
+} from "../../core/macro_panel.js";
+import { macroTemplate } from "./template.js";
+import { loadIceRebound, renderIcePanel } from "./ice_panel.js";
+import { loadResonanceData, renderResonancePanel, renderMacroResonanceLink } from "./resonance_view.js";
+import { loadReboundPicks, renderReboundPicks, bindReboundPicksEvents } from "./rebound_picks.js";
+import {
+    loadVolumePulseData,
+    renderVolumePulsePanel,
+    renderPulseDualChart,
+    resizeVolumePulseChart,
+    bindVolumePulseEvents,
+} from "./volume_pulse_view.js";
+
+const macroCache = {};
+let macroPollPending = false;
+let macroRenderedUpdateTime = "";
+let mountedEl = null;
+
+export const CN_MACRO_PANEL = {
+    key: "cn",
+    api: "/api/index/analysis",
+    chartTitle: "大盘指数多周期走势图",
+    chartTitleSel: "#indexWorkspace .m-chart-title",
+    seriesName: "大盘K线",
+    scaleNames: { "240": "日K线", "1200": "周K线", "60": "60分钟", "30": "30分钟" },
+    longDateScales: ["1200"],
+    cache: macroCache,
+    get symbol() { return store.currentMacroSymbol; },
+    get scale() { return store.currentMacroScale; },
+    set scale(v) { store.currentMacroScale = v; },
+    get data() { return store.currentMacroData; },
+    set data(v) { store.currentMacroData = v; },
+    get chartInst() { return getChart("macroKlineChart"); },
+    set chartInst(_) {},
+    get pollPending() { return macroPollPending; },
+    set pollPending(v) { macroPollPending = v; },
+    get renderedUpdateTime() { return macroRenderedUpdateTime; },
+    set renderedUpdateTime(v) { macroRenderedUpdateTime = v; },
+    ids: {
+        name: "macroIndexName", price: "macroIndexPrice", chg: "macroIndexChg", desc: "macroIndexDesc",
+        updateMeta: "macroUpdateMeta",
+        opMain: "opLicenseMain", opDesc: "opLicenseDesc", opPos: "opPosText",
+        pointTitles: ["macroPoint1Title", "macroPoint2Title", "macroPoint3Title", "macroPoint4Title"],
+        pointContents: ["macroPoint1Content", "macroPoint2Content", "macroPoint3Content", "macroPoint4Content"],
+        supports: "macroSupportItems", resistances: "macroResistanceItems",
+        periodsGrid: "periodsQuadGrid",
+        chartDom: "macroKlineChart",
+    },
+};
+
+export function selectMacroIndex(symbol) {
+    if (!symbol) return;
+    store.currentMacroSymbol = symbol;
+    document.querySelectorAll("#indexCapsuleTabs .index-capsule-btn").forEach(b => {
+        b.classList.toggle("active", b.dataset.symbol === symbol);
+    });
+    loadMacroIndexAnalysis(symbol, { panel: CN_MACRO_PANEL });
+    loadIceRebound(symbol);
+}
+
+export function switchMacroSubView(view, opts = {}) {
+    if (view === "resonance") store.macroSubView = "resonance";
+    else if (view === "volume_pulse") store.macroSubView = "volume_pulse";
+    else store.macroSubView = "single";
+
+    const singleEl = document.getElementById("macroSingleView");
+    const resEl = document.getElementById("macroResonanceView");
+    const pulseEl = document.getElementById("macroPulseView");
+    const btnSingle = document.getElementById("subTabSingleMacro");
+    const btnRes = document.getElementById("subTabResonance");
+    const btnPulse = document.getElementById("subTabVolumePulse");
+
+    if (singleEl) singleEl.style.display = store.macroSubView === "single" ? "block" : "none";
+    if (resEl) resEl.style.display = store.macroSubView === "resonance" ? "flex" : "none";
+    if (pulseEl) pulseEl.style.display = store.macroSubView === "volume_pulse" ? "flex" : "none";
+
+    btnSingle?.classList?.toggle?.("active", store.macroSubView === "single");
+    btnRes?.classList?.toggle?.("active", store.macroSubView === "resonance");
+    btnPulse?.classList?.toggle?.("active", store.macroSubView === "volume_pulse");
+
+    if (store.macroSubView === "single") {
+        setTimeout(() => resizeCharts(["macroKlineChart"]), 60);
+    } else if (store.macroSubView === "resonance") {
+        if (!store.resonanceData) loadResonanceData();
+        else renderResonancePanel(store.resonanceData);
+        if (!store.reboundPicksData) loadReboundPicks();
+        else renderReboundPicks(store.reboundPicksData);
+    } else {
+        if (store.volumePulseData) {
+            renderVolumePulsePanel(store.volumePulseData);
+        } else {
+            loadVolumePulseData();
+        }
+        setTimeout(() => resizeVolumePulseChart(), 60);
+    }
+
+    if (!opts.silentRoute) {
+        emit("macro:subview-changed", store.macroSubView);
+    }
+}
+
+function bindMacroEvents() {
+    bindMacroCapsules(CN_MACRO_PANEL, "#indexCapsuleTabs", selectMacroIndex);
+    bindMacroScaleButtons(CN_MACRO_PANEL, "#indexWorkspace .macro-chart-toolbar");
+
+    document.getElementById("macroSubviewBar")?.addEventListener("click", (e) => {
+        const btn = e.target.closest("[data-macro-subview]");
+        if (btn) switchMacroSubView(btn.dataset.macroSubview);
+    });
+
+    document.getElementById("resonanceRefreshBtn")?.addEventListener("click", async (e) => {
+        const btn = e.currentTarget;
+        btn.classList.add("is-loading");
+        try {
+            await Promise.all([loadResonanceData({ force: true }), loadReboundPicks({ force: true })]);
+        } finally {
+            btn.classList.remove("is-loading");
+        }
+    });
+
+    document.getElementById("macroResonanceLink")?.addEventListener("click", (e) => {
+        if (e.target.closest("[data-open-resonance]")) {
+            switchMacroSubView("resonance");
+            if (typeof window !== "undefined") window.scrollTo({ top: 0, behavior: "smooth" });
+        }
+    });
+
+    bindReboundPicksEvents();
+    bindVolumePulseEvents();
+}
+
+export function mount(rootEl) {
+    if (mountedEl) return mountedEl;
+    const tmp = document.createElement("div");
+    tmp.innerHTML = macroTemplate.trim();
+    mountedEl = tmp.firstElementChild;
+    mountedEl.style.display = "none";
+    rootEl.appendChild(mountedEl);
+
+    bindMacroEvents();
+
+    loadMacroIndexAnalysis(store.currentMacroSymbol, { panel: CN_MACRO_PANEL });
+    loadIceRebound(store.currentMacroSymbol);
+    setTimeout(() => {
+        loadResonanceData({ silent: true });
+        loadReboundPicks({ silent: true });
+        loadVolumePulseData({ silent: true });
+    }, 200);
+
+    registerWorkspace("index", () => {
+        loadMacroIndexAnalysis(store.currentMacroSymbol, { panel: CN_MACRO_PANEL, silent: true });
+        loadResonanceData({ silent: true });
+        loadReboundPicks({ silent: true });
+        loadVolumePulseData({ silent: true });
+    }, 60000, "index:macro60s");
+
+    registerWorkspace("index", () => {
+        loadIceRebound(store.currentMacroSymbol);
+    }, 120000, "index:ice120s");
+
+    return mountedEl;
+}
+
+export function onEnter(opts = {}) {
+    if (opts.symbol && opts.symbol !== store.currentMacroSymbol) {
+        selectMacroIndex(opts.symbol);
+    } else {
+        loadMacroIndexAnalysis(store.currentMacroSymbol, { panel: CN_MACRO_PANEL, silent: true });
+    }
+    if (opts.subView) {
+        switchMacroSubView(opts.subView, { silentRoute: true });
+    } else if (store.macroSubView && store.macroSubView !== "single") {
+        switchMacroSubView(store.macroSubView, { silentRoute: true });
+    }
+    setTimeout(() => {
+        resizeCharts(["macroKlineChart"]);
+        if (store.macroSubView === "volume_pulse") resizeVolumePulseChart();
+    }, 80);
+}
+
+export function onLeave() {}
+
+export {
+    loadMacroIndexAnalysis,
+    renderMacroAnalysis,
+    renderMacroHeader,
+    renderMacroConclusion,
+    renderMacroLevels,
+    renderPeriodsQuad,
+    renderMacroKlineChart,
+    loadIceRebound,
+    renderIcePanel,
+    loadResonanceData,
+    renderResonancePanel,
+    renderMacroResonanceLink,
+    loadReboundPicks,
+    renderReboundPicks,
+    loadVolumePulseData,
+    renderVolumePulsePanel,
+    renderPulseDualChart,
+};
+
