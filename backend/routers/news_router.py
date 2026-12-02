@@ -14,8 +14,9 @@ router = APIRouter(tags=["news"])
 @router.get("/api/news/feed")
 def get_news_feed(
     region: Literal["all", "cn", "foreign"] = Query("all", description="事件主体地区: all / cn(中国) / foreign(外国)"),
-    source: Optional[str] = Query(None, description="来源: cls / wscn / eastmoney / jin10 / reuters / cnbc / ft"),
+    source: Optional[str] = Query(None, description="来源: cls / reuters_live / investing_cn / yahoo_sg / em_live / sina_live / wscn_live / wscn / eastmoney / jin10 / reuters / cnbc / ft"),
     limit: int = Query(40, ge=1, le=200, description="返回条数"),
+    offset: int = Query(0, ge=0, description="分页偏移量"),
     q: Optional[str] = Query(None, description="标题/摘要关键词过滤"),
     min_importance: int = Query(0, ge=0, le=100, description="最低重要度 (30=一般 55=重要 75=重大)"),
     category: Optional[str] = Query(None, description="事件类别: monetary / macro / geo / trade / commodity / property ..."),
@@ -27,6 +28,7 @@ def get_news_feed(
         region=region,
         source=source,
         limit=limit,
+        offset=offset,
         q=q,
         min_importance=min_importance,
         category=category,

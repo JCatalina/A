@@ -36,7 +36,7 @@ CACHE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cache")
 NEWS_CACHE_PATH = os.path.join(CACHE_DIR, "news_feed.json")
 NEWS_REFRESH_INTERVAL = int(os.environ.get("NEWS_REFRESH_INTERVAL", "180"))
 NEWS_RETENTION_HOURS = int(os.environ.get("NEWS_RETENTION_HOURS", "48"))
-NEWS_MAX_ITEMS = 400
+NEWS_MAX_ITEMS = 1000
 NEWS_AI_MIN_IMPORTANCE = int(os.environ.get("NEWS_AI_MIN_IMPORTANCE", "50"))
 NEWS_AI_MAX_PER_REFRESH = int(os.environ.get("NEWS_AI_MAX_PER_REFRESH", "10"))
 LLM_RETRY_AFTER_SEC = 3600
@@ -47,7 +47,9 @@ UA = (
 )
 
 # 合并同一事件时保留哪家的版本 (数字小优先)
-SOURCE_PRIORITY = {"cls": 0, "wscn": 1, "jin10": 2, "eastmoney": 3, "reuters": 4, "cnbc": 5, "ft": 6}
+SOURCE_PRIORITY = {"cls": 0, "reuters_live": 1, "investing_cn": 2, "yahoo_sg": 3, "em_live": 4,
+                   "wscn": 5, "wscn_live": 6, "jin10": 7, "sina_live": 8, "eastmoney": 9,
+                   "reuters": 10, "cnbc": 11, "ft": 12}
 
 
 # ---------------------------------------------------------------------------
@@ -199,6 +201,76 @@ def fetch_wallstreetcn(limit: int = 25) -> List[Dict[str, Any]]:
     return out
 
 
+def fetch_wscn_live(limit: int = 50) -> List[Dict[str, Any]]:
+    """华尔街见闻 7×24 全球快讯流 (含海外科技/芯片/宏观一手编译)"""
+    resp = _http_get("https://api-one-wscn.awtmt.com/apiv1/content/lives",
+                     params={"channel": "global-channel", "client": "pc", "limit": limit})
+    if not resp:
+        return []
+    try:
+        items = (resp.json().get("data") or {}).get("items") or []
+    except Exception:
+        return []
+    out = []
+    for it in items[:limit]:
+        content = _strip_html(it.get("content_text") or it.get("content") or "")
+        title = _strip_html(it.get("title") or "") or _title_from_content(content)
+        if not title:
+            continue
+        uri = it.get("uri") or ""
+        if uri and not uri.startswith("http"):
+            uri = "https://wallstreetcn.com" + uri
+        raw_tags = it.get("tags") or it.get("channels") or []
+        tags = []
+        for t in raw_tags:
+            if isinstance(t, dict):
+                name = t.get("name") or t.get("tag_name") or ""
+                if name:
+                    tags.append(str(name))
+            elif t:
+                tags.append(str(t))
+        try:
+            score = int(it.get("score") or 0)
+        except Exception:
+            score = 0
+        level = "A" if score >= 2 else None
+        out.append(_row("wscn_live", "华尔街见闻快讯", "cn", it.get("id"), title, content,
+                        uri or "https://wallstreetcn.com/live/global", it.get("display_time"), tags, level=level))
+    return out
+
+
+def fetch_sina_live(limit: int = 60) -> List[Dict[str, Any]]:
+    """新浪财经 7×24 全球实时快讯 (zhibo_id=152)"""
+    resp = _http_get(
+        "https://zhibo.sina.com.cn/api/zhibo/feed",
+        headers={"Referer": "https://finance.sina.com.cn/7x24/"},
+        params={"page": 1, "page_size": limit, "zhibo_id": 152, "tag_id": 0, "dire": "f", "dpc": 1},
+    )
+    if not resp:
+        return []
+    try:
+        feed = (((resp.json().get("result") or {}).get("data") or {}).get("feed") or {}).get("list") or []
+    except Exception:
+        return []
+    out = []
+    for it in feed[:limit]:
+        content = _strip_html(it.get("rich_text") or "")
+        title = _title_from_content(content)
+        if not title:
+            continue
+        tags = []
+        for t in (it.get("tag") or []):
+            if isinstance(t, dict) and t.get("name"):
+                tags.append(str(t["name"]))
+            elif isinstance(t, str) and t:
+                tags.append(t)
+        level = "A" if str(it.get("is_focus") or "0") == "1" else None
+        docurl = it.get("docurl") or "https://finance.sina.com.cn/7x24/"
+        out.append(_row("sina_live", "新浪7×24", "cn", it.get("id"), title, content,
+                        docurl, it.get("create_time"), tags, level=level))
+    return out
+
+
 def fetch_eastmoney(limit: int = 25) -> List[Dict[str, Any]]:
     params = {
         "client": "web", "biz": "web_news_col", "column": "350", "order": "1", "needInteractData": "0",
@@ -312,16 +384,123 @@ def fetch_ft_markets(limit: int = 15) -> List[Dict[str, Any]]:
     ], "ft", limit)
 
 
+def fetch_investing_cn(limit: int = 30) -> List[Dict[str, Any]]:
+    """英为财情中文 RSS (海外要闻/路透社中文编译最快直连源之一; pubDate 无时区字段按 UTC 处理)"""
+    feeds = [
+        "https://cn.investing.com/rss/news_285.rss",  # 科技/AI/芯片
+        "https://cn.investing.com/rss/news.rss",      # 要闻综合
+    ]
+    out, seen = [], set()
+    for url in feeds:
+        resp = _http_get(url)
+        if not resp or not resp.content:
+            continue
+        try:
+            root = ET.fromstring(resp.content)
+        except Exception:
+            continue
+        for item in root.findall(".//item"):
+            title = (item.findtext("title") or "").strip()
+            link = (item.findtext("link") or "").strip()
+            if not title or link in seen:
+                continue
+            seen.add(link)
+            pub = (item.findtext("pubDate") or "").strip()
+            if pub and not re.search(r"(Z|[+-]\d{2}:?\d{2}|GMT|UTC)$", pub, re.I):
+                pub = pub + "+00:00"
+            desc = item.findtext("description") or ""
+            out.append(_row("investing_cn", "英为财情", "foreign", link or title, title, desc, link, pub))
+            if len(out) >= limit:
+                return out
+    return out
+
+
+def fetch_em_live(limit: int = 60) -> List[Dict[str, Any]]:
+    """东方财富 7×24 全球财经快讯 (国内快讯发布最早通道之一)"""
+    resp = _http_get(
+        "https://np-weblist.eastmoney.com/comm/web/getFastNewsList",
+        params={"client": "web", "biz": "web_724", "fastColumn": "102", "sortEnd": "", "pageSize": limit, "req_trace": "1"},
+    )
+    if not resp:
+        return []
+    try:
+        items = (resp.json().get("data") or {}).get("fastNewsList") or []
+    except Exception:
+        return []
+    out = []
+    for it in items[:limit]:
+        summary = _strip_html(it.get("summary") or "")
+        title = _strip_html(it.get("title") or "") or _title_from_content(summary)
+        if not title:
+            continue
+        code = it.get("code") or ""
+        url = it.get("url") or (f"https://kuaixun.eastmoney.com/yw/{code}.html" if code else "https://kuaixun.eastmoney.com/")
+        out.append(_row("em_live", "东财7×24", "cn", code or title, title, summary, url, it.get("showTime")))
+    return out
+
+
+def _fetch_gnews_rss(urls: List[str], source_id: str, source_label: str, limit: int) -> List[Dict[str, Any]]:
+    """抓取 Google News 站点聚合 RSS，去掉末尾媒体后缀并按发布时间倒序截取"""
+    rows, seen = [], set()
+    suffix_re = re.compile(r"\s+-\s+(?:Reuters|Yahoo Finance Singapore|Yahoo Finance)\s*$", re.I)
+    for url in urls:
+        resp = _http_get(url)
+        if not resp or not resp.content:
+            continue
+        try:
+            root = ET.fromstring(resp.content)
+        except Exception:
+            continue
+        for item in root.findall(".//item"):
+            raw_title = (item.findtext("title") or "").strip()
+            title = suffix_re.sub("", raw_title).strip()
+            link = (item.findtext("link") or "").strip()
+            if not title:
+                continue
+            dedup_key = link or title
+            if dedup_key in seen:
+                continue
+            seen.add(dedup_key)
+            pub = item.findtext("pubDate") or ""
+            rows.append(_row(source_id, source_label, "foreign", dedup_key, title, "", link, pub))
+    rows.sort(key=lambda r: r.get("published_ts") or 0.0, reverse=True)
+    return rows[:limit]
+
+
+def fetch_reuters_live(limit: int = 35) -> List[Dict[str, Any]]:
+    """路透社一手英文原稿 (经 Google News 站点 RSS 聚合直连)"""
+    return _fetch_gnews_rss([
+        "https://news.google.com/rss/search?q=(site:reuters.com/technology+OR+site:reuters.com/markets+OR+site:reuters.com/business+OR+site:reuters.com/world/china)+when:1d&hl=en-US&gl=US&ceid=US:en",
+        "https://news.google.com/rss/search?q=source:Reuters+when:1d&hl=en-SG&gl=SG&ceid=SG:en",
+    ], "reuters_live", "路透社", limit)
+
+
+def fetch_yahoo_sg(limit: int = 30) -> List[Dict[str, Any]]:
+    """Yahoo Finance Singapore 一手/亚太财经新闻 (经 Google News 站点 RSS 聚合直连)"""
+    return _fetch_gnews_rss([
+        "https://news.google.com/rss/search?q=site:sg.finance.yahoo.com+when:1d&hl=en-SG&gl=SG&ceid=SG:en",
+    ], "yahoo_sg", "Yahoo SG", limit)
+
+
 SOURCE_FETCHERS: List[Tuple[str, Callable[[], List[Dict[str, Any]]]]] = [
     ("cls", lambda: fetch_cls(40)),
+    ("reuters_live", lambda: fetch_reuters_live(35)),
+    ("investing_cn", lambda: fetch_investing_cn(30)),
+    ("yahoo_sg", lambda: fetch_yahoo_sg(30)),
+    ("em_live", lambda: fetch_em_live(60)),
     ("wscn", lambda: fetch_wallstreetcn(30)),
+    ("wscn_live", lambda: fetch_wscn_live(50)),
+    ("sina_live", lambda: fetch_sina_live(60)),
     ("eastmoney", lambda: fetch_eastmoney(30)),
     ("jin10", lambda: fetch_jin10(40)),
     ("reuters", lambda: fetch_reuters(25)),
     ("cnbc", lambda: fetch_cnbc(25)),
     ("ft", lambda: fetch_ft_markets(25)),
 ]
-SOURCE_LABELS = {"cls": "财联社", "wscn": "华尔街见闻", "eastmoney": "东方财富", "jin10": "金十数据",
+SOURCE_LABELS = {"cls": "财联社", "reuters_live": "路透社", "investing_cn": "英为财情",
+                 "yahoo_sg": "Yahoo SG", "em_live": "东财7×24",
+                 "wscn": "华尔街见闻", "wscn_live": "华尔街见闻快讯", "sina_live": "新浪7×24",
+                 "eastmoney": "东方财富", "jin10": "金十数据",
                  "reuters": "MarketWatch/BBC", "cnbc": "CNBC", "ft": "金融时报"}
 
 
@@ -673,7 +852,7 @@ class NewsEngine:
 
     def list_news(self, region: str = "all", source: Optional[str] = None, limit: int = 40,
                   q: Optional[str] = None, min_importance: int = 0, category: Optional[str] = None,
-                  sort: str = "time", sector: Optional[str] = None) -> Dict[str, Any]:
+                  sort: str = "time", sector: Optional[str] = None, offset: int = 0) -> Dict[str, Any]:
         items = self._snapshot()
         if sector:
             items = [x for x in items if any(s.get("name") == sector
@@ -693,19 +872,24 @@ class NewsEngine:
                      or qq in (x.get("title_zh") or "").lower()]
         if sort == "importance":
             items.sort(key=lambda x: (-(x.get("importance") or 0), -(x.get("published_ts") or 0)))
+        offset = max(0, int(offset or 0))
+        total = len(items)
+        page_items = items[offset:offset + limit]
         cfg = llm_config()
         return {
             "status": "success",
             "region": region,
-            "total": len(items),
-            "returned": min(limit, len(items)),
+            "total": total,
+            "offset": offset,
+            "returned": len(page_items),
+            "has_more": offset + len(page_items) < total,
             "updated_at": _fmt_ts(self._last_refresh_ts) or None,
             "refresh_interval_sec": NEWS_REFRESH_INTERVAL,
             "sources": dict(self._source_status),
             "ai_mode": "llm+rule" if cfg else "rule",
             "ai_model": cfg["model"] if cfg else None,
             "rules_version": RULES_VERSION,
-            "data": items[:limit],
+            "data": page_items,
         }
 
     def digest(self, hours: int = 12, region: str = "all") -> Dict[str, Any]:

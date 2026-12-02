@@ -4,8 +4,8 @@ export const newsTemplate = `
                 <div>
                     <span class="news-eyebrow">NEWS · PLAIN-LANGUAGE MARKET IMPACT</span>
                     <h1 class="news-page-title">金融消息面</h1>
-                    <p class="news-page-desc">聚合财联社、华尔街见闻、东方财富、金十、CNBC/FT
-                        等权威来源，按事件主体分中国/外国，自动去重并按重要度打分；每条附「大白话」解读——一句话结论、A股/美股/商品方向、利好利空板块、传导链与后续观察点。</p>
+                    <p class="news-page-desc">聚合财联社、路透社、英为财情、Yahoo SG、东财/新浪7×24、华尔街见闻、金十、CNBC/FT
+                        等 13 个权威来源，按事件主体分中国/外国，自动去重并按重要度打分；每条附「大白话」解读——一句话结论、A股/美股/商品方向、利好利空板块、传导链与后续观察点。</p>
                 </div>
                 <div class="news-live-status">
                     <span class="news-live-dot"></span>
@@ -29,10 +29,16 @@ export const newsTemplate = `
                 <div class="news-source-filters" id="newsSourceFilters">
                     <button type="button" class="news-source-chip active" data-news-source="">全部来源</button>
                     <button type="button" class="news-source-chip" data-news-source="cls">财联社</button>
+                    <button type="button" class="news-source-chip" data-news-source="reuters_live">路透社</button>
+                    <button type="button" class="news-source-chip" data-news-source="investing_cn">英为财情</button>
+                    <button type="button" class="news-source-chip" data-news-source="yahoo_sg">Yahoo SG</button>
+                    <button type="button" class="news-source-chip" data-news-source="em_live">东财7×24</button>
+                    <button type="button" class="news-source-chip" data-news-source="sina_live">新浪7×24</button>
+                    <button type="button" class="news-source-chip" data-news-source="wscn_live">见闻快讯</button>
                     <button type="button" class="news-source-chip" data-news-source="wscn">华尔街见闻</button>
                     <button type="button" class="news-source-chip" data-news-source="eastmoney">东方财富</button>
                     <button type="button" class="news-source-chip" data-news-source="jin10">金十</button>
-                    <button type="button" class="news-source-chip" data-news-source="reuters">路透/BBC</button>
+                    <button type="button" class="news-source-chip" data-news-source="reuters">MarketWatch/BBC</button>
                     <button type="button" class="news-source-chip" data-news-source="cnbc">CNBC</button>
                     <button type="button" class="news-source-chip" data-news-source="ft">金融时报</button>
                 </div>
@@ -61,6 +67,10 @@ export const newsTemplate = `
 
             <div class="news-feed-list" id="newsFeedList">
                 <div class="news-empty">正在拉取权威财经快讯并生成通俗解读…</div>
+            </div>
+
+            <div class="news-load-more-wrap" id="newsLoadMoreWrap" hidden>
+                <button type="button" class="news-load-more-btn" id="newsLoadMoreBtn">加载更多消息</button>
             </div>
 
             <footer class="news-footer">

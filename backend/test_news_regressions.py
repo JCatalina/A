@@ -354,6 +354,181 @@ class TestEngine(unittest.TestCase):
         self.assertIn("石油石化", names)
         self.assertTrue(dg["top_events"][0]["headline_take"])
 
+    def test_fetch_wscn_live_and_sina_live_parsing(self):
+        self.assertIn("wscn_live", ne.SOURCE_LABELS)
+        self.assertIn("sina_live", ne.SOURCE_LABELS)
+        self.assertIn("wscn_live", ne.SOURCE_PRIORITY)
+        self.assertIn("sina_live", ne.SOURCE_PRIORITY)
+        fetcher_ids = {sid for sid, _ in ne.SOURCE_FETCHERS}
+        self.assertIn("wscn_live", fetcher_ids)
+        self.assertIn("sina_live", fetcher_ids)
+
+        wscn_resp = mock.MagicMock()
+        wscn_resp.json.return_value = {
+            "data": {
+                "items": [
+                    {
+                        "id": 1001,
+                        "title": "",
+                        "content_text": "【消息称腾讯阿里字节转向国内芯片】据路透社报道，随着美国收紧芯片出口限制...",
+                        "display_time": 1764654734,
+                        "uri": "/livenews/1001",
+                        "tags": [{"name": "科技"}],
+                        "score": 2,
+                    },
+                    {
+                        "id": 1002,
+                        "title": "美联储官员发表讲话",
+                        "content_text": "表示将关注通胀路径。",
+                        "display_time": 1764654600,
+                        "uri": "https://wallstreetcn.com/livenews/1002",
+                        "tags": ["宏观"],
+                        "score": 1,
+                    },
+                ]
+            }
+        }
+        with mock.patch.object(ne, "_http_get", return_value=wscn_resp):
+            w_rows = ne.fetch_wscn_live(limit=10)
+        self.assertEqual(len(w_rows), 2)
+        self.assertEqual(w_rows[0]["source_id"], "wscn_live")
+        self.assertEqual(w_rows[0]["title"], "消息称腾讯阿里字节转向国内芯片")
+        self.assertEqual(w_rows[0]["level"], "A")
+        self.assertEqual(w_rows[0]["url"], "https://wallstreetcn.com/livenews/1001")
+        self.assertEqual(w_rows[0]["tags"], ["科技"])
+        self.assertIsNone(w_rows[1]["level"])
+
+        sina_resp = mock.MagicMock()
+        sina_resp.json.return_value = {
+            "result": {
+                "data": {
+                    "feed": {
+                        "list": [
+                            {
+                                "id": 2001,
+                                "rich_text": "【消息称腾讯、阿里、字节将英伟达预算转向国内芯片】12月2日，据路透社报道...",
+                                "create_time": "2026-12-02 13:52:14",
+                                "docurl": "https://finance.sina.com.cn/7x24/2001",
+                                "tag": [{"id": "1", "name": "科技"}],
+                                "is_focus": 1,
+                            }
+                        ]
+                    }
+                }
+            }
+        }
+        with mock.patch.object(ne, "_http_get", return_value=sina_resp):
+            s_rows = ne.fetch_sina_live(limit=10)
+        self.assertEqual(len(s_rows), 1)
+        self.assertEqual(s_rows[0]["source_id"], "sina_live")
+        self.assertEqual(s_rows[0]["title"], "消息称腾讯、阿里、字节将英伟达预算转向国内芯片")
+        self.assertEqual(s_rows[0]["level"], "A")
+        self.assertEqual(s_rows[0]["tags"], ["科技"])
+
+    def test_fetch_investing_cn_and_em_live_parsing(self):
+        self.assertIn("investing_cn", ne.SOURCE_LABELS)
+        self.assertIn("em_live", ne.SOURCE_LABELS)
+        fetcher_ids = {sid for sid, _ in ne.SOURCE_FETCHERS}
+        self.assertIn("investing_cn", fetcher_ids)
+        self.assertIn("em_live", fetcher_ids)
+
+        rss_xml = """<?xml version="1.0" encoding="UTF-8"?>
+        <rss version="2.0"><channel>
+          <item>
+            <title>腾讯、阿里巴巴、字节跳动将Nvidia芯片预算转向国内供应商</title>
+            <link>https://cn.investing.com/news/stock-market-news/article-3695031</link>
+            <pubDate>2026-12-02 04:54:02</pubDate>
+            <description>据路透社报道...</description>
+          </item>
+        </channel></rss>""".encode("utf-8")
+        inv_resp = mock.MagicMock(content=rss_xml)
+        with mock.patch.object(ne, "_http_get", return_value=inv_resp):
+            inv_rows = ne.fetch_investing_cn(limit=5)
+        self.assertEqual(len(inv_rows), 1)
+        self.assertEqual(inv_rows[0]["source_id"], "investing_cn")
+        # 2026-12-02 04:54:02 UTC -> 2026-12-02 12:54:02 UTC+8
+        self.assertEqual(inv_rows[0]["published_at"], "2026-12-02 12:54:02")
+
+        em_resp = mock.MagicMock()
+        em_resp.json.return_value = {
+            "data": {
+                "fastNewsList": [
+                    {
+                        "code": "20261202135050001",
+                        "title": "消息称腾讯、阿里、字节将英伟达预算转向国内芯片",
+                        "summary": "据路透社报道...",
+                        "showTime": "2026-12-02 13:50:50",
+                    }
+                ]
+            }
+        }
+        with mock.patch.object(ne, "_http_get", return_value=em_resp):
+            em_rows = ne.fetch_em_live(limit=5)
+        self.assertEqual(len(em_rows), 1)
+        self.assertEqual(em_rows[0]["source_id"], "em_live")
+        self.assertEqual(em_rows[0]["published_at"], "2026-12-02 13:50:50")
+
+    def test_fetch_reuters_live_and_yahoo_sg_parsing(self):
+        self.assertIn("reuters_live", ne.SOURCE_LABELS)
+        self.assertIn("yahoo_sg", ne.SOURCE_LABELS)
+        fetcher_ids = {sid for sid, _ in ne.SOURCE_FETCHERS}
+        self.assertIn("reuters_live", fetcher_ids)
+        self.assertIn("yahoo_sg", fetcher_ids)
+
+        gnews_xml = """<?xml version="1.0" encoding="UTF-8"?>
+        <rss version="2.0"><channel>
+          <item>
+            <title>Older story first in feed - Reuters</title>
+            <link>https://news.google.com/rss/articles/old</link>
+            <pubDate>Wed, 02 Dec 2026 02:00:00 GMT</pubDate>
+          </item>
+          <item>
+            <title>EXCLUSIVE: Tencent, Alibaba, and ByteDance shift Nvidia budgets - Reuters</title>
+            <link>https://news.google.com/rss/articles/new</link>
+            <pubDate>Wed, 02 Dec 2026 04:19:00 GMT</pubDate>
+          </item>
+        </channel></rss>""".encode("utf-8")
+        resp = mock.MagicMock(content=gnews_xml)
+        with mock.patch.object(ne, "_http_get", return_value=resp):
+            r_rows = ne.fetch_reuters_live(limit=1)
+        self.assertEqual(len(r_rows), 1)
+        self.assertEqual(r_rows[0]["source_id"], "reuters_live")
+        self.assertEqual(r_rows[0]["title"], "EXCLUSIVE: Tencent, Alibaba, and ByteDance shift Nvidia budgets")
+
+        yf_xml = """<?xml version="1.0" encoding="UTF-8"?>
+        <rss version="2.0"><channel>
+          <item>
+            <title>Exclusive-Tencent, Alibaba, and ByteDance shift Nvidia budgets - Yahoo Finance Singapore</title>
+            <link>https://news.google.com/rss/articles/yf1</link>
+            <pubDate>Wed, 02 Dec 2026 04:19:00 GMT</pubDate>
+          </item>
+        </channel></rss>""".encode("utf-8")
+        yf_resp = mock.MagicMock(content=yf_xml)
+        with mock.patch.object(ne, "_http_get", return_value=yf_resp):
+            y_rows = ne.fetch_yahoo_sg(limit=5)
+        self.assertEqual(len(y_rows), 1)
+        self.assertEqual(y_rows[0]["source_id"], "yahoo_sg")
+        self.assertEqual(y_rows[0]["title"], "Exclusive-Tencent, Alibaba, and ByteDance shift Nvidia budgets")
+
+    def test_pagination_offset_and_cache_limit(self):
+        self.assertEqual(ne.NEWS_MAX_ITEMS, 1000)
+        now = time.time()
+        self.eng.ingest([
+            ne._row("cls", "财联社", "cn", 1, "消息一：央行降准", "", "", now),
+            ne._row("cls", "财联社", "cn", 2, "消息二：CPI回升", "", "", now - 10),
+            ne._row("cls", "财联社", "cn", 3, "消息三：出口增长", "", "", now - 20),
+        ])
+        p1 = self.eng.list_news(limit=2, offset=0)
+        self.assertEqual(p1["total"], 3)
+        self.assertEqual(p1["offset"], 0)
+        self.assertEqual(p1["returned"], 2)
+        self.assertTrue(p1["has_more"])
+        p2 = self.eng.list_news(limit=2, offset=2)
+        self.assertEqual(p2["offset"], 2)
+        self.assertEqual(p2["returned"], 1)
+        self.assertFalse(p2["has_more"])
+        self.assertEqual(p2["data"][0]["title"], "消息三：出口增长")
+
 
 if __name__ == "__main__":
     unittest.main()

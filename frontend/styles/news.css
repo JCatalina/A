@@ -240,3 +240,12 @@
     .news-collapsed-take { white-space: normal; flex-basis: 100%; order: 3; }
 }
 
+.news-load-more-wrap { display: flex; justify-content: center; margin: 18px 0 6px; }
+.news-load-more-btn {
+    padding: 9px 26px; border-radius: 999px; border: 1px solid var(--neon-cyan);
+    background: #fff; color: var(--neon-cyan); font-size: 13px; font-weight: 700;
+    cursor: pointer; font-family: var(--font-sans); transition: all 0.15s ease;
+}
+.news-load-more-btn:hover:not(:disabled) { background: rgba(2, 132, 199, 0.08); }
+.news-load-more-btn:disabled { opacity: 0.6; cursor: wait; }
+

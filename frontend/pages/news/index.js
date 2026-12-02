@@ -6,6 +6,7 @@ import { navigateToMacroIndex } from "../../core/store.js";
 import { registerWorkspace } from "../../core/poller.js";
 import { newsTemplate } from "./template.js";
 
+const NEWS_PAGE_SIZE = 80;
 let currentNewsRegion = "all";
 let currentNewsSource = "";
 let currentNewsQuery = "";
@@ -14,6 +15,10 @@ let currentNewsSort = "time";
 let currentNewsSector = "";
 export const newsExpandedIds = new Set();
 let newsLoadedOnce = false;
+let currentNewsItems = [];
+let currentNewsTotal = 0;
+let newsRequestId = 0;
+let newsLoadingMore = false;
 let mountedEl = null;
 
 const NEWS_DIR_META = {
@@ -38,20 +43,33 @@ function newsRelTime(ts, fallback) {
     return fallback || `${Math.floor(diff / 86400)} 天前`;
 }
 
-export async function loadNewsFeed() {
+export async function loadNewsFeed(append = false) {
     const listEl = document.getElementById("newsFeedList");
     const timeEl = document.getElementById("newsUpdateTime");
     const countEl = document.getElementById("newsCountText");
     const aiBadge = document.getElementById("newsAiModeBadge");
+    const moreWrap = document.getElementById("newsLoadMoreWrap");
+    const moreBtn = document.getElementById("newsLoadMoreBtn");
     if (!listEl) return;
+    if (append && newsLoadingMore) return;
 
-    if (!newsLoadedOnce) {
+    const reqId = ++newsRequestId;
+    const offset = append ? currentNewsItems.length : 0;
+    if (append) {
+        newsLoadingMore = true;
+        if (moreBtn) {
+            moreBtn.disabled = true;
+            moreBtn.textContent = "加载中…";
+        }
+    } else if (!newsLoadedOnce) {
         listEl.innerHTML = `<div class="news-empty">正在拉取权威财经快讯并生成通俗解读…</div>`;
+        if (moreWrap) moreWrap.hidden = true;
     }
 
     const params = new URLSearchParams({
         region: currentNewsRegion || "all",
-        limit: "80",
+        limit: String(NEWS_PAGE_SIZE),
+        offset: String(offset),
         min_importance: String(currentNewsMinImp || 0),
         sort: currentNewsSort || "time",
     });
@@ -59,21 +77,43 @@ export async function loadNewsFeed() {
     if (currentNewsQuery) params.set("q", currentNewsQuery);
     if (currentNewsSector) params.set("sector", currentNewsSector);
 
-    loadNewsDigest();
+    if (!append) loadNewsDigest();
     try {
         const res = await fetch(`/api/news/feed?${params.toString()}`);
         const json = await res.json();
+        if (reqId !== newsRequestId) return;
         if (!res.ok || json.status === "error") {
-            listEl.innerHTML = `<div class="news-empty">消息面暂时不可用，请稍后刷新。</div>`;
+            if (!append) listEl.innerHTML = `<div class="news-empty">消息面暂时不可用，请稍后刷新。</div>`;
             return;
         }
         newsLoadedOnce = true;
+        const pageItems = json.data || [];
+        if (append) {
+            const seen = new Set(currentNewsItems.map(x => x.id));
+            for (const it of pageItems) {
+                if (!seen.has(it.id)) {
+                    seen.add(it.id);
+                    currentNewsItems.push(it);
+                }
+            }
+        } else {
+            currentNewsItems = pageItems;
+        }
+        currentNewsTotal = Number(json.total) || currentNewsItems.length;
+        const remaining = Math.max(0, currentNewsTotal - currentNewsItems.length);
+        const hasMore = Boolean(json.has_more) && remaining > 0;
+        if (moreWrap) moreWrap.hidden = !hasMore;
+        if (moreBtn) {
+            moreBtn.disabled = false;
+            if (hasMore) moreBtn.textContent = `加载更多（剩余 ${remaining} 条）`;
+        }
+
         if (timeEl) timeEl.textContent = json.updated_at ? `更新于 ${json.updated_at}` : "首次同步中…";
         if (countEl) {
             const failed = Object.values(json.sources || {}).filter(s => s && s.ok === false).map(s => s.label);
             countEl.innerHTML = (currentNewsSector
                 ? `<button type="button" class="news-sector-clear" title="清除板块筛选">板块：${escapeHtml(currentNewsSector)} ✕</button>` : "")
-                + `符合筛选 ${json.total || 0} 条 · 展示 ${json.returned || 0} 条`
+                + `符合筛选 ${currentNewsTotal} 条 · 已展示 ${currentNewsItems.length} 条`
                 + (failed.length ? ` · 暂不可用: ${escapeHtml(failed.join("、"))}` : "");
         }
         if (aiBadge) {
@@ -82,10 +122,16 @@ export async function loadNewsFeed() {
                 : "解读引擎: 宏观传导规则引擎";
             aiBadge.title = `规则版本 ${json.rules_version || "-"}；重要度≥50 的消息在配置大模型后会追加精读`;
         }
-        renderNewsFeed(json.data || []);
+        renderNewsFeed(currentNewsItems);
     } catch (err) {
+        if (reqId !== newsRequestId) return;
         console.warn("loadNewsFeed failed", err);
-        listEl.innerHTML = `<div class="news-empty">网络异常，无法加载消息面。</div>`;
+        if (!append) listEl.innerHTML = `<div class="news-empty">网络异常，无法加载消息面。</div>`;
+    } finally {
+        if (append) {
+            newsLoadingMore = false;
+            if (moreBtn) moreBtn.disabled = false;
+        }
     }
 }
 
@@ -383,6 +429,10 @@ function bindNewsEvents() {
         } finally {
             refreshBtn.classList.remove("is-loading");
         }
+    });
+
+    document.getElementById("newsLoadMoreBtn")?.addEventListener("click", () => {
+        loadNewsFeed(true);
     });
 }
 
