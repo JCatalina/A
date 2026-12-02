@@ -34,6 +34,65 @@
     box-shadow: var(--shadow-card);
 }
 
+.atlas-watchlist-card {
+    background: var(--bg-card);
+    border: 1px solid var(--border-color);
+    border-radius: var(--radius-lg);
+    padding: 18px 20px;
+    box-shadow: var(--shadow-card);
+}
+.awl-broken-hint {
+    font-size: 12px;
+    font-weight: 700;
+    color: var(--color-text-muted);
+    background: var(--bg-subtle);
+    padding: 4px 10px;
+    border-radius: 999px;
+}
+.awl-tabs {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-bottom: 12px;
+}
+.awl-table-wrap { overflow-x: auto; }
+.awl-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 12.5px;
+}
+.awl-table th,
+.awl-table td {
+    padding: 9px 10px;
+    border-bottom: 1px solid var(--border-color);
+    text-align: left;
+    vertical-align: middle;
+    white-space: nowrap;
+}
+.awl-table th {
+    background: var(--bg-subtle);
+    color: var(--color-text-muted);
+    font-weight: 700;
+}
+.awl-sub-meta {
+    font-size: 11px;
+    color: var(--color-text-dim);
+    margin-top: 2px;
+}
+.awl-dip-val { font-weight: 700; color: var(--color-text-main); font-family: var(--font-mono); }
+.awl-excess { margin-left: 4px; font-weight: 700; }
+.awl-zone-badge {
+    display: inline-block;
+    font-size: 11.5px;
+    font-weight: 800;
+    padding: 3px 9px;
+    border-radius: 999px;
+}
+.awl-zone-badge.z-in_dip_zone { background: rgba(220, 38, 38, 0.12); color: #b91c1c; border: 1px solid rgba(220, 38, 38, 0.25); }
+.awl-zone-badge.z-near_dip_zone { background: rgba(2, 132, 199, 0.11); color: #0369a1; }
+.awl-zone-badge.z-strong_run { background: rgba(124, 58, 237, 0.11); color: #6d28d9; }
+.awl-zone-badge.z-near_defense { background: rgba(217, 119, 6, 0.14); color: #b45309; }
+
 .atlas-hero-head {
     display: flex;
     justify-content: space-between;

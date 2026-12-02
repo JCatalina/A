@@ -3,7 +3,7 @@
  * 指数转折共振 × 主攻板块 × 中大盘 1-1/2-2 攻击图谱 × BBI/SKDJ/DMI/OBV/MFI 联合过滤
  */
 import { escapeHtml } from "../../core/format.js";
-import { getOrInitChart } from "../../core/charts.js";
+import { getOrInitChart, disposeChart } from "../../core/charts.js";
 import { registerWorkspace } from "../../core/poller.js";
 import { store, navigateToStock } from "../../core/store.js";
 import { atlasTemplate } from "./template.js";
@@ -12,6 +12,7 @@ let currentPattern = "ALL";
 let currentMinFloat = 100;
 let currentMinAmount = 8;
 let currentSectorFilter = "";
+let currentWatchZone = "ALL";
 let onlyBuyable = false;
 let latestPayload = null;
 let atlasRequestId = 0;
@@ -139,8 +140,10 @@ export function renderMiniKlineSvg(bars = []) {
 function renderTopologyChart(graph) {
     const el = document.getElementById("atlasTopologyChart");
     if (!el) return;
-    if (!graph || !Array.isArray(graph.nodes) || graph.nodes.length <= 1) {
-        el.innerHTML = `<div class="atlas-graph-empty">当前筛选门槛下暂无满足条件的三层攻击节点，可尝试放宽流通市值或切换图谱类型。</div>`;
+    const hasStockNode = Boolean(graph && Array.isArray(graph.nodes) && graph.nodes.some(n => n.node_type === "stock"));
+    if (!hasStockNode) {
+        disposeChart(el);
+        el.innerHTML = `<div class="atlas-graph-empty">当前筛选条件下暂无命中的中大盘个股，可尝试切换「全部形态」或调低市值/成交额门槛。</div>`;
         return;
     }
     if (el.querySelector(".atlas-graph-empty")) el.innerHTML = "";
@@ -333,7 +336,7 @@ export function renderAtlasPage(data, opts = {}) {
         } else {
             cardsEl.innerHTML = list.map(c => {
                 const patCls = patternBadgeClass(c.primary_pattern);
-                const floatText = c.float_yi != null ? `${c.float_yi}亿` : "历史面板";
+                const floatText = c.float_yi != null ? (data.mode === "history" ? `约${c.float_yi}亿` : `${c.float_yi}亿`) : "历史面板";
                 const dipTxt = Array.isArray(c.dip_zone) && c.dip_zone.length === 2
                     ? `${c.dip_zone[0].toFixed(2)} ~ ${c.dip_zone[1].toFixed(2)}`
                     : "--";
@@ -376,8 +379,98 @@ export function renderAtlasPage(data, opts = {}) {
     }
 
     renderBacktest(data.backtest);
+    renderWatchlist(data.watchlist, data.mode);
     const disc = document.getElementById("atlasDisclaimer");
     if (disc && data.disclaimer) disc.textContent = data.disclaimer;
+}
+
+export function renderWatchlist(wl, mode = "live") {
+    const body = document.getElementById("atlasWatchlistBody");
+    const brokenEl = document.getElementById("atlasWatchlistBrokenHint");
+    const tabsEl = document.getElementById("atlasWatchZoneTabs");
+    if (!body) return;
+
+    const broken = Number(wl?.broken_count || 0);
+    if (brokenEl) {
+        brokenEl.textContent = broken > 0
+            ? `已严格剔除跌破结构防守线 ${broken} 只`
+            : "当前起爆样本均守住结构防守";
+    }
+
+    const zc = wl?.zone_counts || {};
+    const total = Number(wl?.total || 0);
+    if (tabsEl) {
+        const labels = {
+            ALL: `全部有效 (${total})`,
+            in_dip_zone: `🎯 正处低吸区 (${zc.in_dip_zone || 0})`,
+            near_dip_zone: `👀 临近分歧区 (${zc.near_dip_zone || 0})`,
+            strong_run: `🚀 强势延续 (${zc.strong_run || 0})`,
+            near_defense: `⚠️ 逼近防守线 (${zc.near_defense || 0})`,
+        };
+        tabsEl.querySelectorAll("[data-watch-zone]").forEach(btn => {
+            const k = btn.dataset.watchZone || "ALL";
+            if (labels[k]) btn.textContent = labels[k];
+            btn.classList.toggle("active", k === currentWatchZone);
+        });
+    }
+
+    let items = Array.isArray(wl?.items) ? wl.items : [];
+    if (currentWatchZone !== "ALL") {
+        items = items.filter(w => w.zone_code === currentWatchZone);
+    }
+    if (!items.length) {
+        body.innerHTML = `<div class="atlas-empty-mini">当前门槛或分歧状态下暂无未破位的近 3 日起爆标的，可切换「全部有效」或调整上方市值/形态条件。</div>`;
+        return;
+    }
+
+    const rowsHtml = items.map(w => {
+        const dipTxt = Array.isArray(w.dip_zone) && w.dip_zone.length === 2
+            ? `${Number(w.dip_zone[0]).toFixed(2)} ~ ${Number(w.dip_zone[1]).toFixed(2)}`
+            : "--";
+        const floatTxt = w.float_yi != null ? (mode === "history" ? `约${w.float_yi}亿` : `${w.float_yi}亿`) : "--";
+        const excessHtml = w.excess_vs_sh_pct != null
+            ? `<span class="awl-excess ${Number(w.excess_vs_sh_pct) >= 0 ? "up" : "down"}">较上证 ${fmtPct(w.excess_vs_sh_pct)}</span>`
+            : "";
+        return `
+        <tr>
+            <td>
+                <button type="button" class="asc-stock-link" data-jump-code="${escapeHtml(w.code)}">${escapeHtml(w.name)} <small>${escapeHtml(w.code)}</small></button>
+                <div class="awl-sub-meta">流通 ${floatTxt} · 成交 ${w.amount_yi ?? "--"}亿</div>
+            </td>
+            <td>
+                <span class="asc-pat-badge ${patternBadgeClass(w.primary_pattern)}">${escapeHtml(w.primary_label)}</span>
+                <div class="awl-sub-meta">${w.days_ago}日前 (${escapeHtml(w.trigger_date || "--")}) ${fmtPct(w.trigger_pct)}</div>
+            </td>
+            <td>
+                <span class="awl-zone-badge z-${escapeHtml(w.zone_code || "near_dip_zone")}" title="${escapeHtml(w.zone_hint || "")}">${escapeHtml(w.zone_label || "--")}</span>
+            </td>
+            <td>
+                <strong>${w.price != null ? Number(w.price).toFixed(2) : "--"}</strong>
+                <span class="${pctToneClass(w.pct)}">${fmtPct(w.pct)}</span>
+                <div class="awl-sub-meta">自起爆 ${fmtPct(w.since_trigger_pct)} ${excessHtml}</div>
+            </td>
+            <td>
+                <div class="awl-dip-val">${dipTxt}</div>
+                <div class="awl-sub-meta">防守 ${w.defense_price != null ? Number(w.defense_price).toFixed(2) : "--"} (垫 +${w.dist_to_defense_pct ?? "--"}%)</div>
+            </td>
+        </tr>`;
+    }).join("");
+
+    body.innerHTML = `
+        <div class="awl-table-wrap">
+            <table class="awl-table">
+                <thead>
+                    <tr>
+                        <th>核心标的</th>
+                        <th>起爆信号</th>
+                        <th>分歧位置状态</th>
+                        <th>现价 / 抗跌表现</th>
+                        <th>分歧低吸区 / 防守线</th>
+                    </tr>
+                </thead>
+                <tbody>${rowsHtml}</tbody>
+            </table>
+        </div>`;
 }
 
 export async function loadAtlasPicks(force = false) {
@@ -450,6 +543,18 @@ function bindAtlasEvents() {
         }
     });
     document.getElementById("atlasCardsGrid")?.addEventListener("click", (e) => {
+        const jump = e.target.closest("[data-jump-code]");
+        if (jump?.dataset.jumpCode) {
+            navigateToStock(jump.dataset.jumpCode);
+        }
+    });
+    document.getElementById("atlasWatchZoneTabs")?.addEventListener("click", (e) => {
+        const btn = e.target.closest("[data-watch-zone]");
+        if (!btn) return;
+        currentWatchZone = btn.dataset.watchZone || "ALL";
+        if (latestPayload) renderWatchlist(latestPayload.watchlist, latestPayload.mode);
+    });
+    document.getElementById("atlasWatchlistBody")?.addEventListener("click", (e) => {
         const jump = e.target.closest("[data-jump-code]");
         if (jump?.dataset.jumpCode) {
             navigateToStock(jump.dataset.jumpCode);

@@ -105,6 +105,28 @@ class TestAttackPatterns(unittest.TestCase):
         df_fail = _make_df(base + [(o1, h1, l1, c1, 1_800_000.0), (c1, round(c1 * 1.01, 2), round(l1 * 0.96, 2), round(c1 * 0.99, 2), 1_500_000.0)])
         self.assertNotIn("2-2", ape.detect_attack_patterns(df_fail, code="601138")["matched_patterns"])
 
+    def test_strong_seal_first_board_and_second_board_cases(self):
+        """覆盖深跌后首板缩量光头涨停(1-1)、高开T字二板(2-2)及首板缩量+二板放量(2-2)"""
+        # 深跌10%以上后, 昨日弱阳, 今日缩量光头封死10%涨停 (模拟 11-27 长电科技/先导基电)
+        bars = _pullback_base(28)
+        p = bars[-1][3]
+        for k in range(5):
+            np_c = round(p * 0.975, 2)
+            bars.append((p, p + 0.05, np_c - 0.05, np_c, 1_200_000.0))
+            p = np_c
+        o1 = round(p * 1.005, 2)
+        c1 = round(p * 1.10, 2)
+        df_seal1 = _make_df(bars + [(o1, c1, o1 * 0.995, c1, 900_000.0)])
+        r1 = ape.detect_attack_patterns(df_seal1, code="600584")
+        self.assertIn("1-1", r1["matched_patterns"])
+
+        # 次日高开近涨停光头封死 (模拟兴森科技 11-30) -> 命中 2-2
+        o2 = round(c1 * 1.095, 2)
+        c2 = round(c1 * 1.10, 2)
+        df_seal2 = _make_df(bars + [(o1, c1, o1 * 0.995, c1, 900_000.0), (o2, c2, o2 * 0.985, c2, 1_800_000.0)])
+        r2 = ape.detect_attack_patterns(df_seal2, code="002436")
+        self.assertIn("2-2", r2["matched_patterns"])
+
     def test_reversal_and_breakout(self):
         bars = [(10.0, 10.3, 9.8, 10.0, 1_000_000.0) for _ in range(28)]
         bars[-1] = (10.25, 10.28, 9.92, 9.95, 950_000.0)
@@ -140,6 +162,12 @@ class TestConfluenceScoringAndHistory(unittest.TestCase):
         graph = ape.build_atlas_graph(mkt_ctx, [{"name": "新能源", "pct": 3.2, "net_yi": 18.0}], [cand])
         self.assertEqual(len(graph["nodes"]), 3)
         self.assertEqual(len(graph["links"]), 2)
+        ys = [n["y"] for n in graph["nodes"]]
+        self.assertGreaterEqual(max(ys) - min(ys), 100.0)
+
+        empty_graph = ape.build_atlas_graph(mkt_ctx, [{"name": "新能源", "pct": 3.2}], [])
+        self.assertEqual(empty_graph["nodes"], [])
+        self.assertEqual(empty_graph["links"], [])
 
     def test_limit_up_marked_not_buyable(self):
         base = _pullback_base(30)
@@ -189,6 +217,131 @@ class TestConfluenceScoringAndHistory(unittest.TestCase):
             from fastapi.encoders import jsonable_encoder
             encoded = jsonable_encoder(res)
             self.assertEqual(encoded["mode"], "history")
+
+    def test_history_amount_norm_and_dynamic_filters(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            npz_path = os.path.join(tmp, "panel2.npz")
+            dates = np.array([(datetime(2026, 1, 1) + timedelta(days=i)).strftime("%Y-%m-%d") for i in range(40)])
+            codes = np.array(["688037", "600584"])
+            T, N = len(dates), len(codes)
+            O = np.full((T, N), 30.0)
+            H = np.full((T, N), 30.5)
+            L = np.full((T, N), 29.6)
+            C = np.full((T, N), 30.0)
+            RC = np.full((T, N), 30.0)
+            V = np.full((T, N), 1e7)
+            A = np.full((T, N), 1e9)
+            t_last = T - 1
+            # 构造双双收出 +5% 放量 1-1 阳线, 其中 688037 成交额被放大 100 倍(1800亿 -> 18亿), 600584 正常 45亿
+            C[t_last, :] = 31.6
+            H[t_last, :] = 31.7
+            V[t_last, :] = 2.2e7
+            A[t_last, 0] = 1800e8
+            A[t_last, 1] = 45e8
+            np.savez(npz_path, dates=dates, codes=codes, open=O, high=H, low=L, close=C, raw_close=RC, volume=V, amount=A)
+
+            class FakeFetcher:
+                def get_stock_list(self): return []
+                def get_stock_industry(self, code): return "半导体"
+                def get_stock_name(self, code, fallback=None): return fallback or code
+
+            eng = ape.AtlasPickerEngine(data_fetcher=FakeFetcher(), panel_path=npz_path)
+            eng._fetch_quote_meta_batch = lambda cs: {
+                "688037": {"name": "芯源微", "price": 31.6, "float_yi": 85.0},
+                "600584": {"name": "长电科技", "price": 31.6, "float_yi": 600.0},
+            }
+            res_50 = eng.build(target_date=str(dates[t_last]), min_float_yi=50.0, min_amount_yi=8.0, pattern="ALL")
+            self.assertEqual(len(res_50["candidates"]), 2)
+            by_code = {c["code"]: c for c in res_50["candidates"]}
+            self.assertEqual(by_code["688037"]["name"], "芯源微")
+            self.assertAlmostEqual(by_code["688037"]["amount_yi"], 18.0, places=1)
+
+            res_200 = eng.build(target_date=str(dates[t_last]), min_float_yi=200.0, min_amount_yi=8.0, pattern="ALL")
+            self.assertEqual([c["code"] for c in res_200["candidates"]], ["600584"])
+
+            res_amt30 = eng.build(target_date=str(dates[t_last]), min_float_yi=50.0, min_amount_yi=30.0, pattern="ALL")
+            self.assertEqual([c["code"] for c in res_amt30["candidates"]], ["600584"])
+
+    def test_divergence_watchlist_zones_and_defense_filter(self):
+        # 1) 纯函数 4 档分歧区间 + 破位严格剔除
+        dip = [30.8, 31.2]
+        def_p = 30.0
+        self.assertIsNone(ape.classify_watchlist_zone(29.95, 29.8, -3.5, dip, def_p))
+        z_near_def = ape.classify_watchlist_zone(30.30, 30.1, -2.0, dip, def_p)
+        self.assertEqual(z_near_def["zone_code"], "near_defense")
+        z_in = ape.classify_watchlist_zone(31.10, 30.7, -1.2, dip, def_p)
+        self.assertEqual(z_in["zone_code"], "in_dip_zone")
+        z_near_dip = ape.classify_watchlist_zone(32.30, 31.6, 1.5, dip, def_p)
+        self.assertEqual(z_near_dip["zone_code"], "near_dip_zone")
+        z_run = ape.classify_watchlist_zone(33.50, 32.0, 5.2, dip, def_p)
+        self.assertEqual(z_run["zone_code"], "strong_run")
+
+        # 2) 构造含复权因子差异 (close = 5 * raw_close) 的面板: 前1日双双起爆 1-1, 今日1只回踩低吸、1只跌破防守
+        with tempfile.TemporaryDirectory() as tmp:
+            npz_path = os.path.join(tmp, "panel_wl.npz")
+            dates = np.array([(datetime(2026, 2, 1) + timedelta(days=i)).strftime("%Y-%m-%d") for i in range(42)])
+            codes = np.array(["600584", "002436"])
+            T, N = len(dates), len(codes)
+            RC = np.full((T, N), 20.0)
+            O = RC * 5.0
+            H = np.full((T, N), 20.4) * 5.0
+            L = np.full((T, N), 19.7) * 5.0
+            C = RC * 5.0
+            V = np.full((T, N), 1e7)
+            A = np.full((T, N), 1e9)
+
+            t_trig = T - 2
+            # 触发日(昨日): 600584 和 002436 均放量收 +6% 饱满 1-1 首阳 (不复权 20.0 -> 21.2, 防守 ~19.95)
+            O[t_trig, :] = 20.05 * 5.0
+            L[t_trig, :] = 19.95 * 5.0
+            C[t_trig, :] = 21.20 * 5.0
+            H[t_trig, :] = 21.25 * 5.0
+            V[t_trig, :] = 2.5e7
+            A[t_trig, :] = 25e8
+
+            # 今日(t_eval = T - 1): 600584 回踩至 20.65 (正处分歧低吸区且未破 19.95), 002436 跌破至 19.60 (破位剔除)
+            t_eval = T - 1
+            O[t_eval, 0] = 21.00 * 5.0
+            H[t_eval, 0] = 21.10 * 5.0
+            L[t_eval, 0] = 20.55 * 5.0
+            C[t_eval, 0] = 20.65 * 5.0
+            RC[t_eval, 0] = 20.65
+            A[t_eval, 0] = 18e8
+
+            O[t_eval, 1] = 20.80 * 5.0
+            H[t_eval, 1] = 20.85 * 5.0
+            L[t_eval, 1] = 19.50 * 5.0
+            C[t_eval, 1] = 19.60 * 5.0
+            RC[t_eval, 1] = 19.60
+            A[t_eval, 1] = 18e8
+
+            np.savez(npz_path, dates=dates, codes=codes, open=O, high=H, low=L, close=C, raw_close=RC, volume=V, amount=A)
+
+            class FakeFetcher:
+                def get_stock_list(self): return []
+                def get_stock_industry(self, code): return "半导体"
+                def get_stock_name(self, code, fallback=None): return fallback or code
+
+            eng = ape.AtlasPickerEngine(data_fetcher=FakeFetcher(), panel_path=npz_path)
+            eng._fetch_quote_meta_batch = lambda cs: {
+                "600584": {"name": "长电科技", "price": 20.65, "float_yi": 500.0},
+                "002436": {"name": "兴森科技", "price": 19.60, "float_yi": 300.0},
+            }
+            res = eng.build(target_date=str(dates[t_eval]), min_float_yi=100.0, min_amount_yi=8.0, pattern="ALL")
+            wl = res["watchlist"]
+            self.assertEqual(wl["broken_count"], 1)
+            self.assertEqual(wl["total"], 1)
+            self.assertEqual(wl["items"][0]["code"], "600584")
+            self.assertEqual(wl["items"][0]["name"], "长电科技")
+            self.assertEqual(wl["items"][0]["zone_code"], "in_dip_zone")
+            # 真实不复权折算价格校验 (不可展示 5 倍后复权 103.25)
+            self.assertAlmostEqual(wl["items"][0]["price"], 20.65, places=2)
+            self.assertLess(wl["items"][0]["defense_price"], 20.65)
+            self.assertEqual(wl["zone_counts"]["in_dip_zone"], 1)
+
+            # 切换 pattern=2-2 时监控池同步过滤为 0
+            res_22 = eng.build(target_date=str(dates[t_eval]), min_float_yi=100.0, min_amount_yi=8.0, pattern="2-2")
+            self.assertEqual(res_22["watchlist"]["total"], 0)
 
 
 if __name__ == "__main__":

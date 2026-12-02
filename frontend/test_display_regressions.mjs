@@ -859,6 +859,7 @@ async function main() {
     // -----------------------------------------------------------------------
     assert.ok(allMarkup.includes('id="atlasWorkspace"'));
     assert.ok(allMarkup.includes('id="atlasTopologyChart"'));
+    assert.ok(allMarkup.includes('id="atlasWatchlistCard"'));
     assert.ok(allMarkup.includes('id="atlasCardsGrid"'));
     mainMod.switchWorkspace("atlas", { fromHash: true });
     assert.equal(element("atlasWorkspace").style.display, "flex");
@@ -888,6 +889,18 @@ async function main() {
                 { date: "2026-12-02", open: 37.0, high: 38.6, low: 36.9, close: 38.5, volume: 2200, bbi: 37.3, highlight: true },
             ],
         }],
+        watchlist: {
+            total: 1,
+            broken_count: 2,
+            zone_counts: { in_dip_zone: 1, near_dip_zone: 0, strong_run: 0, near_defense: 0 },
+            items: [{
+                code: "600584", name: "长电科技", days_ago: 1, trigger_date: "2026-12-01", trigger_pct: 10.0,
+                primary_pattern: "2-2", primary_label: "🚀 2-2 双阳接力",
+                price: 57.5, pct: -0.58, since_trigger_pct: -0.58, excess_vs_sh_pct: 0.42,
+                amount_yi: 42.0, float_yi: 1020.0, dip_zone: [56.2, 57.8], defense_price: 54.6,
+                zone_code: "in_dip_zone", zone_label: "🎯 正处分歧低吸区", zone_hint: "承接观察", dist_to_defense_pct: 5.31,
+            }],
+        },
         backtest: { available: true, sample_from: "2016-01-01", sample_to: "2026-12-01", trigger_days: 50, cost_pct: 0.25, strategies: [{ key: "1-1", label: "🔥 1-1 破冰首阳", status: "insufficient_data", n: 2 }] },
     });
     assert.match(element("atlasWindowLabel").textContent, /回调反弹第 1 天/);
@@ -895,8 +908,25 @@ async function main() {
     assert.match(element("atlasCardsGrid").innerHTML, /1-1 破冰首阳/);
     assert.match(element("atlasCardsGrid").innerHTML, /37\.40 ~ 37\.90/);
     assert.match(element("atlasCardsGrid").innerHTML, /stroke-dasharray="3 2"/);
+    assert.match(element("atlasWatchlistBody").innerHTML, /长电科技/);
+    assert.match(element("atlasWatchlistBody").innerHTML, /正处分歧低吸区/);
+    assert.match(element("atlasWatchlistBrokenHint").textContent, /跌破结构防守线 2 只/);
+    assert.doesNotMatch(element("atlasWatchlistBody").innerHTML, /undefined|NaN|高胜率|多头期望/);
     assert.doesNotMatch(element("atlasCardsGrid").innerHTML, /undefined|NaN|高胜率|多头期望/);
     assert.doesNotMatch(element("atlasBtTableWrap").innerHTML, /undefined|NaN|高胜率|多头期望/);
+
+    // 无个股节点时应渲染清晰空态提示而非异常图谱
+    atlasMod.renderAtlasPage({
+        mode: "history",
+        target_date: "2026-11-27",
+        market_context: { window_label: "🟡 震荡偏强", indices: [] },
+        summary: { total: 0, strict_pattern_count: 0, pattern_counts: {} },
+        graph: { categories: [], nodes: [], links: [] },
+        candidates: [],
+        backtest: { available: false, message: "测试空态" },
+    });
+    assert.match(element("atlasTopologyChart").innerHTML, /暂无命中的中大盘个股/);
+    assert.match(element("atlasCardsGrid").innerHTML, /暂无命中该图谱的标的/);
 
     console.log("PASS: ESM architecture, hash router, active-tab poller, modular CSS, score/ICE/factor/screener/news/intraday/journal/guide/resonance/rebound-picks/volume-pulse/atlas display regressions");
 }

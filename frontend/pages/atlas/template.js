@@ -52,6 +52,26 @@ export const atlasTemplate = `
                 <div class="atlas-graph-box" id="atlasTopologyChart"></div>
             </section>
 
+            <section class="atlas-watchlist-card" id="atlasWatchlistCard">
+                <div class="atlas-section-head">
+                    <div>
+                        <h2>🎯 起爆后分歧低吸监控池（近 3 日 4 类起爆 · 未破结构防守）</h2>
+                        <span class="atlas-sec-tip">自动盯住近 1~3 日起爆确认的中大盘标的，已严格剔除跌破结构防守线个股；点击股票名可跳转量化看板</span>
+                    </div>
+                    <span class="awl-broken-hint" id="atlasWatchlistBrokenHint"></span>
+                </div>
+                <div class="awl-tabs" id="atlasWatchZoneTabs">
+                    <button type="button" class="atlas-chip active" data-watch-zone="ALL">全部有效</button>
+                    <button type="button" class="atlas-chip" data-watch-zone="in_dip_zone">🎯 正处低吸区</button>
+                    <button type="button" class="atlas-chip" data-watch-zone="near_dip_zone">👀 临近分歧区</button>
+                    <button type="button" class="atlas-chip" data-watch-zone="strong_run">🚀 强势延续</button>
+                    <button type="button" class="atlas-chip" data-watch-zone="near_defense">⚠️ 逼近防守线</button>
+                </div>
+                <div class="awl-body" id="atlasWatchlistBody">
+                    <div class="atlas-empty-mini">正在扫描近 3 日起爆且未破结构防守的观察标的...</div>
+                </div>
+            </section>
+
             <section class="atlas-controls-card">
                 <div class="atlas-filter-group">
                     <span class="afg-label">攻击图谱</span>
