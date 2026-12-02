@@ -2,13 +2,15 @@
  * 全局顶部栏控制器：三大指数行情条、个股检索下拉、盘后全市场扫描与跨页 Tab 触发
  */
 import { escapeHtml } from "../core/format.js";
-import { store, emit, on, navigateToStock, setSelectedDate } from "../core/store.js";
+import { store, emit, on, navigateToStock, navigateToMacroIndex, setSelectedDate } from "../core/store.js";
 import { registerGlobal } from "../core/poller.js";
 
 let marketIndicesLoading = false;
+let globalStyleLoading = false;
 let tradingDatesLoading = false;
 let headerMounted = false;
 let dateDocClickBound = false;
+let lastGlobalStyleData = null;
 
 export function syncDateBarUI() {
     const btn = document.getElementById("globalDateBtn");
@@ -129,6 +131,75 @@ export async function loadMarketIndices() {
         console.error("Failed to load market indices", e);
     } finally {
         marketIndicesLoading = false;
+    }
+}
+
+function _renderStyleChip(item) {
+    const chg = Number(item.change_pct ?? 0);
+    const isUp = chg >= 0;
+    const dec = Number.isFinite(Number(item.decimals)) ? Number(item.decimals) : 2;
+    const clickable = item.nav_market && item.nav_symbol;
+    const navAttrs = clickable
+        ? `data-nav-market="${escapeHtml(item.nav_market)}" data-nav-symbol="${escapeHtml(item.nav_symbol)}" title="点击进入美股大盘多周期研判"`
+        : (item.role ? `title="${escapeHtml(item.role)}"` : "");
+    return `
+        <div class="gsb-chip ${clickable ? "is-clickable" : ""}" ${navAttrs}>
+            <span class="gsb-chip-name">${escapeHtml(item.name || item.symbol)}</span>
+            ${item.tag ? `<span class="gsb-chip-tag">${escapeHtml(item.tag)}</span>` : ""}
+            <span class="gsb-chip-price">${Number(item.price).toFixed(dec)}</span>
+            <span class="gsb-chip-pct ${isUp ? "up" : "down"}">${isUp ? "+" : ""}${chg.toFixed(2)}%</span>
+        </div>
+    `;
+}
+
+export function renderGlobalStyleBar(data) {
+    if (!data) return;
+    lastGlobalStyleData = data;
+    const outerEl = document.getElementById("globalOuterTicker");
+    const defEl = document.getElementById("globalDefenseTicker");
+    const spreadEl = document.getElementById("globalStyleSpread");
+
+    if (outerEl) {
+        const list = Array.isArray(data.global_indices) ? data.global_indices : [];
+        outerEl.innerHTML = list.length
+            ? list.map(_renderStyleChip).join("")
+            : `<span class="gsb-loading">外围数据同步中…</span>`;
+    }
+    if (defEl) {
+        const dlist = Array.isArray(data.defense_indices) ? data.defense_indices : [];
+        defEl.innerHTML = dlist.length
+            ? dlist.map(_renderStyleChip).join("")
+            : `<span class="gsb-loading">红利指数同步中…</span>`;
+    }
+    if (spreadEl) {
+        const sc = data.style_compare || {};
+        const tone = sc.tone || "neutral";
+        spreadEl.className = `gsb-spread-pill tone-${tone}`;
+        const replaySuffix = store.selectedDate ? " · 实时参考" : "";
+        if (sc.available && sc.spread_pct != null) {
+            const sign = sc.spread_pct >= 0 ? "+" : "";
+            spreadEl.textContent = `${sc.label} ${sign}${Number(sc.spread_pct).toFixed(2)}%${replaySuffix}`;
+            spreadEl.title = `${sc.detail || ""}${store.selectedDate ? "（历史回放模式下顶部外围与红利条维持当前实时参考）" : ""}`;
+        } else {
+            spreadEl.textContent = `${sc.label || "风格同步中"}${replaySuffix}`;
+            spreadEl.title = sc.detail || "";
+        }
+    }
+}
+
+export async function loadGlobalStyleBar() {
+    if (globalStyleLoading) return;
+    globalStyleLoading = true;
+    try {
+        const res = await fetch("/api/market/global-style");
+        const json = await res.json();
+        if (json?.status === "success" && json.data) {
+            renderGlobalStyleBar(json.data);
+        }
+    } catch (e) {
+        console.warn("Failed to load global style bar", e);
+    } finally {
+        globalStyleLoading = false;
     }
 }
 
@@ -324,11 +395,43 @@ export function mountHeader() {
     on("date:changed", () => {
         syncDateBarUI();
         renderDateDropdown();
+        if (lastGlobalStyleData) renderGlobalStyleBar(lastGlobalStyleData);
+    });
+
+    const styleBar = document.getElementById("globalStyleBar");
+    const styleToggleBtn = document.getElementById("globalStyleToggleBtn");
+    const syncStyleBarCollapse = (collapsed) => {
+        if (styleBar) styleBar.classList.toggle("is-collapsed", collapsed);
+        if (styleToggleBtn) {
+            styleToggleBtn.textContent = collapsed ? "展开外围与红利对比 ▾" : "收起 ▴";
+        }
+    };
+    let styleCollapsed = false;
+    try {
+        styleCollapsed = localStorage.getItem("aqm_style_bar_collapsed") === "1";
+    } catch (_) {}
+    syncStyleBarCollapse(styleCollapsed);
+
+    styleToggleBtn?.addEventListener("click", () => {
+        styleCollapsed = !styleCollapsed;
+        syncStyleBarCollapse(styleCollapsed);
+        try {
+            localStorage.setItem("aqm_style_bar_collapsed", styleCollapsed ? "1" : "0");
+        } catch (_) {}
+    });
+
+    styleBar?.addEventListener("click", (e) => {
+        const chip = e.target.closest("[data-nav-market]");
+        if (chip) {
+            navigateToMacroIndex(chip.dataset.navSymbol || "usixic", chip.dataset.navMarket || "us");
+        }
     });
 
     syncDateBarUI();
     loadTradingDates();
     loadMarketIndices();
+    loadGlobalStyleBar();
     registerGlobal("marketIndices", loadMarketIndices, 30000);
+    registerGlobal("globalStyleBar", loadGlobalStyleBar, 30000);
 }
 

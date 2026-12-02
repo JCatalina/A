@@ -108,6 +108,184 @@
     box-shadow: 0 2px 6px rgba(15, 23, 42, 0.06);
 }
 
+/* 外围情绪联动 + 成长vs防守红利极细对比条 */
+.global-style-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 4px 8px;
+    background: #f8fafc;
+    border: 1px solid var(--border-color);
+    border-radius: var(--radius-md);
+    width: 100%;
+    min-height: 28px;
+}
+
+.global-style-bar.is-collapsed {
+    justify-content: flex-end;
+    padding: 2px 10px;
+    min-height: 24px;
+    background: #f1f5f9;
+}
+
+.global-style-bar.is-collapsed .gsb-content {
+    display: none;
+}
+
+.gsb-content {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    row-gap: 4px;
+    gap: 6px 8px;
+    flex: 1;
+    min-width: 0;
+}
+
+.gsb-group {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 4px;
+}
+
+.gsb-label {
+    font-size: 11px;
+    font-weight: 800;
+    color: #64748b;
+    white-space: nowrap;
+}
+
+.gsb-divider {
+    width: 1px;
+    height: 15px;
+    background: #cbd5e1;
+    flex-shrink: 0;
+}
+
+.gsb-chips {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 4px;
+}
+
+.gsb-loading {
+    font-size: 11px;
+    color: #94a3b8;
+    white-space: nowrap;
+}
+
+.gsb-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 2px 6px;
+    background: #ffffff;
+    border: 1px solid #e2e8f0;
+    border-radius: 6px;
+    font-size: 11px;
+    white-space: nowrap;
+    transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.gsb-chip.is-clickable {
+    cursor: pointer;
+}
+
+.gsb-chip.is-clickable:hover {
+    border-color: var(--neon-cyan);
+    box-shadow: 0 1px 4px rgba(2, 132, 199, 0.12);
+}
+
+.gsb-chip-name {
+    font-weight: 700;
+    color: #334155;
+}
+
+.gsb-chip-tag {
+    font-size: 10px;
+    padding: 0 4px;
+    border-radius: 3px;
+    background: #f1f5f9;
+    color: #64748b;
+    font-weight: 600;
+}
+
+.gsb-chip-price {
+    font-family: var(--font-mono);
+    font-weight: 600;
+    color: #0f172a;
+}
+
+.gsb-chip-pct {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    font-weight: 700;
+    padding: 1px 4px;
+    border-radius: 4px;
+}
+
+.gsb-chip-pct.up {
+    background: rgba(225, 29, 72, 0.10);
+    color: #e11d48;
+}
+
+.gsb-chip-pct.down {
+    background: rgba(5, 150, 105, 0.10);
+    color: #059669;
+}
+
+.gsb-spread-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 2px 8px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 800;
+    white-space: nowrap;
+    cursor: help;
+}
+
+.gsb-spread-pill.tone-growth {
+    background: rgba(225, 29, 72, 0.12);
+    color: #be123c;
+    border: 1px solid #fecdd3;
+}
+
+.gsb-spread-pill.tone-defense {
+    background: #e0f2fe;
+    color: #0369a1;
+    border: 1px solid #bae6fd;
+}
+
+.gsb-spread-pill.tone-neutral {
+    background: #f1f5f9;
+    color: #475569;
+    border: 1px solid #e2e8f0;
+}
+
+.gsb-toggle-btn {
+    border: 1px solid #cbd5e1;
+    background: #ffffff;
+    color: #64748b;
+    border-radius: 5px;
+    padding: 2px 8px;
+    font-size: 11px;
+    font-weight: 700;
+    cursor: pointer;
+    white-space: nowrap;
+    flex-shrink: 0;
+    transition: all 0.15s ease;
+}
+
+.gsb-toggle-btn:hover {
+    color: #0f172a;
+    border-color: #94a3b8;
+}
+
 /* 大盘指数滚动展示条 */
 .market-ticker {
     display: flex;

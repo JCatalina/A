@@ -10,6 +10,7 @@ from typing import Callable, List, Tuple
 
 from data_fetcher import DataFetcher
 from factor_engine import FactorEngine
+from global_style_engine import GlobalStyleEngine
 from ice_engine import IceEngine
 from index_engine import IndexEngine
 from intraday_engine import IntradaySentimentEngine
@@ -50,6 +51,7 @@ class ServiceContainer:
             data_fetcher=self.data_fetcher,
         )
         self.volume_pulse_engine = VolumePulseEngine()
+        self.global_style_engine = GlobalStyleEngine()
 
 
 services = ServiceContainer()
@@ -87,6 +89,7 @@ def start_prewarm_threads(container: ServiceContainer = services) -> None:
         ("resonance-prewarm", container.resonance_engine.build),
         ("rebound-picks-prewarm", container.rebound_picks_engine.build),
         ("volume-pulse-prewarm", container.volume_pulse_engine.build),
+        ("global-style-prewarm", container.global_style_engine.get_snapshot),
     ]
     for name, fn in jobs:
         threading.Thread(

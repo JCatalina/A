@@ -51,6 +51,7 @@ class ArchitectureContractTests(unittest.TestCase):
             "/api/us/index/analysis": "GET",
             "/api/us/market/indices": "GET",
             "/api/market/indices": "GET",
+            "/api/market/global-style": "GET",
             "/api/stock/list": "GET",
             "/api/stock/analysis": "GET",
             "/api/screener/run": "POST",
@@ -74,7 +75,7 @@ class ArchitectureContractTests(unittest.TestCase):
             "/api/prediction/generate": "POST",
             "/api/prediction/verify": "POST",
         }
-        self.assertEqual(len(expected), 31)
+        self.assertEqual(len(expected), 32)
         for path, method in expected.items():
             self.assertIn(path, route_map, f"Missing route: {path}")
             self.assertIn(method, route_map[path], f"Method {method} missing on {path}")
@@ -251,6 +252,56 @@ class ArchitectureContractTests(unittest.TestCase):
         self.assertEqual(st_res["turnover"], 0.0)
         self.assertFalse(st_res["factor_model"]["available"])
         fake_factor.score.assert_not_called()
+
+    def test_global_style_engine_parsing_spread_and_stale_fallback(self):
+        from global_style_engine import (
+            GlobalStyleEngine,
+            compute_style_spread,
+            parse_qq_quotes,
+            parse_sina_global,
+        )
+
+        qq_txt = (
+            'v_sz399006="51~创业板指~399006~2469.09~2542.30~2500~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~20261202112000~0~-2.88";\n'
+            'v_sh000688="1~科创50~000688~1371.68~1422.00~1400~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~20261202112000~0~-3.54";\n'
+            'v_sh000922="1~中证红利~000922~5467.08~5494.00~5480~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~20261202112000~0~-0.49";\n'
+            'v_sh512890="1~红利低波ETF~512890~1.242~1.246~1.244~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~20261202112000~0~-0.32";\n'
+            'v_sz399986="51~中证银行~399986~8054.58~8063.45~8060~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~20261202112000~0~-0.11";\n'
+            'v_sh000932="1~中证消费~000932~13168.54~13067.92~13100~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~20261202112000~0~0.77";\n'
+            'v_us.IXIC="200~纳斯达克~.IXIC~24800.05~24479.21~24566~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~2026-12-02 05:15:00~320.84~1.31";\n'
+        )
+        qq_map = parse_qq_quotes(qq_txt)
+        self.assertEqual(len(qq_map), 7)
+        self.assertAlmostEqual(qq_map["sh512890"]["price"], 1.242)
+
+        sina_txt = (
+            'var hq_str_znb_KOSPI="首尔综合指数,5332.1800,47.60,0.90,2:27 AM,1759127220,2026-12-02,11:21:20,5383,5284";\n'
+            'var hq_str_hf_NQ="27312.375,,27313.0,27314.5,27544.25,27297.75,11:21:36,27563.25,27481.0,0,1,1,2026-12-02";\n'
+        )
+        sina_map = parse_sina_global(sina_txt)
+        self.assertIn("znb_KOSPI", sina_map)
+        self.assertIn("hf_NQ", sina_map)
+        self.assertAlmostEqual(sina_map["hf_NQ"]["change_pct"], -0.91, places=2)
+
+        sp = compute_style_spread([-2.88, -3.54], -0.49)
+        self.assertEqual(sp["label"], "防守避险")
+        self.assertEqual(sp["tone"], "defense")
+        self.assertAlmostEqual(sp["spread_pct"], -2.72, places=2)
+
+        eng = GlobalStyleEngine()
+        eng._fetch_qq_batch = lambda: qq_map
+        eng._fetch_sina_global_batch = lambda: sina_map
+        snap = eng.get_snapshot(force=True)
+        self.assertFalse(snap["stale"])
+        self.assertEqual([x["name"] for x in snap["global_indices"]], ["韩国KOSPI", "纳指期货", "纳斯达克"])
+        self.assertEqual([x["name"] for x in snap["defense_indices"]], ["中证红利", "红利低波", "中证银行", "中证消费"])
+
+        # 数据源异常断开时回退陈旧缓存
+        eng._fetch_qq_batch = lambda: {}
+        eng._fetch_sina_global_batch = lambda: {}
+        stale_snap = eng.get_snapshot(force=True)
+        self.assertTrue(stale_snap["stale"])
+        self.assertEqual(len(stale_snap["defense_indices"]), 4)
 
 
 if __name__ == "__main__":

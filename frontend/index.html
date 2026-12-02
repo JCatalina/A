@@ -21,7 +21,7 @@
     <noscript>
         <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
     </noscript>
-    <link rel="stylesheet" href="/static/styles/main.css?v=4.2.0">
+    <link rel="stylesheet" href="/static/styles/main.css?v=4.2.1">
 </head>
 
 <body>
@@ -84,6 +84,27 @@
                 <button class="nav-tab" id="tabStockView" data-target="stockWorkspace">⚡ 个股量化看板</button>
                 <button class="nav-tab" id="tabGuideView" data-target="guideWorkspace">📚 专业解说</button>
             </div>
+
+            <!-- 外围科技联动与成长vs防守红利对比条（极细单行 · 默认展开 · 可收起） -->
+            <div class="global-style-bar" id="globalStyleBar">
+                <div class="gsb-content" id="globalStyleContent">
+                    <div class="gsb-group gsb-outer">
+                        <span class="gsb-label">🌍 外围</span>
+                        <div class="gsb-chips" id="globalOuterTicker">
+                            <span class="gsb-loading">同步外围指数...</span>
+                        </div>
+                    </div>
+                    <div class="gsb-divider"></div>
+                    <div class="gsb-group gsb-style">
+                        <span class="gsb-label">⚖️ 风格</span>
+                        <span class="gsb-spread-pill tone-neutral" id="globalStyleSpread">风格同步中</span>
+                        <div class="gsb-chips" id="globalDefenseTicker">
+                            <span class="gsb-loading">同步红利防守...</span>
+                        </div>
+                    </div>
+                </div>
+                <button type="button" class="gsb-toggle-btn" id="globalStyleToggleBtn" title="收起或展开外围与红利对比条">收起 ▴</button>
+            </div>
         </header>
 
         <!-- 扫描进度通知条 (隐藏状态) -->
@@ -113,7 +134,7 @@
     </div>
 
     <!-- 前端模块化入口 (Native ES Modules, 零构建工具) -->
-    <script type="module" src="/static/main.js?v=4.2.0"></script>
+    <script type="module" src="/static/main.js?v=4.2.1"></script>
 </body>
 
 </html>

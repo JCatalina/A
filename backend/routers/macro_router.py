@@ -104,3 +104,14 @@ def get_indices():
     indices = services.data_fetcher.get_market_indices()
     return {"status": "success", "data": indices}
 
+
+@router.get("/api/market/global-style")
+def get_global_style_bar(force: bool = Query(False, description="是否跳过短TTL缓存强制拉取")):
+    """外围科技联动（韩国KOSPI/纳指期货/纳斯达克）与 A 股成长 vs 防守红利（中证红利/红利低波/中证银行/中证消费）实时对比"""
+    try:
+        data = services.global_style_engine.get_snapshot(force=force)
+        return {"status": "success", "data": data}
+    except Exception as e:
+        logger.exception("global style bar failed")
+        return JSONResponse(status_code=500, content={"status": "error", "message": str(e)})
+

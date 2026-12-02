@@ -144,6 +144,7 @@ const formatMod = await import("./core/format.js");
 const storeMod = await import("./core/store.js");
 const pollerMod = await import("./core/poller.js");
 const mainMod = await import("./main.js");
+const headerMod = await import("./pages/header.js");
 const stockMod = await import("./pages/stock/index.js");
 const macroMod = await import("./pages/macro/index.js");
 const newsMod = await import("./pages/news/index.js");
@@ -186,11 +187,15 @@ async function main() {
     assert.ok(allCss.includes("@media (max-width: 768px)"));
 
     const shellHtml = fs.readFileSync(path.join(__dirname, "index.html"), "utf8");
-    assert.ok(shellHtml.includes('/static/styles/main.css?v=4.2.0'));
-    assert.ok(shellHtml.includes('type="module" src="/static/main.js?v=4.2.0"'));
+    assert.ok(shellHtml.includes('/static/styles/main.css?v=4.2.1'));
+    assert.ok(shellHtml.includes('type="module" src="/static/main.js?v=4.2.1"'));
     assert.ok(shellHtml.includes('id="globalDateBar"'));
     assert.ok(shellHtml.includes('id="globalDateBtn"'));
     assert.ok(shellHtml.includes('id="globalPrevDayBtn"'));
+    assert.ok(shellHtml.includes('id="globalStyleBar"'));
+    assert.ok(shellHtml.includes('id="globalOuterTicker"'));
+    assert.ok(shellHtml.includes('id="globalDefenseTicker"'));
+    assert.ok(shellHtml.includes('id="globalStyleSpread"'));
     assert.ok(shellHtml.includes('id="globalReplayNotice"'));
     assert.ok(shellHtml.includes('id="workspaceRoot"'));
     assert.ok(!shellHtml.includes("/static/app.js") && !shellHtml.includes("/static/style.css") && !shellHtml.includes("/static/guide_data.js"));
@@ -817,6 +822,32 @@ async function main() {
     assert.doesNotMatch(element("pulseSegmentsGrid").innerHTML, /高胜率|多头期望|undefined|NaN/);
     macroMod.renderVolumePulsePanel({ indices: {} });
     assert.doesNotMatch(element("pulseDiagnosisBanner").innerHTML, /undefined|NaN/);
+
+    // -----------------------------------------------------------------------
+    // 11. 外围科技联动 & 成长vs防守红利对比条渲染回归
+    // -----------------------------------------------------------------------
+    headerMod.renderGlobalStyleBar({
+        global_indices: [
+            { symbol: "znb_KOSPI", name: "韩国KOSPI", price: 5332.18, change_pct: 0.9, tag: "亚太盘中" },
+            { symbol: "hf_NQ", name: "纳指期货", price: 27312.38, change_pct: -0.91, tag: "白天实时" },
+            { symbol: "us.IXIC", name: "纳斯达克", price: 24800.05, change_pct: 1.31, tag: "美股", nav_market: "us", nav_symbol: "usixic" },
+        ],
+        defense_indices: [
+            { symbol: "sh000922", name: "中证红利", price: 5467.08, decimals: 2, change_pct: -0.49 },
+            { symbol: "sh512890", name: "红利低波", price: 1.242, decimals: 3, change_pct: -0.32 },
+            { symbol: "sz399986", name: "中证银行", price: 8054.58, decimals: 2, change_pct: -0.11 },
+            { symbol: "sh000932", name: "中证消费", price: 13168.54, decimals: 2, change_pct: 0.77 },
+        ],
+        style_compare: { available: true, spread_pct: -2.72, label: "防守避险", tone: "defense", detail: "测试对比" },
+    });
+    assert.match(element("globalOuterTicker").innerHTML, /韩国KOSPI/);
+    assert.match(element("globalOuterTicker").innerHTML, /纳指期货/);
+    assert.match(element("globalOuterTicker").innerHTML, /data-nav-symbol="usixic"/);
+    assert.match(element("globalDefenseTicker").innerHTML, /红利低波/);
+    assert.match(element("globalDefenseTicker").innerHTML, /1\.242/);
+    assert.match(element("globalStyleSpread").textContent, /防守避险 -2\.72%/);
+    assert.doesNotMatch(element("globalOuterTicker").innerHTML, /undefined|NaN|高胜率|多头期望/);
+    assert.doesNotMatch(element("globalDefenseTicker").innerHTML, /undefined|NaN|高胜率|多头期望/);
 
     console.log("PASS: ESM architecture, hash router, active-tab poller, modular CSS, score/ICE/factor/screener/news/intraday/journal/guide/resonance/rebound-picks/volume-pulse display regressions");
 }
