@@ -5,7 +5,8 @@ from typing import Dict, List, Tuple, Any, Optional
 class IndicatorEngine:
     """
     多维技术指标与特征计算引擎
-    涵盖：筹码分布、形态几何与斐波那契、动态均线与通道、量价动量与背离
+    涵盖：筹码分布、形态几何与斐波那契、动态均线与通道、BBI/SKDJ 多空快慢线、
+    DMI/ADX 趋势强度、OBV/MFI 量价动量与背离
     """
 
     @staticmethod
@@ -24,6 +25,14 @@ class IndicatorEngine:
         
         df['ema_12'] = df['close'].ewm(span=12, adjust=False).mean()
         df['ema_26'] = df['close'].ewm(span=26, adjust=False).mean()
+
+        # 1b. BBI 多空指标 (3, 6, 12, 24): 四均线算术合成一条多空线, 主图叠加辅助判断牛熊
+        df['bbi'] = (
+            df['close'].rolling(window=3).mean()
+            + df['close'].rolling(window=6).mean()
+            + df['close'].rolling(window=12).mean()
+            + df['close'].rolling(window=24).mean()
+        ) / 4.0
 
         # 2. 布林带 (Bollinger Bands, 20, 2)
         df['boll_mid'] = df['ma_20']
@@ -57,6 +66,15 @@ class IndicatorEngine:
         df['kdj_d'] = d_list
         df['kdj_j'] = [3 * k_val - 2 * d_val for k_val, d_val in zip(k_list, d_list)]
 
+        # 4b. SKDJ 慢速随机指标 (通达信口径 N=9, M=3): RSV 与 K 均经 EMA(3) 双重平滑, D=MA(K,3)
+        # 相比 KDJ 的 2/3-1/3 递推更稳更慢, 短线假信号少, 适合波段持仓观察; J 线为通用扩展仅作展示
+        raw_skdj = (df['close'] - low_min) / (high_max - low_min + 1e-9) * 100
+        raw_skdj = raw_skdj.fillna(50.0)
+        skdj_k = raw_skdj.ewm(span=3, adjust=False).mean().ewm(span=3, adjust=False).mean()
+        df['skdj_k'] = skdj_k
+        df['skdj_d'] = skdj_k.rolling(window=3).mean()
+        df['skdj_j'] = 3.0 * df['skdj_k'] - 2.0 * df['skdj_d']
+
         # 5. RSI 计算 (6, 12, 24)
         # v3.0 口径修正: 原实现为 Cutler RSI (简单均值), 与 Wilder 原始定义及通达信/同花顺
         # RSI = SMA(MAX(C-LC,0),N,1) / SMA(ABS(C-LC),N,1) * 100 不一致 (SMA(X,N,1) 即 alpha=1/N 的
@@ -77,12 +95,45 @@ class IndicatorEngine:
         tr = pd.concat([tr1, tr2, tr3], axis=1).max(axis=1)
         df['atr'] = tr.rolling(window=14).mean().fillna(tr)
 
+        # 6b. DMI 趋势强度 (通达信口径 N=14, M=6): +DI/-DI 方向线与 ADX/ADXR 趋势强度
+        # Wilder 递推平滑 ewm(alpha=1/N) 与全系统 RSI 口径一致; ADX 量化趋势强度, 区分
+        # 趋势市(ADX 高位)与震荡市(ADX 低位), ADXR 为 ADX 的 6 日位移折中
+        up_move = df['high'].diff()
+        down_move = -df['low'].diff()
+        pdm = up_move.where((up_move > 0) & (up_move > down_move), 0.0)
+        mdm = down_move.where((down_move > 0) & (down_move > up_move), 0.0)
+        tr14 = tr.ewm(alpha=1.0 / 14, adjust=False).mean()
+        pdm14 = pdm.ewm(alpha=1.0 / 14, adjust=False).mean()
+        mdm14 = mdm.ewm(alpha=1.0 / 14, adjust=False).mean()
+        df['dmi_pdi'] = (100.0 * pdm14 / tr14.replace(0, np.nan)).fillna(0.0)
+        df['dmi_mdi'] = (100.0 * mdm14 / tr14.replace(0, np.nan)).fillna(0.0)
+        dx_sum = (df['dmi_pdi'] + df['dmi_mdi']).replace(0, np.nan)
+        dx = 100.0 * (df['dmi_pdi'] - df['dmi_mdi']).abs() / dx_sum
+        df['dmi_adx'] = dx.ewm(alpha=1.0 / 6, adjust=False).mean().fillna(0.0)
+        df['dmi_adxr'] = (df['dmi_adx'] + df['dmi_adx'].shift(6)) / 2.0
+
         # 7. 成交量均线
         df['vol_ma5'] = df['volume'].rolling(window=5).mean()
         df['vol_ma10'] = df['volume'].rolling(window=10).mean()
         # 量比口径: 当日成交量 / 前5日均量(不含当日)，避免当日量稀释分母
         df['vol_ma5_prev'] = df['vol_ma5'].shift(1)
         df['vol_ratio'] = (df['volume'] / (df['vol_ma5_prev'] + 1e-9)).fillna(1.0)
+
+        # 7b. OBV 能量潮与 MFI 资金流量指标 (通达信口径 N=14)
+        # OBV: 按收盘涨跌方向累加成交量, 观察量价配合与背离; 绝对值随源数据单位(手/股)
+        # 缩放, 只看形态趋势不看绝对数值
+        df['obv'] = (np.sign(df['close'].diff().fillna(0.0)) * df['volume']).cumsum()
+        # MFI: 典型价格正/负资金流 14 日滚动和之比, 0-100, 50 为中性;
+        # 相对 RSI 加入成交量加权, 对放量滞涨/缩量回调更敏感
+        tp = (df['high'] + df['low'] + df['close']) / 3.0
+        tp_prev = tp.shift(1)
+        pos_flow = tp.where(tp > tp_prev, 0.0) * df['volume']
+        neg_flow = tp.where(tp < tp_prev, 0.0) * df['volume']
+        pos14 = pos_flow.rolling(window=14).sum()
+        neg14 = neg_flow.rolling(window=14).sum()
+        # neg14=0 且 pos14>0 → 100 (无可比负流); 两侧均无流或窗口不足 → 中性 50
+        mfi = 100.0 - 100.0 / (1.0 + pos14 / neg14.replace(0.0, np.nan))
+        df['mfi'] = mfi.fillna(pd.Series(np.where(pos14.values > 0, 100.0, 50.0), index=pos14.index))
 
         # 8. 背离检测 (Divergence) — 改进：同时检测DIF极值点
         divergences = IndicatorEngine.detect_macd_divergence(df)

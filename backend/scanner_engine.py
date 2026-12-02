@@ -159,7 +159,18 @@ class ScannerEngine:
                     "macd_hist": round(float(r.get("macd_hist", 0)), 3) if pd.notna(r.get("macd_hist")) else 0,
                     "kdj_k": round(float(r.get("kdj_k", 50)), 1) if pd.notna(r.get("kdj_k")) else 50,
                     "kdj_d": round(float(r.get("kdj_d", 50)), 1) if pd.notna(r.get("kdj_d")) else 50,
-                    "kdj_j": round(float(r.get("kdj_j", 50)), 1) if pd.notna(r.get("kdj_j")) else 50
+                    "kdj_j": round(float(r.get("kdj_j", 50)), 1) if pd.notna(r.get("kdj_j")) else 50,
+                    # v4.2.0 新增指标字段 (纯展示层导出, 未参与评分与策略匹配)
+                    "bbi": round(float(r.get("bbi", 0)), 2) if pd.notna(r.get("bbi")) else None,
+                    "skdj_k": round(float(r.get("skdj_k", 50)), 1) if pd.notna(r.get("skdj_k")) else 50,
+                    "skdj_d": round(float(r.get("skdj_d", 50)), 1) if pd.notna(r.get("skdj_d")) else 50,
+                    "skdj_j": round(float(r.get("skdj_j", 50)), 1) if pd.notna(r.get("skdj_j")) else 50,
+                    "dmi_pdi": round(float(r.get("dmi_pdi", 0)), 1) if pd.notna(r.get("dmi_pdi")) else 0,
+                    "dmi_mdi": round(float(r.get("dmi_mdi", 0)), 1) if pd.notna(r.get("dmi_mdi")) else 0,
+                    "dmi_adx": round(float(r.get("dmi_adx", 0)), 1) if pd.notna(r.get("dmi_adx")) else 0,
+                    "dmi_adxr": round(float(r.get("dmi_adxr", 0)), 1) if pd.notna(r.get("dmi_adxr")) else 0,
+                    "obv": round(float(r.get("obv", 0)), 0) if pd.notna(r.get("obv")) else 0,
+                    "mfi": round(float(r.get("mfi", 50)), 1) if pd.notna(r.get("mfi")) else 50
                 })
 
             return {

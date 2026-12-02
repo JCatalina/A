@@ -30,6 +30,7 @@ const layers = {
     support: true,
     resistance: true,
     boll: true,
+    bbi: true,
     chips: true,
 };
 
@@ -115,6 +116,7 @@ export function renderKlineAndSubchart(data) {
     const ma60 = rawK.map(item => item.ma60);
     const bollUpper = rawK.map(item => item.boll_upper);
     const bollLower = rawK.map(item => item.boll_lower);
+    const bbiLine = rawK.map(item => item.bbi);
 
     const markLines = [];
     const markAreas = [];
@@ -202,6 +204,49 @@ export function renderKlineAndSubchart(data) {
             { name: "D", type: "line", xAxisIndex: 1, yAxisIndex: 1, data: rawK.map(k => k.kdj_d), showSymbol: false, lineStyle: { color: "#d97706", width: 1.2 } },
             { name: "J", type: "line", xAxisIndex: 1, yAxisIndex: 1, data: rawK.map(k => k.kdj_j), showSymbol: false, lineStyle: { color: "#dc2626", width: 1.5 } },
         ];
+    // SKDJ(9,3) 慢速随机指标: KDJ 的 EMA 双重平滑变体, 短线噪音少, 更适合波段持仓看 K/D 交叉
+    } else if (store.currentSubchart === "SKDJ") {
+        subSeries = [
+            { name: "SKDJ·K", type: "line", xAxisIndex: 1, yAxisIndex: 1, data: rawK.map(k => k.skdj_k), showSymbol: false, lineStyle: { color: "#0284c7", width: 1.5 } },
+            { name: "SKDJ·D", type: "line", xAxisIndex: 1, yAxisIndex: 1, data: rawK.map(k => k.skdj_d), showSymbol: false, lineStyle: { color: "#d97706", width: 1.2 } },
+        ];
+    // DMI(14,6) 趋势强度: +DI/-DI 方向线交叉判方向, ADX 高位=趋势市/低位=震荡市, 25 为强弱参考线
+    } else if (store.currentSubchart === "DMI") {
+        subSeries = [
+            { name: "+DI", type: "line", xAxisIndex: 1, yAxisIndex: 1, data: rawK.map(k => k.dmi_pdi), showSymbol: false, lineStyle: { color: "#059669", width: 1.2 } },
+            { name: "-DI", type: "line", xAxisIndex: 1, yAxisIndex: 1, data: rawK.map(k => k.dmi_mdi), showSymbol: false, lineStyle: { color: "#dc2626", width: 1.2 } },
+            {
+                name: "ADX", type: "line", xAxisIndex: 1, yAxisIndex: 1, data: rawK.map(k => k.dmi_adx), showSymbol: false,
+                lineStyle: { color: "#f59e0b", width: 1.8 },
+                markLine: {
+                    symbol: ["none", "none"], silent: true, label: { show: false },
+                    lineStyle: { color: "rgba(217, 119, 6, 0.4)", type: "dashed", width: 1 },
+                    data: [{ yAxis: 25 }],
+                },
+            },
+            { name: "ADXR", type: "line", xAxisIndex: 1, yAxisIndex: 1, data: rawK.map(k => k.dmi_adxr), showSymbol: false, lineStyle: { color: "rgba(217, 119, 6, 0.6)", width: 1, type: "dashed" } },
+        ];
+    // MFI(14) 资金流量指标: 量加权 RSI, 80/20 为超买超卖参考线; 对放量滞涨/缩量回调比 RSI 更敏感
+    } else if (store.currentSubchart === "MFI") {
+        subSeries = [
+            {
+                name: "MFI", type: "line", xAxisIndex: 1, yAxisIndex: 1, data: rawK.map(k => k.mfi), showSymbol: false,
+                lineStyle: { color: "#7c3aed", width: 1.5 },
+                markLine: {
+                    symbol: ["none", "none"], silent: true, label: { show: false },
+                    lineStyle: { color: "rgba(124, 58, 237, 0.35)", type: "dashed", width: 1 },
+                    data: [{ yAxis: 80 }, { yAxis: 20 }],
+                },
+            },
+        ];
+    // OBV 能量潮: 按收盘涨跌方向累加成交量, 看累积形态与价格的量价背离 (绝对值随数据单位缩放, 只看趋势)
+    } else if (store.currentSubchart === "OBV") {
+        subSeries = [
+            {
+                name: "OBV", type: "line", xAxisIndex: 1, yAxisIndex: 1, data: rawK.map(k => k.obv), showSymbol: false,
+                lineStyle: { color: "#0ea5e9", width: 1.5 }, areaStyle: { color: "rgba(14, 165, 233, 0.08)" },
+            },
+        ];
     } else if (store.currentSubchart === "VOL") {
         subSeries = [{
             name: "成交量",
@@ -253,6 +298,10 @@ export function renderKlineAndSubchart(data) {
             { name: "MA5", type: "line", data: ma5, smooth: true, showSymbol: false, lineStyle: { color: "#2563eb", width: 1.5 } },
             { name: "MA20", type: "line", data: ma20, smooth: true, showSymbol: false, lineStyle: { color: "#d97706", width: 1.5 } },
             { name: "MA60", type: "line", data: ma60, smooth: true, showSymbol: false, lineStyle: { color: "#7c3aed", width: 1.5 } },
+            // BBI(3,6,12,24) 多空线: 四均线算术合成一条平滑线, 主图粉色叠加, 价上偏牛/价下偏熊
+            ...(layers.bbi ? [
+                { name: "BBI", type: "line", data: bbiLine, smooth: true, showSymbol: false, lineStyle: { color: "#ec4899", width: 1.8 } },
+            ] : []),
             ...(layers.boll ? [
                 { name: "布林上轨", type: "line", data: bollUpper, smooth: true, showSymbol: false, lineStyle: { color: "rgba(100, 116, 139, 0.5)", width: 1.2, type: "dashed" } },
                 { name: "布林下轨", type: "line", data: bollLower, smooth: true, showSymbol: false, lineStyle: { color: "rgba(100, 116, 139, 0.5)", width: 1.2, type: "dashed" } },
@@ -658,6 +707,10 @@ function bindStockEvents() {
     });
     document.getElementById("layerBoll")?.addEventListener("change", (e) => {
         layers.boll = e.target.checked;
+        if (store.currentStockData) renderKlineAndSubchart(store.currentStockData);
+    });
+    document.getElementById("layerBbi")?.addEventListener("change", (e) => {
+        layers.bbi = e.target.checked;
         if (store.currentStockData) renderKlineAndSubchart(store.currentStockData);
     });
     document.getElementById("layerChips")?.addEventListener("change", (e) => {

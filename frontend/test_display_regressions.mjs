@@ -78,6 +78,7 @@ const element = (id) => {
 };
 
 let capturedGaugeOption = null;
+let capturedKlineOption = null;
 const chartInstances = new Map();
 
 globalThis.document = {
@@ -117,6 +118,7 @@ globalThis.echarts = {
         const inst = {
             setOption(opt) {
                 if (dom?.id === "probGaugeChart") capturedGaugeOption = opt;
+                if (dom?.id === "klineChart") capturedKlineOption = opt;
             },
             resize() {},
             clear() {},
@@ -184,8 +186,8 @@ async function main() {
     assert.ok(allCss.includes("@media (max-width: 768px)"));
 
     const shellHtml = fs.readFileSync(path.join(__dirname, "index.html"), "utf8");
-    assert.ok(shellHtml.includes('/static/styles/main.css?v=4.1.1'));
-    assert.ok(shellHtml.includes('type="module" src="/static/main.js?v=4.1.1"'));
+    assert.ok(shellHtml.includes('/static/styles/main.css?v=4.2.0'));
+    assert.ok(shellHtml.includes('type="module" src="/static/main.js?v=4.2.0"'));
     assert.ok(shellHtml.includes('id="globalDateBar"'));
     assert.ok(shellHtml.includes('id="globalDateBtn"'));
     assert.ok(shellHtml.includes('id="globalPrevDayBtn"'));
@@ -301,6 +303,56 @@ async function main() {
     assert.match(element("factorDrivers").textContent, /等权均值价差不显著/);
     assert.doesNotMatch(element("factorDrivers").textContent, /undefined|NaN/);
     assert.match(element("factorModelBox").title, /幸存者偏差/);
+
+    // -----------------------------------------------------------------------
+    // 3b. 新增指标副图 (SKDJ/DMI/MFI/OBV) 与 BBI 主图叠加回归
+    // -----------------------------------------------------------------------
+    const sampleKline = {
+        kline_chart_data: Array.from({ length: 10 }, (_, i) => ({
+            date: `2026-01-${String(i + 1).padStart(2, "0")}`,
+            open: 10, close: 10.2, low: 9.9, high: 10.3, volume: 1000,
+            ma5: 10, ma20: 10, ma60: 10, boll_upper: 11, boll_lower: 9,
+            macd_dif: 0.1, macd_dea: 0.05, macd_hist: 0.1,
+            kdj_k: 50, kdj_d: 50, kdj_j: 50,
+            bbi: 10.1, skdj_k: 55, skdj_d: 53, skdj_j: 59,
+            dmi_pdi: 30, dmi_mdi: 12, dmi_adx: 42, dmi_adxr: 40,
+            obv: i * 1000, mfi: 66,
+        })),
+        clustered_levels: {},
+    };
+    const klineSeriesNames = () => capturedKlineOption.series.map((s) => s.name);
+
+    storeMod.store.currentSubchart = "DMI";
+    stockMod.renderKlineAndSubchart(sampleKline);
+    for (const nm of ["+DI", "-DI", "ADX", "ADXR"]) {
+        assert.ok(klineSeriesNames().includes(nm), `DMI 副图缺少 ${nm} 系列`);
+    }
+    assert.deepEqual(
+        capturedKlineOption.series.find((s) => s.name === "ADX").markLine.data,
+        [{ yAxis: 25 }],
+        "ADX 强度参考线应为 25"
+    );
+
+    storeMod.store.currentSubchart = "SKDJ";
+    stockMod.renderKlineAndSubchart(sampleKline);
+    assert.ok(klineSeriesNames().includes("SKDJ·K") && klineSeriesNames().includes("SKDJ·D"));
+
+    storeMod.store.currentSubchart = "MFI";
+    stockMod.renderKlineAndSubchart(sampleKline);
+    assert.deepEqual(
+        capturedKlineOption.series.find((s) => s.name === "MFI").markLine.data.map((d) => d.yAxis),
+        [80, 20],
+        "MFI 超买超卖参考线应为 80/20"
+    );
+
+    storeMod.store.currentSubchart = "OBV";
+    stockMod.renderKlineAndSubchart(sampleKline);
+    assert.ok(klineSeriesNames().includes("OBV"), "OBV 副图缺少系列");
+
+    // 默认 BBI 层开启: 主图应叠加 BBI 多空线
+    storeMod.store.currentSubchart = "MACD";
+    stockMod.renderKlineAndSubchart(sampleKline);
+    assert.ok(klineSeriesNames().includes("BBI"), "默认应叠加 BBI 多空线");
 
     // -----------------------------------------------------------------------
     // 4. 冰点概率回归（对称概率、隔离降级、失败清盘）

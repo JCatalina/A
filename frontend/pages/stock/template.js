@@ -47,6 +47,8 @@ export const stockTemplate = `
                                 强压力带(R1-R3)</span></label>
                         <label class="layer-checkbox"><input type="checkbox" id="layerBoll" checked>
                             <span>布林通道</span></label>
+                        <label class="layer-checkbox"><input type="checkbox" id="layerBbi" checked>
+                            <span>BBI多空线</span></label>
                         <label class="layer-checkbox"><input type="checkbox" id="layerChips" checked>
                             <span>右侧筹码直方图</span></label>
                     </div>
@@ -54,6 +56,10 @@ export const stockTemplate = `
                         <span class="sub-label">副图:</span>
                         <button class="sub-btn active" data-sub="MACD">MACD背离</button>
                         <button class="sub-btn" data-sub="KDJ">KDJ动量</button>
+                        <button class="sub-btn" data-sub="SKDJ">SKDJ慢速</button>
+                        <button class="sub-btn" data-sub="DMI">DMI趋势</button>
+                        <button class="sub-btn" data-sub="MFI">MFI资金</button>
+                        <button class="sub-btn" data-sub="OBV">OBV能量</button>
                         <button class="sub-btn" data-sub="VOL">成交量</button>
                     </div>
                 </div>
