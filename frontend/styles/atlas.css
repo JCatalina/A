@@ -487,3 +487,14 @@
     .atlas-graph-box { height: 320px; }
 }
 
+
+/* 双口径历史体检折叠与对比样式 */
+.atlas-bt-toggle {
+    border: 1px solid #cbd5e1; background: #fff; color: #334155; padding: 5px 12px;
+    border-radius: 8px; font-size: 12px; font-weight: 700; cursor: pointer; font-family: inherit;
+}
+.atlas-bt-toggle:hover { border-color: #0284c7; color: #0284c7; }
+.atlas-bt-regime-tabs { display: flex; flex-wrap: wrap; gap: 6px; margin: 10px 0; }
+.atlas-bt-dual th, .atlas-bt-dual td { font-size: 11.5px; padding: 6px 7px; text-align: center; }
+.atlas-bt-dual th:first-child, .atlas-bt-dual td:first-child { text-align: left; }
+.bt-stop-sub { display: block; font-size: 10px; color: #64748b; font-weight: 500; }

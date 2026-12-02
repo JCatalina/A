@@ -347,3 +347,70 @@ class TestConfluenceScoringAndHistory(unittest.TestCase):
 if __name__ == "__main__":
     unittest.main()
 
+
+
+    def test_stock_atlas_context_and_focus_summary_and_dual_backtest(self):
+        import numpy as np
+        import tempfile
+        from atlas_picker_engine import AtlasPickerEngine, compute_atlas_pit_backtest
+
+        eng = AtlasPickerEngine()
+        eng._live_cache = (
+            9999999999.0,
+            {
+                "target_date": "2026-12-02",
+                "market_context": {"window_label": "🟢 回调反弹第 1 天", "window_desc": "主攻启动"},
+                "sectors": [{"name": "半导体", "pct": 3.5, "attack_score": 88.0}],
+                "candidates": [{
+                    "code": "600584", "name": "长电科技", "board_name": "半导体",
+                    "primary_pattern": "2-2", "primary_label": "🚀 2-2 双阳接力",
+                    "dip_zone": [56.2, 57.5], "defense_price": 54.0, "score": 85.0,
+                }],
+                "watchlist_pool": [{
+                    "code": "600584", "name": "长电科技", "days_ago": 1, "trigger_date": "2026-12-01",
+                    "primary_pattern": "2-2", "primary_label": "🚀 2-2 双阳接力",
+                    "price": 57.0, "pct": -0.5, "amount_yi": 40.0,
+                    "dip_zone": [56.2, 57.5], "defense_price": 54.0,
+                    "zone_code": "in_dip_zone", "zone_label": "🎯 正处分歧低吸区", "dist_to_defense_pct": 5.56,
+                }],
+                "watchlist_broken_base": 1,
+            },
+        )
+        ctx = eng.lookup_stock_atlas_context("600584")
+        self.assertIsNotNone(ctx)
+        self.assertTrue(ctx["in_picks"])
+        self.assertTrue(ctx["in_watchlist"])
+        self.assertEqual(ctx["trigger_date"], "2026-12-01")
+        self.assertEqual(ctx["defense_price"], 54.0)
+        self.assertIsNone(eng.lookup_stock_atlas_context("999999"))
+
+        summary = eng.get_focus_summary()
+        self.assertTrue(summary["available"])
+        self.assertEqual(summary["stage_label"], "🟢 回调反弹第 1 天")
+        self.assertEqual(summary["broken_count"], 1)
+        self.assertEqual(len(summary["watchlist_top"]), 1)
+
+        with tempfile.TemporaryDirectory() as td:
+            panel_path = os.path.join(td, "mini_panel.npz")
+            T, N = 50, 35
+            rng = np.random.default_rng(42)
+            base_c = np.full((T, N), 20.0) + rng.normal(0, 0.2, size=(T, N))
+            np.savez(
+                panel_path,
+                dates=np.array([f"2026-01-{i+1:02d}" for i in range(T)]),
+                open=base_c * 0.99,
+                high=base_c * 1.02,
+                low=base_c * 0.98,
+                close=base_c,
+                volume=np.full((T, N), 1e7),
+                amount=np.full((T, N), 6e8),
+            )
+            rep = compute_atlas_pit_backtest(panel_path=panel_path, min_samples=5)
+            self.assertTrue(rep["available"])
+            self.assertIn("dual_comparison", rep)
+            for rg in ("all", "rebound_window", "normal_window"):
+                self.assertIn(rg, rep["dual_comparison"])
+                for pat in ("1-1", "2-2", "REVERSAL", "BREAKOUT"):
+                    arm = rep["dual_comparison"][rg][pat]
+                    self.assertEqual(arm["chase_next_open"]["status"], "insufficient_data")
+                    self.assertEqual(arm["dip_3d_entry"]["status"], "insufficient_data")

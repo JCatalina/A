@@ -23,6 +23,8 @@ import math
 import os
 import threading
 import time
+
+from core.http_client import throttled_request
 from typing import Dict, List, Optional, Any
 
 import numpy as np
@@ -199,8 +201,9 @@ class IceEngine:
         raw = []
         for attempt in range(attempts):
             try:
-                with self._http_lock:
-                    js = self.session.get(url, timeout=12).json()
+                with throttled_request(url):
+                    with self._http_lock:
+                        js = self.session.get(url, timeout=12).json()
                 raw = (js.get("data") or {}).get("klines") or []
                 if raw:
                     break
@@ -231,8 +234,9 @@ class IceEngine:
             url = (f"https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?"
                    f"param={symbol},day,,{end},{page},qfq")
             try:
-                with self._http_lock:
-                    js = self.session.get(url, timeout=8).json()
+                with throttled_request(url):
+                    with self._http_lock:
+                        js = self.session.get(url, timeout=8).json()
                 node = (js.get("data") or {}).get(symbol, {}) or {}
                 raw = node.get("qfqday") or node.get("day") or []
             except Exception as e:
@@ -311,8 +315,9 @@ class IceEngine:
                    f"?reportName=RPTA_RZRQ_LSHJ&columns=ALL&pageNumber={page}&pageSize={page_size}"
                    "&sortColumns=dim_date&sortTypes=-1&source=WEB&client=WEB")
             try:
-                with self._http_lock:
-                    js = self.session.get(url, timeout=10).json()
+                with throttled_request(url):
+                    with self._http_lock:
+                        js = self.session.get(url, timeout=10).json()
                 data = (js.get("result") or {}).get("data") or []
                 for d in data:
                     try:
@@ -350,10 +355,10 @@ class IceEngine:
                "limit_up": None, "limit_down": None, "asof": None,
                "limit_source": "pool"}
         try:
-            with self._http_lock:
-                js = self.session.get(
-                    "https://push2ex.eastmoney.com/getTopicZDFenBu?ut=7eea3edcaed734bea9cbfc24409ed989&dpt=wz.ztzt",
-                    timeout=8).json()
+            fenbu_url = "https://push2ex.eastmoney.com/getTopicZDFenBu?ut=7eea3edcaed734bea9cbfc24409ed989&dpt=wz.ztzt"
+            with throttled_request(fenbu_url):
+                with self._http_lock:
+                    js = self.session.get(fenbu_url, timeout=8).json()
             data = (js.get("data") or {}).get("fenbu") or []
             up = down = flat = lu = ld = 0
             for item in data:
@@ -376,13 +381,20 @@ class IceEngine:
         # 权威涨停/跌停家数: 涨跌分布的 10/11 桶会把 20cm 未涨停股计入(高估), 池口径更准
         try:
             ymd = time.strftime("%Y%m%d")
-            with self._http_lock:
-                zt = self.session.get(
-                    "https://push2ex.eastmoney.com/getTopicZTPool?ut=7eea3edcaed734bea9cbfc24409ed989"
-                    f"&dpt=wz.ztzt&Pageindex=0&pagesize=1&sort=fbt%3Aasc&date={ymd}", timeout=8).json()
-                dt = self.session.get(
-                    "https://push2ex.eastmoney.com/getTopicDTPool?ut=7eea3edcaed734bea9cbfc24409ed989"
-                    f"&dpt=wz.ztzt&Pageindex=0&pagesize=1&sort=fund%3Aasc&date={ymd}", timeout=8).json()
+            zt_url = (
+                "https://push2ex.eastmoney.com/getTopicZTPool?ut=7eea3edcaed734bea9cbfc24409ed989"
+                f"&dpt=wz.ztzt&Pageindex=0&pagesize=1&sort=fbt%3Aasc&date={ymd}"
+            )
+            dt_url = (
+                "https://push2ex.eastmoney.com/getTopicDTPool?ut=7eea3edcaed734bea9cbfc24409ed989"
+                f"&dpt=wz.ztzt&Pageindex=0&pagesize=1&sort=fund%3Aasc&date={ymd}"
+            )
+            with throttled_request(zt_url):
+                with self._http_lock:
+                    zt = self.session.get(zt_url, timeout=8).json()
+            with throttled_request(dt_url):
+                with self._http_lock:
+                    dt = self.session.get(dt_url, timeout=8).json()
             lu_pool = (zt.get("data") or {}).get("tc")
             ld_pool = (dt.get("data") or {}).get("tc")
             if isinstance(lu_pool, int):

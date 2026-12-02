@@ -4,6 +4,7 @@
 import { escapeHtml } from "../core/format.js";
 import { store, emit, on, navigateToStock, navigateToMacroIndex, setSelectedDate } from "../core/store.js";
 import { registerGlobal } from "../core/poller.js";
+import { initGlobalWatchlist } from "../core/watchlist.js";
 
 let marketIndicesLoading = false;
 let globalStyleLoading = false;
@@ -431,6 +432,7 @@ export function mountHeader() {
     loadTradingDates();
     loadMarketIndices();
     loadGlobalStyleBar();
+    initGlobalWatchlist();
     registerGlobal("marketIndices", loadMarketIndices, 30000);
     registerGlobal("globalStyleBar", loadGlobalStyleBar, 30000);
 }

@@ -10,6 +10,7 @@ from typing import Dict, List, Any, Optional
 
 from indicator_engine import IndicatorEngine
 from cluster_engine import ClusterEngine
+from core.http_client import throttled_request
 
 logger = logging.getLogger(__name__)
 
@@ -69,8 +70,9 @@ class IndexEngine:
         # 使用完整接口而非简化接口，获取完整OHLC
         url = f"http://qt.gtimg.cn/q={symbol}"
         try:
-            with self._http_lock:
-                resp = self.session.get(url, timeout=4)
+            with throttled_request(url):
+                with self._http_lock:
+                    resp = self.session.get(url, timeout=4)
             resp.encoding = "gbk"
             parts = resp.text.strip().split("~")
             if len(parts) >= 35:
@@ -146,8 +148,9 @@ class IndexEngine:
         url = f"http://money.finance.sina.com.cn/quotes_service/api/json_v2.php/CN_MarketData.getKLineData?symbol={symbol}&scale={scale}&ma=no&datalen={count}"
         df = pd.DataFrame()
         try:
-            with self._http_lock:
-                resp = self.session.get(url, timeout=6)
+            with throttled_request(url):
+                with self._http_lock:
+                    resp = self.session.get(url, timeout=6)
             if resp.status_code == 200:
                 raw_data = resp.json()
                 if raw_data and isinstance(raw_data, list):
@@ -396,10 +399,19 @@ class IndexEngine:
 
     @staticmethod
     def _format_kline_chart_data(df: pd.DataFrame, count: int = 90) -> List[Dict[str, Any]]:
-        """将K线DataFrame及其指标转换为前端ECharts图表格式"""
+        """将K线DataFrame及其指标转换为前端ECharts图表格式（含 BBI 与 7 类副图指标）"""
         if df.empty:
             return []
         chart_df = df.iloc[-count:].copy()
+
+        def _num(val: Any, ndigits: int = 2) -> Optional[float]:
+            if pd.notna(val):
+                try:
+                    return round(float(val), ndigits)
+                except (TypeError, ValueError):
+                    return None
+            return None
+
         kline_data = []
         for _, r in chart_df.iterrows():
             kline_data.append({
@@ -409,14 +421,26 @@ class IndexEngine:
                 "low": round(float(r["low"]), 2),
                 "high": round(float(r["high"]), 2),
                 "volume": round(float(r["volume"]), 0),
-                "ma5": round(float(r.get("ma_5", 0)), 2) if pd.notna(r.get("ma_5")) else None,
-                "ma20": round(float(r.get("ma_20", 0)), 2) if pd.notna(r.get("ma_20")) else None,
-                "ma60": round(float(r.get("ma_60", 0)), 2) if pd.notna(r.get("ma_60")) else None,
-                "boll_upper": round(float(r.get("boll_upper", 0)), 2) if pd.notna(r.get("boll_upper")) else None,
-                "boll_lower": round(float(r.get("boll_lower", 0)), 2) if pd.notna(r.get("boll_lower")) else None,
-                "macd_dif": round(float(r.get("macd_dif", 0)), 3) if pd.notna(r.get("macd_dif")) else 0,
-                "macd_dea": round(float(r.get("macd_dea", 0)), 3) if pd.notna(r.get("macd_dea")) else 0,
-                "macd_hist": round(float(r.get("macd_hist", 0)), 3) if pd.notna(r.get("macd_hist")) else 0
+                "ma5": _num(r.get("ma_5"), 2),
+                "ma20": _num(r.get("ma_20"), 2),
+                "ma60": _num(r.get("ma_60"), 2),
+                "bbi": _num(r.get("bbi"), 2),
+                "boll_upper": _num(r.get("boll_upper"), 2),
+                "boll_lower": _num(r.get("boll_lower"), 2),
+                "macd_dif": _num(r.get("macd_dif"), 3) or 0,
+                "macd_dea": _num(r.get("macd_dea"), 3) or 0,
+                "macd_hist": _num(r.get("macd_hist"), 3) or 0,
+                "kdj_k": _num(r.get("kdj_k"), 2),
+                "kdj_d": _num(r.get("kdj_d"), 2),
+                "kdj_j": _num(r.get("kdj_j"), 2),
+                "skdj_k": _num(r.get("skdj_k"), 2),
+                "skdj_d": _num(r.get("skdj_d"), 2),
+                "dmi_pdi": _num(r.get("dmi_pdi"), 2),
+                "dmi_mdi": _num(r.get("dmi_mdi"), 2),
+                "dmi_adx": _num(r.get("dmi_adx"), 2),
+                "dmi_adxr": _num(r.get("dmi_adxr"), 2),
+                "mfi": _num(r.get("mfi"), 2),
+                "obv": _num(r.get("obv"), 0),
             })
         return kline_data
 

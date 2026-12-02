@@ -18,6 +18,7 @@ from routers.macro_router import router as macro_router
 from routers.news_router import router as news_router
 from routers.report_router import router as report_router
 from routers.stock_router import router as stock_router
+from routers.watchlist_router import router as watchlist_router
 from scheduler import RefreshScheduler
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(name)s - %(levelname)s - %(message)s")
@@ -81,6 +82,7 @@ app.include_router(stock_router)
 app.include_router(news_router)
 app.include_router(report_router)
 app.include_router(intraday_router)
+app.include_router(watchlist_router)
 
 if os.path.exists(FRONTEND_DIR):
     app.mount("/static", StaticFiles(directory=FRONTEND_DIR), name="static")

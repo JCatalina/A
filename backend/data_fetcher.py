@@ -7,6 +7,8 @@ import pandas as pd
 from typing import Dict, List, Optional, Any
 from datetime import datetime
 
+from core.http_client import throttled_request
+
 logger = logging.getLogger(__name__)
 
 CACHE_DIR = os.path.join(os.path.dirname(__file__), "cache")
@@ -137,7 +139,8 @@ class DataFetcher:
             for page in range(1, 4):
                 url = ("http://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php/"
                        f"Market_Center.getHQNodeData?page={page}&num=80&sort=amount&asc=0&node=hs_a")
-                resp = self.session.get(url, timeout=6)
+                with throttled_request(url):
+                    resp = self.session.get(url, timeout=6)
                 data = resp.json()
                 if not isinstance(data, list):
                     break
@@ -184,7 +187,8 @@ class DataFetcher:
         try:
             symbols = [f"s_{self._get_symbol_prefix(s['code'])}" for s in stocks]
             url = f"http://qt.gtimg.cn/q={','.join(symbols)}"
-            resp = self.session.get(url, timeout=5)
+            with throttled_request(url):
+                resp = self.session.get(url, timeout=5)
             lines = resp.text.strip().split(";")
             price_map = {}
             for line in lines:
@@ -223,7 +227,8 @@ class DataFetcher:
         sym = self._get_symbol_prefix(code)
         url = f"http://qt.gtimg.cn/q={sym}"
         try:
-            resp = self.session.get(url, timeout=4)
+            with throttled_request(url):
+                resp = self.session.get(url, timeout=4)
             resp.encoding = "gbk"
             parts = resp.text.strip().split("~")
             if len(parts) > 44:
@@ -246,7 +251,8 @@ class DataFetcher:
         sym = self._get_symbol_prefix(code)
         url = f"http://qt.gtimg.cn/q={sym}"
         try:
-            resp = self.session.get(url, timeout=4)
+            with throttled_request(url):
+                resp = self.session.get(url, timeout=4)
             resp.encoding = "gbk"
             text = resp.text.strip()
             parts = text.split("~")
@@ -349,8 +355,19 @@ class DataFetcher:
         kind = "day" if period == "daily" else "week"
         url = (f"https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?"
                f"param={sym},{kind},,,{count},qfq")
-        resp = self.session.get(url, timeout=6)
-        js = resp.json()
+        js = None
+        for attempt in range(2):
+            with throttled_request(url):
+                resp = self.session.get(url, timeout=6)
+            try:
+                js = resp.json()
+                break
+            except json.JSONDecodeError:
+                if attempt == 0:
+                    time.sleep(0.25)
+                else:
+                    raise
+        js = js or {}
         node = (js.get("data") or {}).get(sym, {}) or {}
         # v2.6: 键名随周期变化(日K=qfqday/day, 周K=qfqweek/week)。
         # 此前只读 qfqday/day → 周K恒为空并静默回退新浪不复权数据, 日/周价格基准不一致。
@@ -377,7 +394,8 @@ class DataFetcher:
         scale = "240" if period == "daily" else "1200"
         url = (f"http://money.finance.sina.com.cn/quotes_service/api/json_v2.php/"
                f"CN_MarketData.getKLineData?symbol={sym}&scale={scale}&ma=no&datalen={count}")
-        resp = self.session.get(url, timeout=6)
+        with throttled_request(url):
+            resp = self.session.get(url, timeout=6)
         if resp.status_code != 200:
             return []
         raw_data = resp.json()
@@ -541,7 +559,8 @@ class DataFetcher:
 
         url = "http://qt.gtimg.cn/q=s_sh000001,s_sz399001,s_sz399006,s_sh000688"
         try:
-            resp = self.session.get(url, timeout=5)
+            with throttled_request(url):
+                resp = self.session.get(url, timeout=5)
             lines = resp.text.strip().split(";")
             indices = []
             name_map = {

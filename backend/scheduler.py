@@ -33,7 +33,7 @@ class RefreshScheduler(threading.Thread):
     def __init__(self, data_fetcher, scanner_engine, index_engine, ice_engine,
                  factor_engine=None, news_engine=None, market_report=None, intraday_engine=None,
                  prediction_journal=None, resonance_engine=None, rebound_picks_engine=None,
-                 volume_pulse_engine=None):
+                 volume_pulse_engine=None, startup_grace_seconds: float = 90.0):
         super().__init__(daemon=True, name="refresh-scheduler")
         self.fetcher = data_fetcher
         self.scanner = scanner_engine
@@ -47,6 +47,8 @@ class RefreshScheduler(threading.Thread):
         self.resonance = resonance_engine
         self.rebound_picks = rebound_picks_engine
         self.volume_pulse = volume_pulse_engine
+        self.startup_grace_seconds = max(0.0, float(startup_grace_seconds))
+        self._started_at = time.monotonic()
         self._last_intraday_ts = 0.0
         self._last_offhours_ts = 0.0
         self._last_news_ts = 0.0
@@ -113,8 +115,14 @@ class RefreshScheduler(threading.Thread):
         self._stop.set()
 
     def _tick(self, now: Optional[datetime] = None) -> None:
+        in_startup_grace = (
+            now is None
+            and self.startup_grace_seconds > 0
+            and (time.monotonic() - self._started_at) < self.startup_grace_seconds
+        )
         now = now or datetime.now()
-        self._warm_news_if_due()
+        if not in_startup_grace:
+            self._warm_news_if_due()
 
         if now.weekday() >= 5:
             return
@@ -122,7 +130,7 @@ class RefreshScheduler(threading.Thread):
         if today.isoformat() in HOLIDAYS and now.time() >= POST_CLOSE_TIME:
             return
 
-        if now.time() >= POST_CLOSE_TIME:
+        if now.time() >= POST_CLOSE_TIME and not in_startup_grace:
             if self._scan_date != today:
                 self._launch_auto_scan(today)
             if self._calib_date != today and time.time() - self._calib_fail_ts >= POSTCLOSE_CALIB_RETRY_BACKOFF:

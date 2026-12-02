@@ -6,6 +6,7 @@ import { escapeHtml } from "../../core/format.js";
 import { getOrInitChart, disposeChart } from "../../core/charts.js";
 import { registerWorkspace } from "../../core/poller.js";
 import { store, navigateToStock } from "../../core/store.js";
+import { toggleWatchlistStock, isInWatchlist, onWatchlistChange } from "../../core/watchlist.js";
 import { atlasTemplate } from "./template.js";
 
 let currentPattern = "ALL";
@@ -13,6 +14,8 @@ let currentMinFloat = 100;
 let currentMinAmount = 8;
 let currentSectorFilter = "";
 let currentWatchZone = "ALL";
+let currentBtRegime = "all";
+let btExpanded = false;
 let onlyBuyable = false;
 let latestPayload = null;
 let atlasRequestId = 0;
@@ -226,40 +229,84 @@ function renderBacktest(bt) {
         return;
     }
     if (metaEl) {
-        metaEl.textContent = `区间 ${bt.sample_from} ~ ${bt.sample_to} · 触发反弹窗口 ${bt.trigger_days || 0} 天 · 已扣双边 ${bt.cost_pct}% 交易成本`;
+        metaEl.textContent = `区间 ${bt.sample_from} ~ ${bt.sample_to} · 触发反弹窗口 ${bt.trigger_days || 0} 天 · 已扣双边 ${bt.cost_pct}% 交易成本（点击右侧展开双口径对照）`;
     }
-    const rowsHtml = (bt.strategies || []).map(s => {
-        if (s.status !== "ok") {
-            return `<tr><td>${escapeHtml(s.label)}</td><td>${s.n || 0}</td><td colspan="6" class="bt-insufficient">样本不足（&lt; 5 条），暂不输出统计均值</td></tr>`;
-        }
-        return `<tr>
-            <td><strong>${escapeHtml(s.label)}</strong></td>
-            <td>${s.n}</td>
-            <td class="${pctToneClass(s.t1_avg_pct)}">${fmtPct(s.t1_avg_pct)}</td>
-            <td>${s.t1_win_pct != null ? `${s.t1_win_pct}%` : "--"}</td>
-            <td class="${pctToneClass(s.t3_avg_pct)}">${fmtPct(s.t3_avg_pct)}</td>
-            <td>${s.t3_win_pct != null ? `${s.t3_win_pct}%` : "--"}</td>
-            <td class="${pctToneClass(s.t5_avg_pct)}">${fmtPct(s.t5_avg_pct)}</td>
-            <td class="${pctToneClass(s.t3_alpha_pct)}">${s.t3_alpha_pct != null ? fmtPct(s.t3_alpha_pct) : "基准"}</td>
-        </tr>`;
-    }).join("");
+    const dual = bt.dual_comparison && bt.dual_comparison[currentBtRegime];
+    if (dual) {
+        const pats = ["2-2", "1-1", "REVERSAL", "BREAKOUT"];
+        const fmtArm = (arm, isDip) => {
+            if (!arm || arm.status !== "ok") {
+                return `<td colspan="${isDip ? 7 : 6}" class="bt-insufficient">样本不足（${arm?.n ?? 0} 条）</td>`;
+            }
+            const fillCol = isDip ? `<td>${arm.fill_rate_pct != null ? `${arm.fill_rate_pct}%` : "--"}</td>` : "";
+            return `
+                <td>${arm.n}</td>
+                ${fillCol}
+                <td class="${pctToneClass(arm.ret_3d_median)}">${fmtPct(arm.ret_3d_median)}</td>
+                <td class="${pctToneClass(arm.ret_5d_median)}">${fmtPct(arm.ret_5d_median)}</td>
+                <td class="${pctToneClass(arm.ret_10d_median)}">${fmtPct(arm.ret_10d_median)}</td>
+                <td>${arm.pos_rate_5d_pct != null ? `${arm.pos_rate_5d_pct}%` : "--"}</td>
+                <td class="${pctToneClass(arm.max_dd_5d_median)}">${fmtPct(arm.max_dd_5d_median)} <small class="bt-stop-sub">止损 ${arm.stop_trigger_rate_pct ?? "--"}%</small></td>
+            `;
+        };
+        const dualRows = pats.map(p => {
+            const row = dual[p];
+            if (!row) return "";
+            return `<tr>
+                <td><strong>${escapeHtml(row.label || p)}</strong></td>
+                ${fmtArm(row.chase_next_open, false)}
+                ${fmtArm(row.dip_3d_entry, true)}
+            </tr>`;
+        }).join("");
+        wrap.innerHTML = `
+            <table class="atlas-bt-table atlas-bt-dual">
+                <thead>
+                    <tr>
+                        <th rowspan="2">起爆图谱（高容量中大盘）</th>
+                        <th colspan="6">口径 A：起爆次日开盘直追</th>
+                        <th colspan="7">口径 B：3日内回踩分歧低吸区介入</th>
+                    </tr>
+                    <tr>
+                        <th>样本</th><th>3日中位</th><th>5日中位</th><th>10日中位</th><th>5日正占比</th><th>5日回撤/止损</th>
+                        <th>成交</th><th>成交率</th><th>3日中位</th><th>5日中位</th><th>10日中位</th><th>5日正占比</th><th>5日回撤/止损</th>
+                    </tr>
+                </thead>
+                <tbody>${dualRows}</tbody>
+            </table>`;
+    } else {
+        const rowsHtml = (bt.strategies || []).map(s => {
+            if (s.status !== "ok") {
+                return `<tr><td>${escapeHtml(s.label)}</td><td>${s.n || 0}</td><td colspan="6" class="bt-insufficient">样本不足（&lt; 5 条），暂不输出统计均值</td></tr>`;
+            }
+            return `<tr>
+                <td><strong>${escapeHtml(s.label)}</strong></td>
+                <td>${s.n}</td>
+                <td class="${pctToneClass(s.t1_avg_pct)}">${fmtPct(s.t1_avg_pct)}</td>
+                <td>${s.t1_win_pct != null ? `${s.t1_win_pct}%` : "--"}</td>
+                <td class="${pctToneClass(s.t3_avg_pct)}">${fmtPct(s.t3_avg_pct)}</td>
+                <td>${s.t3_win_pct != null ? `${s.t3_win_pct}%` : "--"}</td>
+                <td class="${pctToneClass(s.t5_avg_pct)}">${fmtPct(s.t5_avg_pct)}</td>
+                <td class="${pctToneClass(s.t3_alpha_pct)}">${s.t3_alpha_pct != null ? fmtPct(s.t3_alpha_pct) : "基准"}</td>
+            </tr>`;
+        }).join("");
 
-    wrap.innerHTML = `
-        <table class="atlas-bt-table">
-            <thead>
-                <tr>
-                    <th>图谱形态（高容量中大盘）</th>
-                    <th>触发样本数</th>
-                    <th>T+1 均值</th>
-                    <th>T+1 正收益占比</th>
-                    <th>T+3 均值</th>
-                    <th>T+3 正收益占比</th>
-                    <th>T+5 均值</th>
-                    <th>T+3 超额对照</th>
-                </tr>
-            </thead>
-            <tbody>${rowsHtml}</tbody>
-        </table>`;
+        wrap.innerHTML = `
+            <table class="atlas-bt-table">
+                <thead>
+                    <tr>
+                        <th>图谱形态（高容量中大盘）</th>
+                        <th>触发样本数</th>
+                        <th>T+1 均值</th>
+                        <th>T+1 正收益占比</th>
+                        <th>T+3 均值</th>
+                        <th>T+3 正收益占比</th>
+                        <th>T+5 均值</th>
+                        <th>T+3 超额对照</th>
+                    </tr>
+                </thead>
+                <tbody>${rowsHtml}</tbody>
+            </table>`;
+    }
     if (cavEl) {
         cavEl.innerHTML = (bt.caveats || []).map(c => `<p>• ${escapeHtml(c)}</p>`).join("");
     }
@@ -354,6 +401,7 @@ export function renderAtlasPage(data, opts = {}) {
                             <span class="asc-board-tag">${escapeHtml(c.board_name || "主线")}</span>
                         </div>
                         <div class="asc-score-wrap">
+                            <button type="button" class="wl-star-btn ${isInWatchlist(c.code) ? "active" : ""}" data-atlas-star="${escapeHtml(c.code)}" title="加入或移出个人自选盯盘">${isInWatchlist(c.code) ? "★" : "⭐"}</button>
                             <span class="asc-score-num">${c.score ?? "--"}</span><small>分</small>
                         </div>
                     </div>
@@ -453,6 +501,9 @@ export function renderWatchlist(wl, mode = "live") {
                 <div class="awl-dip-val">${dipTxt}</div>
                 <div class="awl-sub-meta">防守 ${w.defense_price != null ? Number(w.defense_price).toFixed(2) : "--"} (垫 +${w.dist_to_defense_pct ?? "--"}%)</div>
             </td>
+            <td>
+                <button type="button" class="wl-star-btn ${isInWatchlist(w.code) ? "active" : ""}" data-awl-star="${escapeHtml(w.code)}" title="加入或移出个人自选盯盘">${isInWatchlist(w.code) ? "★ 已自选" : "⭐ 盯盘"}</button>
+            </td>
         </tr>`;
     }).join("");
 
@@ -466,6 +517,7 @@ export function renderWatchlist(wl, mode = "live") {
                         <th>分歧位置状态</th>
                         <th>现价 / 抗跌表现</th>
                         <th>分歧低吸区 / 防守线</th>
+                        <th>自选</th>
                     </tr>
                 </thead>
                 <tbody>${rowsHtml}</tbody>
@@ -542,7 +594,23 @@ function bindAtlasEvents() {
             btn?.classList.remove("is-loading");
         }
     });
-    document.getElementById("atlasCardsGrid")?.addEventListener("click", (e) => {
+    document.getElementById("atlasCardsGrid")?.addEventListener("click", async (e) => {
+        const star = e.target.closest("[data-atlas-star]");
+        if (star?.dataset.atlasStar) {
+            const code = star.dataset.atlasStar;
+            const item = (latestPayload?.candidates || []).find(x => x.code === code) || { code };
+            await toggleWatchlistStock({
+                code: item.code,
+                name: item.name || item.code,
+                group: "图谱低吸",
+                dip_zone: item.dip_zone || null,
+                defense_price: item.defense_price ?? null,
+                pattern: item.primary_pattern || "",
+                trigger_date: latestPayload?.target_date || "",
+            });
+            if (latestPayload) renderAtlasPage(latestPayload, { skipGraph: true });
+            return;
+        }
         const jump = e.target.closest("[data-jump-code]");
         if (jump?.dataset.jumpCode) {
             navigateToStock(jump.dataset.jumpCode);
@@ -554,10 +622,46 @@ function bindAtlasEvents() {
         currentWatchZone = btn.dataset.watchZone || "ALL";
         if (latestPayload) renderWatchlist(latestPayload.watchlist, latestPayload.mode);
     });
-    document.getElementById("atlasWatchlistBody")?.addEventListener("click", (e) => {
+    document.getElementById("atlasWatchlistBody")?.addEventListener("click", async (e) => {
+        const star = e.target.closest("[data-awl-star]");
+        if (star?.dataset.awlStar) {
+            const code = star.dataset.awlStar;
+            const item = (latestPayload?.watchlist?.items || []).find(x => x.code === code) || { code };
+            await toggleWatchlistStock({
+                code: item.code,
+                name: item.name || item.code,
+                group: "图谱低吸",
+                dip_zone: item.dip_zone || null,
+                defense_price: item.defense_price ?? null,
+                pattern: item.primary_pattern || "",
+                trigger_date: item.trigger_date || "",
+            });
+            if (latestPayload) renderWatchlist(latestPayload.watchlist, latestPayload.mode);
+            return;
+        }
         const jump = e.target.closest("[data-jump-code]");
         if (jump?.dataset.jumpCode) {
             navigateToStock(jump.dataset.jumpCode);
+        }
+    });
+    document.getElementById("atlasBtToggleBtn")?.addEventListener("click", () => {
+        btExpanded = !btExpanded;
+        const body = document.getElementById("atlasBtDetailBody");
+        const btn = document.getElementById("atlasBtToggleBtn");
+        if (body) body.style.display = btExpanded ? "block" : "none";
+        if (btn) btn.textContent = btExpanded ? "收起体检详情 ▴" : "展开体检详情 ▾";
+    });
+    document.getElementById("atlasBtRegimeTabs")?.addEventListener("click", (e) => {
+        const btn = e.target.closest("[data-bt-regime]");
+        if (!btn) return;
+        document.querySelectorAll("#atlasBtRegimeTabs .atlas-chip").forEach(b => b.classList.remove("active"));
+        btn.classList.add("active");
+        currentBtRegime = btn.dataset.btRegime || "all";
+        if (latestPayload?.backtest) renderBacktest(latestPayload.backtest);
+    });
+    onWatchlistChange(() => {
+        if (latestPayload && store.activeTab === "atlas") {
+            renderAtlasPage(latestPayload, { skipGraph: true });
         }
     });
 }

@@ -30,6 +30,10 @@ def get_market_focus(date: Optional[str] = Query(None, description="历史复盘
     """次日(或今日盘前)重点关注晨报: 全球定调 / A股盘面 / 核心板块龙头 / 盯盘要点"""
     try:
         data = services.market_report.build_focus(target_date=date)
+        try:
+            data["atlas_summary"] = services.atlas_picker_engine.get_focus_summary(target_date=date)
+        except Exception:
+            data["atlas_summary"] = {"available": False}
         return {"status": "success", "data": data}
     except Exception as e:
         logger.exception("focus report failed")

@@ -9,6 +9,8 @@ export const stockTemplate = `
                         <h1 class="stock-title" id="stockTitle">贵州茅台</h1>
                         <span class="stock-code-badge" id="stockCodeBadge">600519.SH</span>
                         <span class="stock-industry-badge" id="stockIndustryBadge">白酒</span>
+                        <span class="stock-atlas-badge" id="stockAtlasBadge" style="display: none;"></span>
+                        <button type="button" class="wl-star-btn" id="stockWatchlistBtn" title="加入或移出个人自选盯盘">⭐ 加自选</button>
                     </div>
                     <div class="stock-price-box">
                         <span class="current-price" id="currentPrice">--</span>
@@ -49,6 +51,8 @@ export const stockTemplate = `
                             <span>布林通道</span></label>
                         <label class="layer-checkbox"><input type="checkbox" id="layerBbi" checked>
                             <span>BBI多空线</span></label>
+                        <label class="layer-checkbox" id="layerAtlasWrap" style="display: none;"><input type="checkbox" id="layerAtlas" checked>
+                            <span>🧭 图谱低吸/防守带</span></label>
                         <label class="layer-checkbox"><input type="checkbox" id="layerChips" checked>
                             <span>右侧筹码直方图</span></label>
                     </div>

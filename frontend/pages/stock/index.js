@@ -6,6 +6,7 @@ import { createRequestGuard } from "../../core/api.js";
 import { getOrInitChart, resizeCharts } from "../../core/charts.js";
 import { store, on, navigateToMacroSubView } from "../../core/store.js";
 import { registerWorkspace } from "../../core/poller.js";
+import { toggleWatchlistStock, isInWatchlist, onWatchlistChange } from "../../core/watchlist.js";
 import { stockTemplate } from "./template.js";
 
 export const STOCK_NAMES = {
@@ -31,8 +32,17 @@ const layers = {
     resistance: true,
     boll: true,
     bbi: true,
+    atlas: true,
     chips: true,
 };
+
+function syncStockWatchlistBtn(code) {
+    const btn = document.getElementById("stockWatchlistBtn");
+    if (!btn) return;
+    const saved = isInWatchlist(code || store.currentStockCode);
+    btn.classList.toggle("active", saved);
+    btn.textContent = saved ? "★ 已自选" : "⭐ 加自选";
+}
 
 function getStockCharts() {
     return {
@@ -102,6 +112,23 @@ export function renderStockSummary(data) {
     set("metricProfitRatio", data.chips?.profit_ratio != null ? `${data.chips.profit_ratio}%` : "--%");
     set("metricConc90", data.chips?.concentration_90 != null ? `${data.chips.concentration_90}%` : "--%");
     set("metricWeeklyTrend", data.prediction?.weekly_trend_text || "数据不足");
+
+    const atlasBadge = document.getElementById("stockAtlasBadge");
+    const layerAtlasWrap = document.getElementById("layerAtlasWrap");
+    const ac = data.atlas_context;
+    if (atlasBadge) {
+        if (ac && (ac.in_watchlist || ac.in_picks)) {
+            const txt = [ac.primary_label || ac.primary_pattern || "图谱", ac.zone_label || (ac.in_picks ? "当期共振" : "")].filter(Boolean).join(" · ");
+            atlasBadge.textContent = `🧭 ${txt}`;
+            atlasBadge.style.display = "inline-flex";
+        } else {
+            atlasBadge.style.display = "none";
+        }
+    }
+    if (layerAtlasWrap) {
+        layerAtlasWrap.style.display = ac ? "inline-flex" : "none";
+    }
+    syncStockWatchlistBtn(data.code);
 }
 
 export function renderKlineAndSubchart(data) {
@@ -120,6 +147,57 @@ export function renderKlineAndSubchart(data) {
 
     const markLines = [];
     const markAreas = [];
+    const markPoints = [];
+
+    const ac = data.atlas_context;
+    if (layers.atlas && ac && store.currentPeriod === "daily") {
+        if (Array.isArray(ac.dip_zone) && ac.dip_zone.length >= 2) {
+            const dLow = Number(ac.dip_zone[0]);
+            const dHigh = Number(ac.dip_zone[1]);
+            if (Number.isFinite(dLow) && Number.isFinite(dHigh) && dLow > 0 && dHigh > 0) {
+                markAreas.push([
+                    {
+                        yAxis: Math.min(dLow, dHigh),
+                        name: "分歧低吸区",
+                        itemStyle: { color: "rgba(245, 158, 11, 0.14)" },
+                        label: { show: true, position: "insideLeft", formatter: `🎯 分歧低吸带 ${dLow.toFixed(2)}~${dHigh.toFixed(2)}`, color: "#b45309", fontSize: 10 },
+                    },
+                    { yAxis: Math.max(dLow, dHigh) },
+                ]);
+            }
+        }
+        const defP = Number(ac.defense_price);
+        if (Number.isFinite(defP) && defP > 0) {
+            markLines.push({
+                yAxis: defP,
+                lineStyle: { color: "#ea580c", type: "dashed", width: 2 },
+                label: {
+                    show: true,
+                    formatter: `🛡️ 图谱防守 ${defP.toFixed(2)}`,
+                    position: "insideStartBottom",
+                    color: "#c2410c",
+                    fontSize: 11,
+                    backgroundColor: "rgba(234, 88, 12, 0.14)",
+                    padding: [2, 6],
+                    borderRadius: 3,
+                },
+            });
+        }
+        if (ac.trigger_date) {
+            const tIdx = dates.indexOf(String(ac.trigger_date).slice(0, 10));
+            if (tIdx >= 0 && rawK[tIdx]) {
+                markPoints.push({
+                    name: "图谱起爆",
+                    coord: [dates[tIdx], rawK[tIdx].low],
+                    value: "🚀 起爆",
+                    symbol: "pin",
+                    symbolSize: 34,
+                    itemStyle: { color: "#d97706" },
+                    label: { fontSize: 10, color: "#fff" },
+                });
+            }
+        }
+    }
 
     const levels = data.clustered_levels || {};
     if (layers.support && levels.supports) {
@@ -294,6 +372,7 @@ export function renderKlineAndSubchart(data) {
                 itemStyle: { color: "#e11d48", color0: "#059669", borderColor: "#e11d48", borderColor0: "#059669" },
                 markLine: { symbol: ["none", "none"], data: markLines },
                 markArea: { data: markAreas },
+                markPoint: markPoints.length ? { data: markPoints } : undefined,
             },
             { name: "MA5", type: "line", data: ma5, smooth: true, showSymbol: false, lineStyle: { color: "#2563eb", width: 1.5 } },
             { name: "MA20", type: "line", data: ma20, smooth: true, showSymbol: false, lineStyle: { color: "#d97706", width: 1.5 } },
@@ -713,6 +792,31 @@ function bindStockEvents() {
         layers.bbi = e.target.checked;
         if (store.currentStockData) renderKlineAndSubchart(store.currentStockData);
     });
+    document.getElementById("layerAtlas")?.addEventListener("change", (e) => {
+        layers.atlas = e.target.checked;
+        if (store.currentStockData) renderKlineAndSubchart(store.currentStockData);
+    });
+    document.getElementById("stockWatchlistBtn")?.addEventListener("click", async () => {
+        const d = store.currentStockData;
+        const code = d?.code || store.currentStockCode;
+        if (!code) return;
+        const ac = d?.atlas_context;
+        const s1 = d?.clustered_levels?.supports?.[0];
+        const plan = d?.prediction?.trade_plan;
+        const dipZone = ac?.dip_zone || (s1?.price_range?.length >= 2 ? s1.price_range : (s1?.center_price ? [s1.center_price * 0.99, s1.center_price * 1.01] : null));
+        const defP = ac?.defense_price ?? plan?.stop_loss ?? null;
+        await toggleWatchlistStock({
+            code,
+            name: d?.name || code,
+            group: ac ? "图谱低吸" : "观察跟踪",
+            dip_zone: dipZone,
+            defense_price: defP,
+            pattern: ac?.primary_pattern || "",
+            trigger_date: ac?.trigger_date || "",
+        });
+        syncStockWatchlistBtn(code);
+    });
+    onWatchlistChange(() => syncStockWatchlistBtn(store.currentStockCode));
     document.getElementById("layerChips")?.addEventListener("change", (e) => {
         layers.chips = e.target.checked;
         const chipsDom = document.getElementById("chipsChart");

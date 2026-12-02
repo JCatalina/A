@@ -38,6 +38,10 @@ def get_stock_analysis(
     result = services.scanner_engine.analyze_single_stock(code, period=period, asof_date=date)
     if not result:
         return JSONResponse(status_code=404, content={"status": "error", "message": f"未找到股票 {code} 的行情数据或K线数据不足"})
+    try:
+        result["atlas_context"] = services.atlas_picker_engine.lookup_stock_atlas_context(code, target_date=date)
+    except Exception:
+        result["atlas_context"] = None
     return {"status": "success", "data": result}
 
 

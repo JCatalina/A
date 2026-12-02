@@ -119,6 +119,23 @@ export const usMacroTemplate = `
                         <button class="m-btn" data-scale="month">月K线</button>
                     </div>
                 </div>
+                <div class="macro-indicator-bar">
+                    <div class="m-layer-group">
+                        <label class="layer-checkbox"><input type="checkbox" data-mlayer="levels" checked> <span>支撑/压力带</span></label>
+                        <label class="layer-checkbox"><input type="checkbox" data-mlayer="boll" checked> <span>布林通道</span></label>
+                        <label class="layer-checkbox"><input type="checkbox" data-mlayer="bbi" checked> <span>BBI多空线</span></label>
+                    </div>
+                    <div class="m-subchart-btns">
+                        <span class="m-sub-lbl">副图:</span>
+                        <button type="button" class="m-sub-btn active" data-msub="MACD">MACD</button>
+                        <button type="button" class="m-sub-btn" data-msub="VOL">成交量</button>
+                        <button type="button" class="m-sub-btn" data-msub="SKDJ">SKDJ</button>
+                        <button type="button" class="m-sub-btn" data-msub="KDJ">KDJ</button>
+                        <button type="button" class="m-sub-btn" data-msub="DMI">DMI</button>
+                        <button type="button" class="m-sub-btn" data-msub="MFI">MFI</button>
+                        <button type="button" class="m-sub-btn" data-msub="OBV">OBV</button>
+                    </div>
+                </div>
                 <div class="macro-kline-container" id="usMacroKlineChart"
                     style="width: 100%; height: 480px; min-height: 480px;"></div>
             </div>

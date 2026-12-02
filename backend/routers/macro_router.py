@@ -138,3 +138,14 @@ def get_atlas_picks(
         logger.exception("atlas picks failed")
         return JSONResponse(status_code=500, content={"status": "error", "message": str(e)})
 
+
+@router.get("/api/atlas/backtest")
+def get_atlas_backtest(force: bool = Query(False, description="是否跳过缓存重算双口径历史统计体检")):
+    """图谱战法点时间历史双口径对照体检报告（起爆次日直追 vs 3日内分歧低吸）"""
+    try:
+        data = services.atlas_picker_engine.get_backtest(force=force)
+        return {"status": "success", "data": data}
+    except Exception as e:
+        logger.exception("atlas backtest failed")
+        return JSONResponse(status_code=500, content={"status": "error", "message": str(e)})
+

@@ -119,12 +119,20 @@ export const atlasTemplate = `
             <section class="atlas-bt-card" id="atlasBacktestCard">
                 <div class="atlas-section-head">
                     <div>
-                        <h2>📊 点时间（Point-in-Time）历史反弹窗口 · 1-1 / 2-2 统计对照</h2>
-                        <span class="atlas-sec-tip" id="atlasBtMeta">基于活跃股长历史日 K 严格因果回测，检验大盘回调反弹日高容量中大盘表现</span>
+                        <h2>📊 点时间（Point-in-Time）双口径历史统计体检</h2>
+                        <span class="atlas-sec-tip" id="atlasBtMeta">基于活跃股长历史日 K 严格因果回测，对比「次日直追」与「3日内分歧低吸」历史分布</span>
                     </div>
+                    <button type="button" class="atlas-bt-toggle" id="atlasBtToggleBtn">展开体检详情 ▾</button>
                 </div>
-                <div class="atlas-bt-table-wrap" id="atlasBtTableWrap"></div>
-                <div class="atlas-bt-caveats" id="atlasBtCaveats"></div>
+                <div class="atlas-bt-detail-body" id="atlasBtDetailBody" style="display: none;">
+                    <div class="atlas-bt-regime-tabs" id="atlasBtRegimeTabs">
+                        <button type="button" class="atlas-chip active" data-bt-regime="all">全部样本窗口</button>
+                        <button type="button" class="atlas-chip" data-bt-regime="rebound_window">大盘回调反弹窗口</button>
+                        <button type="button" class="atlas-chip" data-bt-regime="normal_window">震荡趋势常态</button>
+                    </div>
+                    <div class="atlas-bt-table-wrap" id="atlasBtTableWrap"></div>
+                    <div class="atlas-bt-caveats" id="atlasBtCaveats"></div>
+                </div>
             </section>
 
             <footer class="atlas-footer">

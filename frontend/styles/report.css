@@ -163,3 +163,24 @@
     .journal-compare-grid, .journal-attr-cols { grid-template-columns: 1fr; }
 }
 
+
+/* 明日重点 × 图谱监控摘要 */
+.focus-atlas-head { display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 10px; }
+.focus-atlas-sub { font-size: 12px; color: #64748b; }
+.focus-atlas-goto {
+    border: 1px solid #0284c7; background: #eff6ff; color: #0284c7; padding: 5px 12px;
+    border-radius: 8px; font-size: 12px; font-weight: 700; cursor: pointer; font-family: inherit;
+}
+.focus-atlas-goto:hover { background: #0284c7; color: #fff; }
+.focus-atlas-sectors { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 10px; }
+.focus-atlas-list { display: flex; flex-direction: column; gap: 8px; }
+.focus-atlas-row {
+    display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap;
+    padding: 8px 12px; border: 1px solid #e2e8f0; border-radius: 8px; background: #f8fafc;
+}
+.far-left { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; cursor: pointer; }
+.far-code { font-family: var(--font-mono); font-size: 12px; color: #64748b; }
+.far-pat, .far-zone { font-size: 11px; padding: 1px 7px; border-radius: 999px; background: #fff; border: 1px solid #cbd5e1; color: #334155; font-weight: 600; }
+.far-right { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; font-size: 12px; }
+.far-px, .far-lvl { font-family: var(--font-mono); color: #334155; }
+.focus-atlas-empty { margin: 4px 0; font-size: 12.5px; color: #64748b; }

@@ -212,19 +212,22 @@ export function renderMacroKlineChart(klineData, levels, panel) {
 
     chartInst.clear();
 
+    const activeLayers = panel.layers || { levels: true, boll: true, bbi: true };
+    if (!panel.layers) panel.layers = activeLayers;
+    const activeSub = panel.subchart || "MACD";
+    if (!panel.subchart) panel.subchart = activeSub;
+
     const dates = klineData.map(item => item.date);
     const kValues = klineData.map(item => [item.open, item.close, item.low, item.high]);
     const ma5 = klineData.map(item => item.ma5);
     const ma20 = klineData.map(item => item.ma20);
     const ma60 = klineData.map(item => item.ma60);
+    const bbiLine = klineData.map(item => item.bbi);
     const bollUpper = klineData.map(item => item.boll_upper);
     const bollLower = klineData.map(item => item.boll_lower);
-    const dif = klineData.map(item => item.macd_dif);
-    const dea = klineData.map(item => item.macd_dea);
-    const hist = klineData.map(item => item.macd_hist);
 
     const markLines = [];
-    if (levels && levels.supports) {
+    if (activeLayers.levels && levels && levels.supports) {
         levels.supports.forEach(s => {
             markLines.push({
                 yAxis: s.center_price,
@@ -240,7 +243,7 @@ export function renderMacroKlineChart(klineData, levels, panel) {
             });
         });
     }
-    if (levels && levels.resistances) {
+    if (activeLayers.levels && levels && levels.resistances) {
         levels.resistances.forEach(r => {
             markLines.push({
                 yAxis: r.center_price,
@@ -255,6 +258,120 @@ export function renderMacroKlineChart(klineData, levels, panel) {
                 }
             });
         });
+    }
+
+    let subSeries = [];
+    if (activeSub === "VOL") {
+        const vols = klineData.map((item, idx) => {
+            const isUp = item.close >= item.open;
+            return {
+                value: item.volume || 0,
+                itemStyle: { color: isUp ? "rgba(225, 29, 72, 0.8)" : "rgba(5, 150, 105, 0.8)" },
+            };
+        });
+        const volMa5 = klineData.map((_, idx) => {
+            if (idx < 4) return null;
+            let sum = 0;
+            for (let j = idx - 4; j <= idx; j++) sum += (klineData[j].volume || 0);
+            return Math.round(sum / 5);
+        });
+        subSeries = [
+            { name: "成交量", type: "bar", xAxisIndex: 1, yAxisIndex: 1, data: vols },
+            { name: "VOL5", type: "line", xAxisIndex: 1, yAxisIndex: 1, data: volMa5, showSymbol: false, lineStyle: { color: "#d97706", width: 1.2 } },
+        ];
+    } else if (activeSub === "SKDJ") {
+        subSeries = [
+            { name: "SKDJ·K", type: "line", xAxisIndex: 1, yAxisIndex: 1, data: klineData.map(k => k.skdj_k), showSymbol: false, lineStyle: { color: "#0284c7", width: 1.5 } },
+            { name: "SKDJ·D", type: "line", xAxisIndex: 1, yAxisIndex: 1, data: klineData.map(k => k.skdj_d), showSymbol: false, lineStyle: { color: "#d97706", width: 1.2 } },
+        ];
+    } else if (activeSub === "KDJ") {
+        subSeries = [
+            { name: "K", type: "line", xAxisIndex: 1, yAxisIndex: 1, data: klineData.map(k => k.kdj_k), showSymbol: false, lineStyle: { color: "#0284c7", width: 1.2 } },
+            { name: "D", type: "line", xAxisIndex: 1, yAxisIndex: 1, data: klineData.map(k => k.kdj_d), showSymbol: false, lineStyle: { color: "#d97706", width: 1.2 } },
+            { name: "J", type: "line", xAxisIndex: 1, yAxisIndex: 1, data: klineData.map(k => k.kdj_j), showSymbol: false, lineStyle: { color: "#e11d48", width: 1.5 } },
+        ];
+    } else if (activeSub === "DMI") {
+        subSeries = [
+            { name: "+DI", type: "line", xAxisIndex: 1, yAxisIndex: 1, data: klineData.map(k => k.dmi_pdi), showSymbol: false, lineStyle: { color: "#e11d48", width: 1.2 } },
+            { name: "-DI", type: "line", xAxisIndex: 1, yAxisIndex: 1, data: klineData.map(k => k.dmi_mdi), showSymbol: false, lineStyle: { color: "#059669", width: 1.2 } },
+            {
+                name: "ADX", type: "line", xAxisIndex: 1, yAxisIndex: 1, data: klineData.map(k => k.dmi_adx), showSymbol: false,
+                lineStyle: { color: "#f59e0b", width: 1.8 },
+                markLine: {
+                    symbol: ["none", "none"], silent: true, label: { show: false },
+                    lineStyle: { color: "rgba(217, 119, 6, 0.45)", type: "dashed", width: 1 },
+                    data: [{ yAxis: 25 }],
+                },
+            },
+            { name: "ADXR", type: "line", xAxisIndex: 1, yAxisIndex: 1, data: klineData.map(k => k.dmi_adxr), showSymbol: false, lineStyle: { color: "rgba(217, 119, 6, 0.65)", width: 1, type: "dashed" } },
+        ];
+    } else if (activeSub === "MFI") {
+        subSeries = [
+            {
+                name: "MFI", type: "line", xAxisIndex: 1, yAxisIndex: 1, data: klineData.map(k => k.mfi), showSymbol: false,
+                lineStyle: { color: "#7c3aed", width: 1.5 },
+                markLine: {
+                    symbol: ["none", "none"], silent: true, label: { show: false },
+                    lineStyle: { color: "rgba(124, 58, 237, 0.35)", type: "dashed", width: 1 },
+                    data: [{ yAxis: 80 }, { yAxis: 20 }],
+                },
+            },
+        ];
+    } else if (activeSub === "OBV") {
+        subSeries = [
+            {
+                name: "OBV", type: "line", xAxisIndex: 1, yAxisIndex: 1, data: klineData.map(k => k.obv), showSymbol: false,
+                lineStyle: { color: "#0ea5e9", width: 1.5 }, areaStyle: { color: "rgba(14, 165, 233, 0.08)" },
+            },
+        ];
+    } else {
+        const dif = klineData.map(item => item.macd_dif);
+        const dea = klineData.map(item => item.macd_dea);
+        const hist = klineData.map(item => item.macd_hist);
+        subSeries = [
+            {
+                name: "MACD柱",
+                type: "bar",
+                xAxisIndex: 1,
+                yAxisIndex: 1,
+                data: hist.map(val => ({
+                    value: val,
+                    itemStyle: { color: val >= 0 ? "#e11d48" : "#059669" }
+                }))
+            },
+            { name: "DIF", type: "line", xAxisIndex: 1, yAxisIndex: 1, data: dif, showSymbol: false, lineStyle: { color: "#0284c7", width: 1.2 } },
+            { name: "DEA", type: "line", xAxisIndex: 1, yAxisIndex: 1, data: dea, showSymbol: false, lineStyle: { color: "#d97706", width: 1.2 } }
+        ];
+    }
+
+    const mainSeries = [
+        {
+            name: panel.seriesName,
+            type: "candlestick",
+            data: kValues,
+            itemStyle: {
+                color: "#e11d48",
+                color0: "#059669",
+                borderColor: "#e11d48",
+                borderColor0: "#059669"
+            },
+            markLine: markLines.length > 0 ? {
+                symbol: ["none", "none"],
+                data: markLines
+            } : undefined
+        },
+        { name: "MA5", type: "line", data: ma5, smooth: true, showSymbol: false, lineStyle: { color: "#2563eb", width: 1.5 } },
+        { name: "MA20", type: "line", data: ma20, smooth: true, showSymbol: false, lineStyle: { color: "#d97706", width: 1.5 } },
+        { name: "MA60", type: "line", data: ma60, smooth: true, showSymbol: false, lineStyle: { color: "#7c3aed", width: 1.5 } },
+    ];
+    if (activeLayers.bbi) {
+        mainSeries.push({ name: "BBI", type: "line", data: bbiLine, smooth: true, showSymbol: false, lineStyle: { color: "#c026d3", width: 1.8 } });
+    }
+    if (activeLayers.boll) {
+        mainSeries.push(
+            { name: "布林上轨", type: "line", data: bollUpper, smooth: true, showSymbol: false, lineStyle: { color: "rgba(100, 116, 139, 0.5)", width: 1.2, type: "dashed" } },
+            { name: "布林下轨", type: "line", data: bollLower, smooth: true, showSymbol: false, lineStyle: { color: "rgba(100, 116, 139, 0.5)", width: 1.2, type: "dashed" } }
+        );
     }
 
     const option = {
@@ -362,40 +479,7 @@ export function renderMacroKlineChart(klineData, levels, panel) {
         dataZoom: [
             { type: "inside", xAxisIndex: [0, 1], start: 20, end: 100 }
         ],
-        series: [
-            {
-                name: panel.seriesName,
-                type: "candlestick",
-                data: kValues,
-                itemStyle: {
-                    color: "#e11d48",
-                    color0: "#059669",
-                    borderColor: "#e11d48",
-                    borderColor0: "#059669"
-                },
-                markLine: markLines.length > 0 ? {
-                    symbol: ["none", "none"],
-                    data: markLines
-                } : undefined
-            },
-            { name: "MA5", type: "line", data: ma5, smooth: true, showSymbol: false, lineStyle: { color: "#2563eb", width: 1.5 } },
-            { name: "MA20", type: "line", data: ma20, smooth: true, showSymbol: false, lineStyle: { color: "#d97706", width: 1.5 } },
-            { name: "MA60", type: "line", data: ma60, smooth: true, showSymbol: false, lineStyle: { color: "#7c3aed", width: 1.5 } },
-            { name: "布林上轨", type: "line", data: bollUpper, smooth: true, showSymbol: false, lineStyle: { color: "rgba(100, 116, 139, 0.5)", width: 1.2, type: "dashed" } },
-            { name: "布林下轨", type: "line", data: bollLower, smooth: true, showSymbol: false, lineStyle: { color: "rgba(100, 116, 139, 0.5)", width: 1.2, type: "dashed" } },
-            {
-                name: "MACD柱",
-                type: "bar",
-                xAxisIndex: 1,
-                yAxisIndex: 1,
-                data: hist.map(val => ({
-                    value: val,
-                    itemStyle: { color: val >= 0 ? "#e11d48" : "#059669" }
-                }))
-            },
-            { name: "DIF", type: "line", xAxisIndex: 1, yAxisIndex: 1, data: dif, showSymbol: false, lineStyle: { color: "#0284c7", width: 1.2 } },
-            { name: "DEA", type: "line", xAxisIndex: 1, yAxisIndex: 1, data: dea, showSymbol: false, lineStyle: { color: "#d97706", width: 1.2 } }
-        ]
+        series: [...mainSeries, ...subSeries]
     };
 
     chartInst.setOption(option, true);
@@ -419,6 +503,40 @@ export function bindMacroCapsules(panel, containerSel, onSelect) {
 
 export function bindMacroScaleButtons(panel, toolbarSel) {
     const btnSel = `${toolbarSel} .m-btn`;
+    const chartBox = document.getElementById(panel.ids?.chartDom)?.closest?.(".macro-chart-box")
+        || document.querySelector(toolbarSel)?.closest?.(".macro-chart-box");
+
+    const redrawCurrentScale = () => {
+        if (!panel.data) return;
+        const kData = panel.data.all_kline_data?.[panel.scale] || panel.data.kline_data;
+        if (kData && kData.length > 0) {
+            renderMacroKlineChart(kData, panel.data.clustered_levels, panel);
+        }
+    };
+
+    if (chartBox) {
+        panel.layers = panel.layers || { levels: true, boll: true, bbi: true };
+        panel.subchart = panel.subchart || "MACD";
+        chartBox.querySelectorAll(".m-layer-group input[data-mlayer]").forEach(chk => {
+            chk.addEventListener("change", (e) => {
+                const key = e.target.dataset.mlayer;
+                if (!key) return;
+                panel.layers[key] = !!e.target.checked;
+                redrawCurrentScale();
+            });
+        });
+        chartBox.querySelectorAll(".m-subchart-btns .m-sub-btn").forEach(subBtn => {
+            subBtn.addEventListener("click", (e) => {
+                const target = e.target.closest(".m-sub-btn");
+                if (!target) return;
+                chartBox.querySelectorAll(".m-subchart-btns .m-sub-btn").forEach(b => b.classList.remove("active"));
+                target.classList.add("active");
+                panel.subchart = target.dataset.msub || "MACD";
+                redrawCurrentScale();
+            });
+        });
+    }
+
     document.querySelectorAll(btnSel).forEach(btn => {
         btn.addEventListener("click", async (e) => {
             const targetBtn = e.target.closest(".m-btn");

@@ -189,8 +189,8 @@ async function main() {
     assert.ok(allCss.includes("@media (max-width: 768px)"));
 
     const shellHtml = fs.readFileSync(path.join(__dirname, "index.html"), "utf8");
-    assert.ok(shellHtml.includes('/static/styles/main.css?v=4.3.0'));
-    assert.ok(shellHtml.includes('type="module" src="/static/main.js?v=4.3.0"'));
+    assert.ok(shellHtml.includes('/static/styles/main.css?v=4.4.0'));
+    assert.ok(shellHtml.includes('type="module" src="/static/main.js?v=4.4.0"'));
     assert.ok(shellHtml.includes('id="tabAtlasView"'));
     assert.ok(shellHtml.includes('id="globalDateBar"'));
     assert.ok(shellHtml.includes('id="globalDateBtn"'));
@@ -928,11 +928,86 @@ async function main() {
     assert.match(element("atlasTopologyChart").innerHTML, /暂无命中的中大盘个股/);
     assert.match(element("atlasCardsGrid").innerHTML, /暂无命中该图谱的标的/);
 
+    // -----------------------------------------------------------------------
+    // 13. v4.4.0 闭环进化（大盘/美股BBI与7副图、个股图谱叠加、明日重点摘要、自选抽屉、双口径体检）
+    // -----------------------------------------------------------------------
+    assert.ok(allMarkup.includes('id="globalWatchlistBtn"'));
+    assert.ok(allMarkup.includes('id="globalWatchlistBadge"'));
+    assert.ok(allMarkup.includes('class="macro-indicator-bar"'));
+    assert.ok(allMarkup.includes('data-mlayer="bbi"'));
+    for (const sub of ["MACD", "VOL", "SKDJ", "KDJ", "DMI", "MFI", "OBV"]) {
+        assert.ok(allMarkup.includes(`data-msub="${sub}"`), `missing macro subchart ${sub}`);
+    }
+    assert.ok(allMarkup.includes('id="stockAtlasBadge"'));
+    assert.ok(allMarkup.includes('id="stockWatchlistBtn"'));
+    assert.ok(allMarkup.includes('id="layerAtlas"'));
+    assert.ok(allMarkup.includes('id="atlasBtToggleBtn"'));
+    assert.ok(allMarkup.includes('id="atlasBtDetailBody"'));
+    assert.ok(allMarkup.includes('id="atlasBtRegimeTabs"'));
+
+    stockMod.renderStockSummary({
+        code: "600584", name: "长电科技", industry: "半导体", price: 62.32, change_pct: 4.5,
+        turnover: 5.2, chips: { profit_ratio: 91, concentration_90: 8.5 },
+        prediction: { weekly_trend_text: "多头排列" },
+        atlas_context: {
+            in_picks: true, in_watchlist: true, primary_pattern: "2-2", primary_label: "🚀 2-2 双阳接力",
+            zone_label: "🚀 强势延续加速", dip_zone: [56.4, 57.5], defense_price: 54.0,
+        },
+    });
+    assert.match(element("stockAtlasBadge").textContent, /2-2 双阳接力/);
+    assert.equal(element("layerAtlasWrap").style.display, "inline-flex");
+
+    mainMod.switchWorkspace("focus", { fromHash: true });
+    reportFocusMod.renderFocusReport({
+        base_date: "2026-12-02", focus_date: "2026-12-03", focus_word: "明日", focus_weekday: "周四", today_weekday: "周三",
+        global: { tone: { label: "偏暖", lines: [] }, news: [] },
+        a_share: { state: { label: "震荡偏强", tone: "up" }, summary: [], policy: [] },
+        sectors: [], hot_themes: [], watch: [], risk: [],
+        atlas_summary: {
+            available: true, stage_label: "🟢 回调反弹第 1 天", watchlist_total: 12, broken_count: 1,
+            sectors: [{ name: "半导体", pct: 3.2 }],
+            watchlist_top: [{
+                code: "600584", name: "长电科技", primary_pattern: "2-2", primary_label: "🚀 2-2 双阳接力",
+                zone_label: "🎯 正处分歧低吸区", price: 57.2, pct: -0.5, dip_zone: [56.4, 57.5], defense_price: 54.0,
+            }],
+        },
+    });
+    assert.match(element("focusSections").innerHTML, /focusAtlasSection/);
+    assert.match(element("focusSections").innerHTML, /长电科技/);
+    assert.doesNotMatch(element("focusSections").innerHTML, /undefined|NaN|高胜率|多头期望/);
+
+    atlasMod.renderAtlasPage({
+        mode: "live", target_date: "2026-12-02",
+        market_context: { window_label: "🟢 回调反弹第 1 天", indices: [] },
+        summary: { total: 0, strict_pattern_count: 0, pattern_counts: {} },
+        graph: { categories: [], nodes: [], links: [] },
+        candidates: [],
+        backtest: {
+            available: true, sample_from: "2020-01-01", sample_to: "2026-12-02", trigger_days: 40, cost_pct: 0.25,
+            dual_comparison: {
+                all: {
+                    "2-2": {
+                        pattern: "2-2", label: "🚀 2-2 双阳接力",
+                        chase_next_open: { status: "ok", n: 120, ret_3d_median: 1.2, ret_5d_median: 2.1, ret_10d_median: 3.4, pos_rate_5d_pct: 58.0, max_dd_5d_median: -3.2, stop_trigger_rate_pct: 18.5 },
+                        dip_3d_entry: { status: "ok", n: 85, attempts: 120, fill_rate_pct: 70.8, ret_3d_median: 1.8, ret_5d_median: 2.9, ret_10d_median: 4.1, pos_rate_5d_pct: 63.5, max_dd_5d_median: -2.1, stop_trigger_rate_pct: 12.0 },
+                    },
+                    "1-1": { pattern: "1-1", label: "🔥 1-1 破冰首阳", chase_next_open: { status: "insufficient_data", n: 2 }, dip_3d_entry: { status: "insufficient_data", n: 1 } },
+                },
+            },
+            caveats: ["客观统计披露"],
+        },
+    });
+    assert.match(element("atlasBtTableWrap").innerHTML, /起爆次日开盘直追/);
+    assert.match(element("atlasBtTableWrap").innerHTML, /3日内回踩分歧低吸区介入/);
+    assert.match(element("atlasBtTableWrap").innerHTML, /70\.8%/);
+    assert.doesNotMatch(element("atlasBtTableWrap").innerHTML, /undefined|NaN|高胜率|多头期望/);
+
     console.log("PASS: ESM architecture, hash router, active-tab poller, modular CSS, score/ICE/factor/screener/news/intraday/journal/guide/resonance/rebound-picks/volume-pulse/atlas display regressions");
+    process.exit(0);
 }
 
 main().catch((error) => {
     console.error(error);
-    process.exitCode = 1;
+    process.exit(1);
 });
 

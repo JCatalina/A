@@ -23,6 +23,7 @@ from resonance_engine import ResonanceEngine
 from scanner_engine import ScannerEngine
 from us_index_engine import USIndexEngine
 from volume_pulse_engine import VolumePulseEngine
+from watchlist_engine import WatchlistEngine
 
 logger = logging.getLogger("A-Stock-Quant-Server")
 
@@ -60,6 +61,7 @@ class ServiceContainer:
             rebound_picks_engine=self.rebound_picks_engine,
             data_fetcher=self.data_fetcher,
         )
+        self.watchlist_engine = WatchlistEngine()
 
 
 services = ServiceContainer()
@@ -73,8 +75,16 @@ def _safe_run(name: str, fn: Callable[[], None]) -> None:
         logger.warning("%s prewarm failed: %s", name, e)
 
 
-def start_prewarm_threads(container: ServiceContainer = services) -> None:
-    """并发启动全部非阻塞后台预热线程"""
+def start_prewarm_threads(
+    container: ServiceContainer = services,
+    stagger_delays: Tuple[float, float, float] = (0.0, 6.0, 15.0),
+) -> None:
+    """
+    分级错峰启动非阻塞后台预热线程，避免启动瞬间 14 路并发打爆腾讯/东财数据源：
+    - Tier 1 (0s): 核心指数、风格、新闻、演示池
+    - Tier 2 (+6s): 美股指数、盘中情绪、量价脉搏、六指数共振
+    - Tier 3 (+15s 逐项错峰): 冰点校准、复盘日报、台账、反抽选股、图谱选股、因子面板
+    """
     def _warm_factor() -> None:
         if container.factor_engine.panel_is_fresh():
             return
@@ -84,27 +94,54 @@ def start_prewarm_threads(container: ServiceContainer = services) -> None:
         container.market_report.build_review()
         container.market_report.build_focus()
 
-    jobs: List[Tuple[str, Callable[[], None]]] = [
+    tier1: List[Tuple[str, Callable[[], None]]] = [
         ("demo-prewarm", container.scanner_engine.ensure_demo_results),
-        ("ice-prewarm", container.ice_engine.warm_all),
         ("index-prewarm", container.index_engine.warm_all),
-        ("us-index-prewarm", container.us_index_engine.warm_all),
-        ("factor-prewarm", _warm_factor),
-        ("news-prewarm", lambda: container.news_engine.refresh(force=True)),
-        ("report-prewarm", _warm_report),
-        ("intraday-prewarm", container.intraday_engine.build_intraday),
-        ("journal-prewarm", container.prediction_journal.sync_and_verify_all),
-        ("resonance-prewarm", container.resonance_engine.build),
-        ("rebound-picks-prewarm", container.rebound_picks_engine.build),
-        ("volume-pulse-prewarm", container.volume_pulse_engine.build),
         ("global-style-prewarm", container.global_style_engine.get_snapshot),
-        ("atlas-prewarm", container.atlas_picker_engine.build),
+        ("news-prewarm", lambda: container.news_engine.refresh(force=True)),
     ]
-    for name, fn in jobs:
-        threading.Thread(
-            target=_safe_run,
-            args=(name, fn),
-            daemon=True,
-            name=name,
-        ).start()
+    tier2: List[Tuple[str, Callable[[], None]]] = [
+        ("us-index-prewarm", container.us_index_engine.warm_all),
+        ("intraday-prewarm", container.intraday_engine.build_intraday),
+        ("volume-pulse-prewarm", container.volume_pulse_engine.build),
+        ("resonance-prewarm", container.resonance_engine.build),
+    ]
+    tier3: List[Tuple[str, Callable[[], None]]] = [
+        ("ice-prewarm", container.ice_engine.warm_all),
+        ("report-prewarm", _warm_report),
+        ("journal-prewarm", container.prediction_journal.sync_and_verify_all),
+        ("rebound-picks-prewarm", container.rebound_picks_engine.build),
+        ("atlas-prewarm", container.atlas_picker_engine.build),
+        ("factor-prewarm", _warm_factor),
+    ]
+
+    d1, d2, d3 = stagger_delays
+    t2_wait = max(0.0, float(d2) - float(d1))
+    t3_wait = max(0.0, float(d3) - float(d2))
+
+    def _spawn_group(jobs: List[Tuple[str, Callable[[], None]]], gap: float = 0.0) -> None:
+        for idx, (name, fn) in enumerate(jobs):
+            if gap > 0 and idx > 0:
+                import time as _t
+                _t.sleep(gap)
+            threading.Thread(
+                target=_safe_run,
+                args=(name, fn),
+                daemon=True,
+                name=name,
+            ).start()
+
+    def _orchestrate() -> None:
+        import time as _t
+        if d1 > 0:
+            _t.sleep(d1)
+        _spawn_group(tier1)
+        if t2_wait > 0:
+            _t.sleep(t2_wait)
+        _spawn_group(tier2)
+        if t3_wait > 0:
+            _t.sleep(t3_wait)
+        _spawn_group(tier3, gap=1.5 if d3 > 0 else 0.0)
+
+    threading.Thread(target=_orchestrate, daemon=True, name="prewarm-orchestrator").start()
 

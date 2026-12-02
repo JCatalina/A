@@ -21,7 +21,7 @@
     <noscript>
         <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
     </noscript>
-    <link rel="stylesheet" href="/static/styles/main.css?v=4.3.0">
+    <link rel="stylesheet" href="/static/styles/main.css?v=4.4.0">
 </head>
 
 <body>
@@ -64,6 +64,11 @@
                         <button class="search-btn" id="searchBtn">🔍 检索</button>
                         <div class="search-dropdown" id="searchDropdown"></div>
                     </div>
+                    <!-- 个人自选盯盘抽屉入口 -->
+                    <button type="button" class="wl-hdr-btn" id="globalWatchlistBtn" title="打开个人自选盯盘池与触线预警">
+                        ⭐ 自选
+                        <span class="wl-hdr-badge" id="globalWatchlistBadge" style="display: none;">0</span>
+                    </button>
                     <!-- 盘后全市场扫描按钮 -->
                     <button class="scan-action-btn" id="runScanBtn">
                         <span class="scan-pulse"></span>
@@ -135,7 +140,7 @@
     </div>
 
     <!-- 前端模块化入口 (Native ES Modules, 零构建工具) -->
-    <script type="module" src="/static/main.js?v=4.3.0"></script>
+    <script type="module" src="/static/main.js?v=4.4.0"></script>
 </body>
 
 </html>

@@ -41,43 +41,48 @@ class ArchitectureContractTests(unittest.TestCase):
             for m in ops.keys():
                 route_map.setdefault(path, set()).add(m.upper())
 
-        expected = {
-            "/": "GET",
-            "/api/index/analysis": "GET",
-            "/api/index/ice": "GET",
-            "/api/index/resonance": "GET",
-            "/api/index/rebound-picks": "GET",
-            "/api/index/volume-pulse": "GET",
-            "/api/us/index/analysis": "GET",
-            "/api/us/market/indices": "GET",
-            "/api/market/indices": "GET",
-            "/api/market/global-style": "GET",
-            "/api/atlas/picks": "GET",
-            "/api/stock/list": "GET",
-            "/api/stock/analysis": "GET",
-            "/api/screener/run": "POST",
-            "/api/screener/status": "GET",
-            "/api/screener/results": "GET",
-            "/api/factor/latest": "GET",
-            "/api/eval/latest": "GET",
-            "/api/news/feed": "GET",
-            "/api/news/digest": "GET",
-            "/api/news/refresh": "POST",
-            "/api/news/item/{news_id}": "GET",
-            "/api/news/item/{news_id}/reinterpret": "POST",
-            "/api/report/review": "GET",
-            "/api/report/focus": "GET",
-            "/api/report/dates": "GET",
-            "/api/market/trading-dates": "GET",
-            "/api/report/archive-snapshot": "POST",
-            "/api/intraday/sentiment": "GET",
-            "/api/intraday/archive": "POST",
-            "/api/prediction/journal": "GET",
-            "/api/prediction/generate": "POST",
-            "/api/prediction/verify": "POST",
-        }
-        self.assertEqual(len(expected), 33)
-        for path, method in expected.items():
+        expected = [
+            ("/", "GET"),
+            ("/api/index/analysis", "GET"),
+            ("/api/index/ice", "GET"),
+            ("/api/index/resonance", "GET"),
+            ("/api/index/rebound-picks", "GET"),
+            ("/api/index/volume-pulse", "GET"),
+            ("/api/us/index/analysis", "GET"),
+            ("/api/us/market/indices", "GET"),
+            ("/api/market/indices", "GET"),
+            ("/api/market/global-style", "GET"),
+            ("/api/atlas/picks", "GET"),
+            ("/api/atlas/backtest", "GET"),
+            ("/api/stock/list", "GET"),
+            ("/api/stock/analysis", "GET"),
+            ("/api/screener/run", "POST"),
+            ("/api/screener/status", "GET"),
+            ("/api/screener/results", "GET"),
+            ("/api/factor/latest", "GET"),
+            ("/api/eval/latest", "GET"),
+            ("/api/news/feed", "GET"),
+            ("/api/news/digest", "GET"),
+            ("/api/news/refresh", "POST"),
+            ("/api/news/item/{news_id}", "GET"),
+            ("/api/news/item/{news_id}/reinterpret", "POST"),
+            ("/api/report/review", "GET"),
+            ("/api/report/focus", "GET"),
+            ("/api/report/dates", "GET"),
+            ("/api/market/trading-dates", "GET"),
+            ("/api/report/archive-snapshot", "POST"),
+            ("/api/intraday/sentiment", "GET"),
+            ("/api/intraday/archive", "POST"),
+            ("/api/prediction/journal", "GET"),
+            ("/api/prediction/generate", "POST"),
+            ("/api/prediction/verify", "POST"),
+            ("/api/watchlist", "GET"),
+            ("/api/watchlist", "POST"),
+            ("/api/watchlist/{code}", "PATCH"),
+            ("/api/watchlist/{code}", "DELETE"),
+        ]
+        self.assertEqual(len(expected), 38)
+        for path, method in expected:
             self.assertIn(path, route_map, f"Missing route: {path}")
             self.assertIn(method, route_map[path], f"Method {method} missing on {path}")
 
@@ -303,6 +308,61 @@ class ArchitectureContractTests(unittest.TestCase):
         stale_snap = eng.get_snapshot(force=True)
         self.assertTrue(stale_snap["stale"])
         self.assertEqual(len(stale_snap["defense_indices"]), 4)
+
+    def test_host_rate_limiter_and_staggered_prewarm_and_scheduler_grace(self):
+        from core.http_client import HostRateLimiter
+        from core.runtime import start_prewarm_threads
+        from scheduler import RefreshScheduler
+        from datetime import datetime
+
+        limiter = HostRateLimiter()
+        b1, c1, g1 = limiter._bucket_and_rule("https://web.ifzq.gtimg.cn/appstock/app/fqkline/get")
+        b2, c2, g2 = limiter._bucket_and_rule("https://push2his.eastmoney.com/api/qt/stock/kline/get")
+        self.assertEqual(b1, "gtimg.cn")
+        self.assertEqual(c1, 4)
+        self.assertGreater(g1, 0)
+        self.assertEqual(b2, "eastmoney.com")
+        self.assertEqual(c2, 3)
+        with limiter.acquire("https://qt.gtimg.cn/q=sh000001"):
+            pass
+
+        called = []
+        ev = threading.Event()
+
+        def _rec(name):
+            called.append(name)
+            if len(called) >= 13:
+                ev.set()
+
+        fake_container = MagicMock()
+        fake_container.factor_engine.panel_is_fresh.return_value = True
+        fake_container.scanner_engine.ensure_demo_results.side_effect = lambda: _rec("demo")
+        fake_container.index_engine.warm_all.side_effect = lambda: _rec("idx")
+        fake_container.global_style_engine.get_snapshot.side_effect = lambda: _rec("style")
+        fake_container.news_engine.refresh.side_effect = lambda force=True: _rec("news")
+        fake_container.us_index_engine.warm_all.side_effect = lambda: _rec("us")
+        fake_container.intraday_engine.build_intraday.side_effect = lambda: _rec("intra")
+        fake_container.volume_pulse_engine.build.side_effect = lambda: _rec("pulse")
+        fake_container.resonance_engine.build.side_effect = lambda: _rec("res")
+        fake_container.ice_engine.warm_all.side_effect = lambda: _rec("ice")
+        fake_container.market_report.build_review.side_effect = lambda: _rec("rev")
+        fake_container.market_report.build_focus.side_effect = lambda: _rec("foc")
+        fake_container.prediction_journal.sync_and_verify_all.side_effect = lambda: _rec("jrn")
+        fake_container.rebound_picks_engine.build.side_effect = lambda: _rec("reb")
+        fake_container.atlas_picker_engine.build.side_effect = lambda: _rec("atl")
+
+        start_prewarm_threads(fake_container, stagger_delays=(0.0, 0.0, 0.0))
+        self.assertTrue(ev.wait(timeout=3.0))
+
+        sched = RefreshScheduler(
+            MagicMock(), MagicMock(), MagicMock(), MagicMock(),
+            startup_grace_seconds=999.0,
+        )
+        sched._launch_auto_scan = MagicMock()
+        sched._tick(now=None)
+        sched._launch_auto_scan.assert_not_called()
+        sched._tick(now=datetime(2026, 12, 2, 15, 10))
+        sched._launch_auto_scan.assert_called_once()
 
 
 if __name__ == "__main__":

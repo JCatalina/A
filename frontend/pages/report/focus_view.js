@@ -2,8 +2,9 @@
  * 明日重点关注晨报工作区
  */
 import { escapeHtml, rptPct } from "../../core/format.js";
-import { store } from "../../core/store.js";
+import { store, navigateTo, navigateToStock } from "../../core/store.js";
 import { registerWorkspace } from "../../core/poller.js";
+import { toggleWatchlistStock, isInWatchlist, onWatchlistChange } from "../../core/watchlist.js";
 import { focusTemplate } from "./focus_template.js";
 import { loadPredictionJournal, bindJournalEvents } from "./journal_view.js";
 
@@ -128,6 +129,58 @@ export function renderFocusReport(d) {
         <ul class="focus-watch">${(d.watch || []).map(w => `<li>${escapeHtml(w)}</li>`).join("")}</ul>
         <h3 class="focus-sub">风险提示</h3>
         <ul class="focus-risk">${(d.risk || []).map(w => `<li>${escapeHtml(w)}</li>`).join("")}</ul>
+      </section>
+
+      ${renderFocusAtlasSection(d.atlas_summary)}`;
+}
+
+function renderFocusAtlasSection(summary) {
+    if (!summary || !summary.available) {
+        return `
+      <section class="focus-block focus-atlas-block" id="focusAtlasSection">
+        <div class="focus-atlas-head">
+          <h2>五、🧭 图谱主攻方向与分歧低吸监控摘要</h2>
+          <button type="button" class="focus-atlas-goto" id="focusGotoAtlasBtn">打开完整图谱选股 →</button>
+        </div>
+        <p class="focus-atlas-empty">图谱引擎后台预热中，可点击右侧按钮进入「🧭 图谱选股」查看实时与历史监控池。</p>
+      </section>`;
+    }
+    const sectors = summary.sectors || [];
+    const wl = summary.watchlist_top || [];
+    return `
+      <section class="focus-block focus-atlas-block" id="focusAtlasSection">
+        <div class="focus-atlas-head">
+          <div>
+            <h2>五、🧭 图谱主攻方向与分歧低吸监控摘要</h2>
+            <span class="focus-atlas-sub">${escapeHtml(summary.stage_label || "")} · 监控池 ${summary.watchlist_total || 0} 只（已剔除破防守 ${summary.broken_count || 0} 只）</span>
+          </div>
+          <button type="button" class="focus-atlas-goto" id="focusGotoAtlasBtn">打开完整图谱选股 →</button>
+        </div>
+        ${sectors.length ? `<div class="focus-atlas-sectors">
+          ${sectors.map(s => `<span class="theme-chip">🔥 ${escapeHtml(s.name)} <b>${s.pct != null ? `${s.pct >= 0 ? "+" : ""}${Number(s.pct).toFixed(2)}%` : "--"}</b></span>`).join("")}
+        </div>` : ""}
+        ${wl.length ? `<div class="focus-atlas-list">
+          ${wl.map(w => {
+              const saved = isInWatchlist(w.code);
+              const dipStr = Array.isArray(w.dip_zone) && w.dip_zone.length === 2
+                  ? `${Number(w.dip_zone[0]).toFixed(2)}~${Number(w.dip_zone[1]).toFixed(2)}`
+                  : "--";
+              return `
+                <div class="focus-atlas-row">
+                  <div class="far-left" data-fa-jump="${escapeHtml(w.code)}">
+                    <strong>${escapeHtml(w.name || w.code)}</strong>
+                    <span class="far-code">${escapeHtml(w.code)}</span>
+                    <span class="far-pat">${escapeHtml(w.primary_label || w.primary_pattern || "")}</span>
+                    <span class="far-zone">${escapeHtml(w.zone_label || "")}</span>
+                  </div>
+                  <div class="far-right">
+                    <span class="far-px">${w.price != null ? Number(w.price).toFixed(2) : "--"} (${rptPct(w.pct)})</span>
+                    <span class="far-lvl">低吸 ${escapeHtml(dipStr)} · 防守 ${w.defense_price != null ? Number(w.defense_price).toFixed(2) : "--"}</span>
+                    <button type="button" class="wl-star-btn ${saved ? "active" : ""}" data-fa-star="${escapeHtml(w.code)}">${saved ? "★ 已自选" : "⭐ 收藏"}</button>
+                  </div>
+                </div>`;
+          }).join("")}
+        </div>` : `<p class="focus-atlas-empty">当前暂无处于监控窗口的起爆标的。</p>`}
       </section>`;
 }
 
@@ -143,6 +196,36 @@ export function mount(rootEl) {
         const btn = e.currentTarget;
         btn.classList.add("is-loading");
         try { await loadFocusReport(true); } finally { btn.classList.remove("is-loading"); }
+    });
+    document.getElementById("focusSections")?.addEventListener("click", async (e) => {
+        if (e.target.closest?.("#focusGotoAtlasBtn")) {
+            navigateTo("atlas");
+            return;
+        }
+        const jumpEl = e.target.closest?.("[data-fa-jump]");
+        if (jumpEl) {
+            navigateToStock(jumpEl.dataset.faJump);
+            return;
+        }
+        const starEl = e.target.closest?.("[data-fa-star]");
+        if (starEl) {
+            const code = starEl.dataset.faStar;
+            const list = focusReportData?.atlas_summary?.watchlist_top || [];
+            const item = list.find(x => x.code === code) || { code };
+            await toggleWatchlistStock({
+                code: item.code,
+                name: item.name || item.code,
+                group: "图谱低吸",
+                dip_zone: item.dip_zone || null,
+                defense_price: item.defense_price ?? null,
+                pattern: item.primary_pattern || "",
+                trigger_date: item.trigger_date || "",
+            });
+            if (focusReportData) renderFocusReport(focusReportData);
+        }
+    });
+    onWatchlistChange(() => {
+        if (focusReportData && store.activeTab === "focus") renderFocusReport(focusReportData);
     });
     bindJournalEvents();
 
