@@ -52,6 +52,7 @@ class ArchitectureContractTests(unittest.TestCase):
             "/api/us/market/indices": "GET",
             "/api/market/indices": "GET",
             "/api/market/global-style": "GET",
+            "/api/atlas/picks": "GET",
             "/api/stock/list": "GET",
             "/api/stock/analysis": "GET",
             "/api/screener/run": "POST",
@@ -75,7 +76,7 @@ class ArchitectureContractTests(unittest.TestCase):
             "/api/prediction/generate": "POST",
             "/api/prediction/verify": "POST",
         }
-        self.assertEqual(len(expected), 32)
+        self.assertEqual(len(expected), 33)
         for path, method in expected.items():
             self.assertIn(path, route_map, f"Missing route: {path}")
             self.assertIn(method, route_map[path], f"Method {method} missing on {path}")

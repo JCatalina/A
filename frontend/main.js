@@ -13,6 +13,7 @@ import * as intradayPage from "./pages/intraday/index.js";
 import * as reviewPage from "./pages/report/review_view.js";
 import * as focusPage from "./pages/report/focus_view.js";
 import * as stockPage from "./pages/stock/index.js";
+import * as atlasPage from "./pages/atlas/index.js";
 import * as guidePage from "./pages/guide/index.js";
 
 export const WORKSPACE_REGISTRY = {
@@ -24,6 +25,7 @@ export const WORKSPACE_REGISTRY = {
     review: { tabId: "tabReviewView", wsId: "reviewWorkspace", display: "flex", mod: reviewPage },
     focus: { tabId: "tabFocusView", wsId: "focusWorkspace", display: "flex", mod: focusPage },
     stock: { tabId: "tabStockView", wsId: "stockWorkspace", display: "grid", mod: stockPage },
+    atlas: { tabId: "tabAtlasView", wsId: "atlasWorkspace", display: "flex", mod: atlasPage },
     guide: { tabId: "tabGuideView", wsId: "guideWorkspace", display: "flex", mod: guidePage },
 };
 
@@ -60,6 +62,7 @@ export function parseHashRoute(hashStr = "") {
     if (raw === "review") return attach("review");
     if (raw === "focus") return attach("focus");
     if (raw === "guide") return attach("guide");
+    if (raw === "atlas") return attach("atlas");
     if (raw === "stock") return attach("stock");
     if (raw.startsWith("stock/")) {
         const code = decodeURIComponent(raw.slice(6).trim());
@@ -96,7 +99,7 @@ export function updateReplayNotice() {
     if (REPLAY_SUPPORTED_TABS.has(store.activeTab)) {
         noticeText.textContent = `当前全局锁定历史交易日 ${d} 复盘模式，已暂停工作区自动轮询并隔离实时报价。`;
     } else {
-        noticeText.textContent = `当前处于历史回放日 ${d}（本视图维持最新视角）；切至「复盘日报 / 盘中情绪 / 明日重点 / 大盘 / MRDI / 个股」生效历史快照。`;
+        noticeText.textContent = `当前处于历史回放日 ${d}（本视图维持最新视角）；切至「复盘日报 / 盘中情绪 / 明日重点 / 大盘 / MRDI / 个股 / 图谱选股」生效历史快照。`;
     }
     notice.style.display = "flex";
 }

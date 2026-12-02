@@ -1,0 +1,1354 @@
+"""
+共振攻击图谱选股引擎 — 大盘转折共振 × 主攻板块 × 中大盘核心中军 1-1/2-2 图谱 × 五维技术指标 (v4.3.0)
+
+核心定位:
+1. 第一层 · 指数共振: 识别四大指数经历回调后的反弹第 1 天(破冰先手) / 第 2 天(双阳确认),
+   实时模式联动六指数小周期共振阶段; 历史模式按 target_date 严格点时间截断。
+2. 第二层 · 板块共振: 对接盘中主攻题材/行业 Top 6~8, 锚定大资金当前主打进攻方向。
+3. 第三层 · 中大盘辨识度漏斗: 默认流通市值 >= 100 亿 + 成交额 >= 8 亿(底层预过滤 50 亿 / 3 亿支持秒切),
+   叠加分时先手启动时间差(领涨先手/同步共振), 剔除 ST 与冷门小微盘。
+4. 第四层 · 攻击图谱 × 五维指标:
+   - 精确量化 1-1(破冰首阳)、2-2(双阳接力)、REVERSAL(强阳反包)、BREAKOUT(平台突破);
+   - 联合 BBI / SKDJ / DMI / OBV / MFI / MACD 过滤假阳骗线;
+   - 输出分歧低吸观察区间与结构防守线, 便于等分歧确认承接时跟进。
+5. 统计诚实性: 全部评分为 0~100 客观结构分(非未来涨跌概率), 附带基于 factor_panel.npz 的
+   点时间(Point-in-Time)历史统计对照表; 样本不足 < 5 时诚实返回 insufficient_data。
+"""
+from __future__ import annotations
+
+import logging
+import math
+import os
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, time as dtime
+from typing import Any, Dict, List, Optional, Tuple
+
+import numpy as np
+import pandas as pd
+import requests
+from requests.adapters import HTTPAdapter
+
+from indicator_engine import IndicatorEngine
+from rebound_picks_engine import (
+    _full_symbol,
+    _norm_code,
+    _parse_board_row,
+    detect_index_resonance_time,
+    detect_stock_launch_time,
+)
+
+logger = logging.getLogger(__name__)
+
+DEFAULT_PANEL_PATH = os.path.join(os.path.dirname(__file__), "cache", "factor_panel.npz")
+DEFAULT_MIN_FLOAT_YI = 100.0
+DEFAULT_MIN_AMOUNT_YI = 8.0
+PREFILTER_MIN_FLOAT_YI = 50.0
+PREFILTER_MIN_AMOUNT_YI = 3.0
+MAX_DEEP_FETCH_STOCKS = 40
+ROUND_TRIP_COST = 0.0025
+MIN_BACKTEST_SAMPLES = 5
+
+PATTERN_ORDER = ("2-2", "1-1", "REVERSAL", "BREAKOUT")
+PATTERN_META = {
+    "2-2": ("🚀 2-2 双阳接力", "连续2个交易日实体阳线递进且重心抬升，机构中军换手确认信号"),
+    "1-1": ("🔥 1-1 破冰首阳", "回调蓄势后在反弹初期率先拉出饱满放量中大阳线，确立先锋辨识度"),
+    "REVERSAL": ("⚔️ 强阳反包", "昨日阴线洗盘后今日放量实体阳线直接反包前阴开盘价，主力反手强攻"),
+    "BREAKOUT": ("📈 平台首阳突破", "近15日箱体收敛整理后放量中大阳突破近20日收盘高点"),
+}
+
+_PANEL_CACHE_LOCK = threading.Lock()
+_BACKTEST_CACHE: Dict[str, Any] = {"key": None, "data": None}
+_NAME_CACHE_LOCK = threading.Lock()
+_NAME_CACHE: Dict[str, str] = {}
+
+
+def _f(x: Any) -> Optional[float]:
+    try:
+        v = float(x)
+        return v if math.isfinite(v) else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _r(x: Any, n: int = 2) -> Optional[float]:
+    v = _f(x)
+    return None if v is None else round(float(v), n)
+
+
+# ---------------------------------------------------------------------------
+# 1. 第一层: 大盘转折与反弹窗口诊断
+# ---------------------------------------------------------------------------
+def detect_market_rebound_window(
+    index_engine: Any = None,
+    resonance_engine: Any = None,
+    target_date: Optional[str] = None,
+) -> Dict[str, Any]:
+    """
+    识别四大指数经历回调后的反弹窗口阶段 (严格因果, 支持 target_date 历史截断):
+    - rebound_day1: 回调反弹第1天 (昨日收跌/平且前期有回撤, 今日转强阳反攻)
+    - rebound_day2: 回调反弹第2天 (昨日已止跌收阳, 今日延续攻势 — 2-2 双阳确认核心窗口)
+    - trend_attack: 震荡偏强/轮动延续
+    - pullback_watch: 下行寻底期, 观察抗跌风向标的为主
+    """
+    cutoff = str(target_date).strip()[:10] if target_date else None
+    idx_specs = (
+        ("sh000001", "上证指数"),
+        ("sz399001", "深证成指"),
+        ("sz399006", "创业板指"),
+        ("sh000688", "科创50"),
+    )
+    summaries: List[Dict[str, Any]] = []
+    up_today = 0
+    up_yesterday = 0
+    down_yesterday = 0
+    retrace_count = 0
+    above_bbi_cnt = 0
+
+    for sym, name in idx_specs:
+        df = pd.DataFrame()
+        if index_engine is not None:
+            try:
+                df = index_engine.fetch_index_kline(sym, scale="240", count=40, asof_date=cutoff)
+            except Exception as e:
+                logger.warning(f"atlas index fetch failed {sym}: {e}")
+        if df is None or df.empty or len(df) < 10:
+            summaries.append({"symbol": sym, "name": name, "close": None, "today_pct": None, "prev_pct": None, "drawdown_15d_pct": None})
+            continue
+        c = pd.to_numeric(df["close"], errors="coerce")
+        h = pd.to_numeric(df["high"], errors="coerce")
+        l = pd.to_numeric(df["low"], errors="coerce")
+        last_c = _f(c.iloc[-1])
+        prev_c = _f(c.iloc[-2])
+        prev2_c = _f(c.iloc[-3]) if len(c) >= 3 else None
+        today_pct = round(float((last_c / prev_c - 1.0) * 100.0), 2) if last_c and prev_c else None
+        prev_pct = round(float((prev_c / prev2_c - 1.0) * 100.0), 2) if prev_c and prev2_c else None
+
+        win_h = _f(h.iloc[-16:-1].max()) if len(h) >= 16 else _f(h.iloc[:-1].max())
+        win_l = _f(l.iloc[-6:-1].min()) if len(l) >= 6 else _f(l.iloc[:-1].min())
+        dd_15d = round(float((win_l / win_h - 1.0) * 100.0), 2) if win_h and win_l and win_h > 0 else 0.0
+
+        bbi_s = (c.rolling(3).mean() + c.rolling(6).mean() + c.rolling(12).mean() + c.rolling(24).mean()) / 4.0
+        bbi_val = _f(bbi_s.iloc[-1])
+        above_bbi = bool(last_c is not None and bbi_val is not None and last_c >= bbi_val)
+
+        if today_pct is not None and today_pct >= 0.25:
+            up_today += 1
+        if prev_pct is not None:
+            if prev_pct >= 0.25:
+                up_yesterday += 1
+            elif prev_pct <= -0.1:
+                down_yesterday += 1
+        if dd_15d <= -2.5:
+            retrace_count += 1
+        if above_bbi:
+            above_bbi_cnt += 1
+
+        summaries.append({
+            "symbol": sym,
+            "name": name,
+            "date": str(df["date"].iloc[-1])[:10],
+            "close": _r(last_c, 2),
+            "today_pct": today_pct,
+            "prev_pct": prev_pct,
+            "drawdown_15d_pct": dd_15d,
+            "above_bbi": above_bbi,
+        })
+
+    if retrace_count >= 2 and up_today >= 2 and down_yesterday >= 2:
+        win_code = "rebound_day1"
+        win_label = "🟢 回调反弹第 1 天 · 破冰先手窗"
+        win_desc = "四大指数前期均有明显回撤，今日多指数止跌转强，重点捕捉 1-1 破冰首阳先手中军。"
+        pos_hint = "25% ~ 40%（精选先锋，分歧低吸）"
+    elif retrace_count >= 2 and up_yesterday >= 2 and up_today >= 2:
+        win_code = "rebound_day2"
+        win_label = "🟢 回调反弹第 2 天 · 双阳确认窗"
+        win_desc = "连续两日形成板块承接与指数共振，重点锁定 2-2 双阳接力中军，等盘中回踩分歧跟进。"
+        pos_hint = "35% ~ 60%（确认主线，去弱留强）"
+    elif up_today >= 2 and above_bbi_cnt >= 2:
+        win_code = "trend_attack"
+        win_label = "🟡 震荡偏强 · 趋势中军轮动窗"
+        win_desc = "多指数运行在 BBI 多空线上方，适合依托强阳反包与平台突破追踪主升资金。"
+        pos_hint = "40% ~ 65%（顺势持有核心中军）"
+    else:
+        win_code = "pullback_watch"
+        win_label = "🔴 指数整固/寻底 · 观察抗跌风向"
+        win_desc = "大盘尚未形成全面共振反攻，此阶段筛选逆势抗跌、率先收 1-1 阳线的方向作为下一波先手观察池。"
+        pos_hint = "10% ~ 25%（轻仓试错，等分歧低吸）"
+
+    res_phase = "history_daily" if cutoff else "none"
+    res_label = "历史日线回放（无盘中分时共振）" if cutoff else "待同步"
+    if not cutoff and resonance_engine is not None:
+        try:
+            rd = resonance_engine.build()
+            res_phase = rd.get("phase") or "none"
+            res_label = rd.get("phase_label") or res_label
+        except Exception as e:
+            logger.warning(f"atlas resonance lookup failed: {e}")
+
+    return {
+        "window_code": win_code,
+        "window_label": win_label,
+        "window_desc": win_desc,
+        "position_hint": pos_hint,
+        "resonance_phase": res_phase,
+        "resonance_label": res_label,
+        "retrace_count": int(retrace_count),
+        "up_today": int(up_today),
+        "up_yesterday": int(up_yesterday),
+        "indices": summaries,
+    }
+
+
+# ---------------------------------------------------------------------------
+# 2. 第四层核心纯函数: 1-1 / 2-2 / 强反包 / 平台突破 图谱识别 + 五维指标共振
+# ---------------------------------------------------------------------------
+def _ensure_indicator_df(df: pd.DataFrame) -> pd.DataFrame:
+    if df is None or df.empty or len(df) < 25:
+        return pd.DataFrame()
+    if {"bbi", "skdj_k", "dmi_pdi", "obv", "mfi", "macd_dif", "ma_5"}.issubset(df.columns):
+        return df
+    res = IndicatorEngine.calculate_all_indicators(df)
+    return res.get("df") if isinstance(res, dict) and isinstance(res.get("df"), pd.DataFrame) else pd.DataFrame()
+
+
+def detect_attack_patterns(df: pd.DataFrame, code: str = "") -> Dict[str, Any]:
+    """
+    严格因果识别最后 1~2 根日 K 的攻击图谱 (需传入已含技术指标或>=25根OHLCV的DataFrame):
+    - 2-2: 连续2日实体阳线递进且重心抬升
+    - 1-1: 回调蓄势后率先拉出饱满放量破冰中大阳
+    - REVERSAL: 放量实体阳反包昨日阴线开盘价
+    - BREAKOUT: 15日平台收敛后放量突破20日收盘新高
+    """
+    ind_df = _ensure_indicator_df(df)
+    if ind_df.empty or len(ind_df) < 25:
+        return {"matched_patterns": [], "primary_pattern": None, "pattern_score": 0.0}
+
+    o = pd.to_numeric(ind_df["open"], errors="coerce").to_numpy(dtype=float)
+    h = pd.to_numeric(ind_df["high"], errors="coerce").to_numpy(dtype=float)
+    l = pd.to_numeric(ind_df["low"], errors="coerce").to_numpy(dtype=float)
+    c = pd.to_numeric(ind_df["close"], errors="coerce").to_numpy(dtype=float)
+    v = pd.to_numeric(ind_df["volume"], errors="coerce").to_numpy(dtype=float)
+
+    i = len(ind_df) - 1
+    if any(not math.isfinite(float(x)) or float(x) <= 0 for x in (o[i], h[i], l[i], c[i], c[i - 1], c[i - 2], o[i - 1], h[i - 1], l[i - 1])):
+        return {"matched_patterns": [], "primary_pattern": None, "pattern_score": 0.0}
+
+    is_20cm = _norm_code(code).startswith(("30", "68"))
+    rng_t = float(max(h[i] - l[i], 1e-6))
+    rng_y = float(max(h[i - 1] - l[i - 1], 1e-6))
+
+    pct_t = float((c[i] / c[i - 1] - 1.0) * 100.0)
+    pct_y = float((c[i - 1] / c[i - 2] - 1.0) * 100.0)
+    ret2_pct = float((c[i] / c[i - 2] - 1.0) * 100.0)
+    ref5_idx = max(0, i - 6)
+    ret5_prev = float((c[i - 1] / c[ref5_idx] - 1.0) * 100.0) if c[ref5_idx] > 0 else 0.0
+
+    body_t = float((c[i] - o[i]) / rng_t)
+    body_y = float((c[i - 1] - o[i - 1]) / rng_y)
+    upper_t = float((h[i] - max(o[i], c[i])) / rng_t)
+
+    v_prev5 = float(np.nanmean(v[max(0, i - 5):i])) if i >= 1 else 0.0
+    vol_ratio_t = float(v[i] / v_prev5) if v_prev5 > 0 else 1.0
+    v_prev5_2d = float(np.nanmean(v[max(0, i - 6):i - 1])) if i >= 2 else v_prev5
+    vol_ratio_2d = float(np.nanmean(v[i - 1:i + 1]) / v_prev5_2d) if v_prev5_2d > 0 else 1.0
+
+    ma5_t = _f(ind_df["ma_5"].iloc[i])
+    ma20_t = _f(ind_df["ma_20"].iloc[i])
+    bbi_t = _f(ind_df["bbi"].iloc[i])
+    bbi_y = _f(ind_df["bbi"].iloc[i - 1])
+
+    above_ma5 = ma5_t is None or float(c[i]) >= ma5_t * 0.995
+    above_bbi = bbi_t is None or float(c[i]) >= bbi_t * 0.995
+    cross_bbi = bbi_t is not None and bbi_y is not None and float(c[i]) >= bbi_t and float(c[i - 1]) <= bbi_y * 1.005
+
+    matched: List[str] = []
+
+    max_ret2 = 38.0 if is_20cm else 24.0
+    if (
+        c[i - 1] > o[i - 1] and pct_y >= 1.5 and body_y >= 0.45
+        and c[i] > o[i] and pct_t >= 2.0 and body_t >= 0.50 and upper_t <= 0.35
+        and l[i] >= l[i - 1] * 0.995 and c[i] >= h[i - 1] * 0.995
+        and 4.5 <= ret2_pct <= max_ret2
+        and vol_ratio_2d >= 1.20
+        and above_ma5
+    ):
+        matched.append("2-2")
+
+    min_p1 = 4.0 if is_20cm else 3.0
+    if (
+        ret5_prev <= 6.5 and pct_y < 3.5
+        and c[i] > o[i] and pct_t >= min_p1 and body_t >= 0.55 and upper_t <= 0.35
+        and vol_ratio_t >= 1.35
+        and above_ma5 and above_bbi
+    ):
+        matched.append("1-1")
+
+    if (
+        (c[i - 1] < o[i - 1] or pct_y <= -0.5)
+        and c[i] > o[i] and pct_t >= 3.0 and body_t >= 0.50 and upper_t <= 0.35
+        and vol_ratio_t >= 1.25 and c[i] >= o[i - 1] * 0.998
+    ):
+        matched.append("REVERSAL")
+
+    if i >= 20:
+        win15 = c[max(0, i - 15):i]
+        box_amp = float(np.max(win15)) / max(float(np.min(win15)), 1e-6) - 1.0
+        high20_prev = float(np.max(c[max(0, i - 20):i]))
+        if (
+            box_amp <= 0.18
+            and c[i] > o[i] and c[i] > high20_prev
+            and pct_t >= 2.5 and body_t >= 0.50 and upper_t <= 0.35
+            and vol_ratio_t >= 1.35
+            and (ma20_t is None or float(c[i]) >= ma20_t)
+        ):
+            matched.append("BREAKOUT")
+
+    primary = next((p for p in PATTERN_ORDER if p in matched), None)
+
+    if primary:
+        base_pts = {"2-2": 21.0, "1-1": 20.0, "REVERSAL": 18.0, "BREAKOUT": 18.0}[primary]
+        body_bonus = min(4.0, max(0.0, (body_t - 0.5) * 8.0))
+        vol_bonus = min(3.5, max(0.0, (vol_ratio_t - 1.2) * 3.0))
+        multi_bonus = min(2.5, (len(matched) - 1) * 1.5) + (1.0 if cross_bbi else 0.0)
+        p_score = round(min(30.0, base_pts + body_bonus + vol_bonus + multi_bonus), 1)
+        highlight_bars = 2 if primary == "2-2" else 1
+        if primary == "2-2":
+            reason = f"2-2 双阳接力（昨+{pct_y:.1f}% → 今+{pct_t:.1f}%，2日+{ret2_pct:.1f}%），重心抬升且量比 {vol_ratio_t:.2f}x"
+        elif primary == "1-1":
+            reason = f"1-1 破冰首阳（+{pct_t:.1f}%，实体占比{body_t*100:.0f}%，量比 {vol_ratio_t:.2f}x），放量站稳 MA5/BBI"
+        elif primary == "REVERSAL":
+            reason = f"强阳反包昨日阴线（昨{pct_y:+.1f}% → 今+{pct_t:.1f}%），量比 {vol_ratio_t:.2f}x 反手做多"
+        else:
+            reason = f"15日收敛箱体后放量突破20日新高（+{pct_t:.1f}%，量比 {vol_ratio_t:.2f}x）"
+    else:
+        mild_bull = bool(c[i] > o[i] and pct_t >= 0.8 and above_ma5 and above_bbi)
+        p_score = round(8.0 + min(6.0, max(0.0, pct_t)), 1) if mild_bull else 2.0
+        highlight_bars = 0
+        reason = f"今日涨 {pct_t:+.1f}%（量比 {vol_ratio_t:.2f}x），暂未构成标准 1-1/2-2 攻击结构"
+
+    attack_mid = float((o[i] + c[i]) / 2.0)
+    dip_refs = [float(x) for x in (attack_mid, ma5_t, bbi_t) if x is not None and float(c[i]) * 0.90 <= float(x) <= float(c[i]) * 1.005]
+    if dip_refs:
+        dip_low = round(float(min(dip_refs)), 2)
+        dip_high = round(float(max(dip_refs)), 2)
+    else:
+        dip_low = round(float(c[i]) * 0.97, 2)
+        dip_high = round(float(c[i]) * 0.988, 2)
+    if dip_low > dip_high:
+        dip_low, dip_high = dip_high, dip_low
+    raw_def = min(float(l[i - 1]), float(bbi_t)) if (primary == "2-2" and bbi_t is not None) else (float(l[i - 1]) if primary == "2-2" else float(l[i]))
+    defense_price = round(float(raw_def), 2)
+    entry_hint = f"等盘中分歧回踩 {dip_low:.2f}~{dip_high:.2f}（阳线半位/MA5/BBI支撑区）观察承接，跌破结构防守 {defense_price:.2f} 放弃"
+
+    return {
+        "matched_patterns": matched,
+        "primary_pattern": primary,
+        "primary_label": PATTERN_META[primary][0] if primary else "⚪ 普通偏强",
+        "pattern_score": round(float(p_score), 1),
+        "highlight_bars": int(highlight_bars),
+        "pattern_reason": reason,
+        "pct_t": round(float(pct_t), 2),
+        "pct_prev": round(float(pct_y), 2),
+        "ret2_pct": round(float(ret2_pct), 2),
+        "ret5_prev_pct": round(float(ret5_prev), 2),
+        "body_ratio_t": round(float(body_t), 2),
+        "upper_shadow_t": round(float(upper_t), 2),
+        "vol_ratio_t": round(float(vol_ratio_t), 2),
+        "dip_zone": [float(dip_low), float(dip_high)],
+        "defense_price": float(defense_price),
+        "entry_hint": entry_hint,
+        "close_t": round(float(c[i]), 2),
+        "bbi_t": _r(bbi_t, 2),
+        "ma5_t": _r(ma5_t, 2),
+    }
+
+
+def evaluate_indicator_confluence(df: pd.DataFrame) -> Dict[str, Any]:
+    """
+    评估 BBI / SKDJ / DMI / OBV / MFI / MACD 六维技术指标的联合共振状态 (满分 25 分)。
+    严格使用 IndicatorEngine 输出的真实列名, 过滤无量假阳与高位严重超买追涨。
+    """
+    ind_df = _ensure_indicator_df(df)
+    if ind_df.empty or len(ind_df) < 20:
+        return {"items": [], "hit_count": 0, "warn_count": 0, "indicator_score": 0.0}
+
+    i = len(ind_df) - 1
+    c_t = _f(ind_df["close"].iloc[i]) or 0.0
+    c_y = _f(ind_df["close"].iloc[i - 1]) or c_t
+
+    items: List[Dict[str, Any]] = []
+    pts = 0.0
+    hit_count = 0
+    warn_count = 0
+
+    bbi_t = _f(ind_df["bbi"].iloc[i])
+    bbi_y = _f(ind_df["bbi"].iloc[i - 1])
+    if bbi_t is not None and c_t >= bbi_t:
+        crossed = bbi_y is not None and c_y <= bbi_y * 1.002
+        items.append({"key": "BBI", "label": "BBI上穿多头" if crossed else "BBI多头", "status": "bull",
+                      "detail": f"现价 {c_t:.2f} ≥ BBI {bbi_t:.2f}"})
+        pts += 4.5 if crossed else 4.0
+        hit_count += 1
+    else:
+        items.append({"key": "BBI", "label": "BBI下方", "status": "neutral",
+                      "detail": f"现价 {c_t:.2f} < BBI {bbi_t:.2f}" if bbi_t else "BBI待形成"})
+
+    sk_k = _f(ind_df["skdj_k"].iloc[i])
+    sk_d = _f(ind_df["skdj_d"].iloc[i])
+    if sk_k is not None and sk_d is not None:
+        if sk_k >= sk_d and sk_k <= 82.0:
+            items.append({"key": "SKDJ", "label": "SKDJ低中位金叉", "status": "bull",
+                          "detail": f"K={sk_k:.1f} ≥ D={sk_d:.1f} (未超买)"})
+            pts += 4.5
+            hit_count += 1
+        elif sk_k > 82.0:
+            items.append({"key": "SKDJ", "label": "SKDJ高位警惕", "status": "warn",
+                          "detail": f"K={sk_k:.1f} > 82 偏高"})
+            pts += 1.0
+            warn_count += 1
+        else:
+            items.append({"key": "SKDJ", "label": "SKDJ未金叉", "status": "neutral",
+                          "detail": f"K={sk_k:.1f} < D={sk_d:.1f}"})
+
+    pdi = _f(ind_df["dmi_pdi"].iloc[i])
+    mdi = _f(ind_df["dmi_mdi"].iloc[i])
+    adx = _f(ind_df["dmi_adx"].iloc[i])
+    adx_y = _f(ind_df["dmi_adx"].iloc[i - 1])
+    if pdi is not None and mdi is not None and adx is not None:
+        adx_up = adx_y is not None and adx > adx_y
+        if pdi > mdi and (adx >= 18.0 or adx_up):
+            items.append({"key": "DMI", "label": "DMI趋势觉醒", "status": "bull",
+                          "detail": f"+DI {pdi:.1f} > -DI {mdi:.1f}, ADX {adx:.1f}"})
+            pts += 4.5
+            hit_count += 1
+        elif pdi > mdi:
+            items.append({"key": "DMI", "label": "DMI多头萌芽", "status": "neutral",
+                          "detail": f"+DI {pdi:.1f} > -DI {mdi:.1f}, ADX {adx:.1f}"})
+            pts += 2.0
+        else:
+            items.append({"key": "DMI", "label": "DMI偏空", "status": "neutral",
+                          "detail": f"+DI {pdi:.1f} ≤ -DI {mdi:.1f}"})
+
+    obv_s = pd.to_numeric(ind_df["obv"], errors="coerce")
+    obv_t = _f(obv_s.iloc[i])
+    obv_ma10 = _f(obv_s.rolling(10).mean().iloc[i])
+    obv_5 = _f(obv_s.iloc[max(0, i - 5)])
+    if obv_t is not None and ((obv_ma10 is not None and obv_t > obv_ma10) or (obv_5 is not None and obv_t > obv_5)):
+        items.append({"key": "OBV", "label": "OBV资金抬升", "status": "bull",
+                      "detail": "能量潮站上10日均线或较5日前走高"})
+        pts += 4.0
+        hit_count += 1
+    else:
+        items.append({"key": "OBV", "label": "OBV待确认", "status": "neutral",
+                      "detail": "能量潮尚未明显突破均线"})
+
+    mfi_t = _f(ind_df["mfi"].iloc[i])
+    mfi_y = _f(ind_df["mfi"].iloc[i - 1])
+    if mfi_t is not None:
+        mfi_up = mfi_y is not None and mfi_t > mfi_y
+        if 35.0 <= mfi_t <= 82.0 and mfi_up:
+            items.append({"key": "MFI", "label": "MFI资金流入", "status": "bull",
+                          "detail": f"MFI={mfi_t:.1f} 上行 (健康进攻区)"})
+            pts += 4.0
+            hit_count += 1
+        elif mfi_t > 85.0:
+            items.append({"key": "MFI", "label": "MFI短线过热", "status": "warn",
+                          "detail": f"MFI={mfi_t:.1f} > 85 勿盲追"})
+            pts += 0.5
+            warn_count += 1
+        else:
+            items.append({"key": "MFI", "label": f"MFI {mfi_t:.0f}", "status": "neutral",
+                          "detail": f"MFI={mfi_t:.1f}"})
+            if mfi_t >= 45.0:
+                pts += 1.5
+
+    dif = _f(ind_df["macd_dif"].iloc[i])
+    dea = _f(ind_df["macd_dea"].iloc[i])
+    hist = _f(ind_df["macd_hist"].iloc[i])
+    hist_y = _f(ind_df["macd_hist"].iloc[i - 1])
+    if dif is not None and dea is not None and hist is not None:
+        if (dif > dea and hist >= 0) or (hist_y is not None and hist > hist_y and dif > -0.8):
+            items.append({"key": "MACD", "label": "MACD动能增强", "status": "bull",
+                          "detail": f"柱体={hist:+.2f}, DIF={dif:+.2f}"})
+            pts += 3.5
+            hit_count += 1
+        else:
+            items.append({"key": "MACD", "label": "MACD弱势", "status": "neutral",
+                          "detail": f"DIF={dif:+.2f}, DEA={dea:+.2f}"})
+
+    return {
+        "items": items,
+        "hit_count": int(hit_count),
+        "warn_count": int(warn_count),
+        "indicator_score": round(float(min(25.0, pts)), 1),
+    }
+
+
+def _extract_mini_kline(ind_df: pd.DataFrame, highlight_bars: int) -> List[Dict[str, Any]]:
+    """提取最近 12 根 K 线 + BBI 供前端 SVG 迷你图谱渲染，标记最后 highlight_bars 根进攻阳线"""
+    sub = ind_df.iloc[-12:]
+    n = len(sub)
+    out: List[Dict[str, Any]] = []
+    for idx, (_, row) in enumerate(sub.iterrows()):
+        is_hl = bool(highlight_bars > 0 and idx >= n - highlight_bars)
+        out.append({
+            "date": str(row.get("date", ""))[:10],
+            "open": _r(row.get("open"), 2),
+            "high": _r(row.get("high"), 2),
+            "low": _r(row.get("low"), 2),
+            "close": _r(row.get("close"), 2),
+            "volume": _r(row.get("volume"), 0),
+            "bbi": _r(row.get("bbi"), 2),
+            "highlight": is_hl,
+        })
+    return out
+
+
+# ---------------------------------------------------------------------------
+# 3. 综合评分 + 三层关系图谱生成
+# ---------------------------------------------------------------------------
+def score_atlas_candidate(
+    base_info: Dict[str, Any],
+    df: pd.DataFrame,
+    market_ctx: Dict[str, Any],
+    timing: Optional[Dict[str, Any]] = None,
+) -> Optional[Dict[str, Any]]:
+    """对单只中大盘候选股执行 图谱形态 × 五维指标 × 板块容量 × 窗口纪律 综合评分"""
+    code = _norm_code(base_info.get("code"))
+    if not code:
+        return None
+    ind_df = _ensure_indicator_df(df)
+    if ind_df.empty:
+        return None
+
+    pat = detect_attack_patterns(ind_df, code=code)
+    ind_conf = evaluate_indicator_confluence(ind_df)
+    timing = timing or {}
+
+    pct = float(pat["pct_t"])
+    is_20cm = bool(code.startswith(("30", "68")))
+    is_limit_up = bool(pct >= (19.2 if is_20cm else 9.5))
+    is_overheated = bool((not is_limit_up) and pct >= 7.5)
+    if is_limit_up:
+        buy_status, buy_tone = "涨停情绪锚(难买)", "limit"
+    elif is_overheated:
+        buy_status, buy_tone = "日内已拉高·等分歧", "hot"
+    else:
+        buy_status, buy_tone = "可跟踪·分歧低吸", "buyable"
+
+    float_yi = _f(base_info.get("float_yi"))
+    amt_yi = _f(base_info.get("amount_yi"))
+    board_rank = int(base_info.get("board_rank", 5))
+    board_name = str(base_info.get("board_name") or "高容量主线")
+    sync_code = timing.get("sync_code", "none")
+
+    board_pts = max(2.0, 10.0 - board_rank * 1.4)
+    amt_pts = min(10.0, math.log1p(max(0.0, amt_yi or 0.0)) * 2.8)
+    cap_pts = 5.0 if (float_yi is not None and 100.0 <= float_yi <= 1500.0) else (3.5 if (float_yi and float_yi > 1500.0) else 2.0)
+    sync_pts = 5.0 if sync_code == "lead" else (4.0 if sync_code == "sync" else (2.0 if sync_code == "follow" else 1.0))
+    sector_cap_score = round(float(min(30.0, board_pts + amt_pts + cap_pts + sync_pts)), 1)
+
+    win_code = market_ctx.get("window_code", "pullback_watch")
+    win_bonus = 7.0 if win_code in ("rebound_day1", "rebound_day2") else (5.0 if win_code == "trend_attack" else 3.5)
+    if win_code == "rebound_day1" and "1-1" in pat["matched_patterns"]:
+        win_bonus += 2.0
+    elif win_code == "rebound_day2" and "2-2" in pat["matched_patterns"]:
+        win_bonus += 2.0
+    disc_pts = 6.0 if buy_tone == "buyable" else (4.0 if buy_tone == "hot" else 2.0)
+    win_disc_score = round(float(min(15.0, win_bonus + disc_pts)), 1)
+
+    total_score = round(float(min(100.0, pat["pattern_score"] + sector_cap_score + ind_conf["indicator_score"] + win_disc_score)), 1)
+
+    return {
+        "code": code,
+        "name": str(base_info.get("name") or f"标的{code}"),
+        "board_name": board_name,
+        "board_rank": board_rank,
+        "price": float(pat["close_t"]),
+        "pct": float(pat["pct_t"]),
+        "pct_prev": float(pat["pct_prev"]),
+        "ret2_pct": float(pat["ret2_pct"]),
+        "ret5_prev_pct": float(pat["ret5_prev_pct"]),
+        "vol_ratio": float(pat["vol_ratio_t"]),
+        "float_yi": _r(float_yi, 1),
+        "amount_yi": _r(amt_yi, 2),
+        "is_20cm": is_20cm,
+        "is_limit_up": is_limit_up,
+        "buy_status": buy_status,
+        "buy_tone": buy_tone,
+        "primary_pattern": pat["primary_pattern"],
+        "primary_label": pat["primary_label"],
+        "matched_patterns": pat["matched_patterns"],
+        "pattern_reason": pat["pattern_reason"],
+        "dip_zone": pat["dip_zone"],
+        "defense_price": float(pat["defense_price"]),
+        "entry_hint": pat["entry_hint"],
+        "score": total_score,
+        "score_breakdown": {
+            "pattern": float(pat["pattern_score"]),
+            "sector_capacity": sector_cap_score,
+            "indicator": float(ind_conf["indicator_score"]),
+            "window_discipline": win_disc_score,
+        },
+        "indicators": ind_conf["items"],
+        "indicator_hits": int(ind_conf["hit_count"]),
+        "indicator_warns": int(ind_conf["warn_count"]),
+        "launch_time": timing.get("launch_time"),
+        "sync_code": sync_code,
+        "sync_label": timing.get("sync_label", "—"),
+        "mini_kline": _extract_mini_kline(ind_df, pat["highlight_bars"]),
+    }
+
+
+def build_atlas_graph(
+    market_ctx: Dict[str, Any],
+    sectors: List[Dict[str, Any]],
+    candidates: List[Dict[str, Any]],
+    max_stocks: int = 18,
+) -> Dict[str, Any]:
+    """构建三层层次化攻击关系图谱 (大盘转折共振 → 主攻板块 → 中大盘1-1/2-2中军节点)"""
+    categories = [
+        {"name": "大盘转折"},
+        {"name": "主攻板块"},
+        {"name": "2-2 双阳接力"},
+        {"name": "1-1 破冰首阳"},
+        {"name": "强反包/突破"},
+        {"name": "其它观察"},
+    ]
+    cat_by_pat = {"2-2": 2, "1-1": 3, "REVERSAL": 4, "BREAKOUT": 4}
+
+    top_cands = candidates[:max_stocks]
+    active_boards = []
+    seen_b = set()
+    for c in top_cands:
+        bn = c.get("board_name") or ""
+        if bn and bn not in seen_b:
+            seen_b.add(bn)
+            active_boards.append(bn)
+    if not active_boards:
+        active_boards = [s.get("name") for s in (sectors or [])[:5] if s.get("name")]
+
+    sector_map = {str(s.get("name") or ""): s for s in (sectors or [])}
+
+    nodes: List[Dict[str, Any]] = []
+    links: List[Dict[str, Any]] = []
+
+    center_id = "idx_root"
+    total_h = max(360, max(len(top_cands), len(active_boards) * 2) * 38)
+    nodes.append({
+        "id": center_id,
+        "name": (market_ctx.get("window_label") or "大盘共振").split(" · ")[0],
+        "category": 0,
+        "x": 60,
+        "y": round(total_h / 2.0, 1),
+        "symbolSize": 46,
+        "node_type": "index",
+        "meta": {
+            "desc": market_ctx.get("window_desc", ""),
+            "position_hint": market_ctx.get("position_hint", ""),
+        },
+    })
+
+    nb = max(1, len(active_boards))
+    for bi, bname in enumerate(active_boards[:6]):
+        bid = f"sec_{bname}"
+        sec_info = sector_map.get(bname) or {}
+        by = (bi + 0.5) * (total_h / min(6, nb))
+        cnt = sum(1 for c in top_cands if c.get("board_name") == bname)
+        nodes.append({
+            "id": bid,
+            "name": bname,
+            "category": 1,
+            "x": 320,
+            "y": round(by, 1),
+            "symbolSize": min(40, 24 + cnt * 3),
+            "node_type": "sector",
+            "board_name": bname,
+            "meta": {
+                "pct": sec_info.get("pct"),
+                "net_yi": sec_info.get("net_yi"),
+                "matched_count": cnt,
+            },
+        })
+        links.append({
+            "source": center_id,
+            "target": bid,
+            "value": round(float(sec_info.get("attack_score") or 50.0), 1),
+        })
+
+    ns = max(1, len(top_cands))
+    valid_sec_ids = {f"sec_{bname}" for bname in active_boards[:6]}
+    for si, cand in enumerate(top_cands):
+        sy = (si + 0.5) * (total_h / ns)
+        pat = cand.get("primary_pattern")
+        cat_idx = cat_by_pat.get(pat, 5)
+        sid = f"stk_{cand['code']}"
+        amt = float(cand.get("amount_yi") or 8.0)
+        nodes.append({
+            "id": sid,
+            "name": f"{cand['name']}({pat or '强'})",
+            "stock_name": cand["name"],
+            "code": cand["code"],
+            "board_name": cand["board_name"],
+            "category": cat_idx,
+            "x": 640,
+            "y": round(sy, 1),
+            "symbolSize": round(min(34.0, max(18.0, 16.0 + math.log1p(amt) * 4.5)), 1),
+            "node_type": "stock",
+            "meta": {
+                "pct": cand["pct"],
+                "float_yi": cand["float_yi"],
+                "amount_yi": cand["amount_yi"],
+                "pattern": cand["primary_label"],
+                "score": cand["score"],
+                "buy_status": cand["buy_status"],
+            },
+        })
+        sec_target = f"sec_{cand['board_name']}"
+        links.append({
+            "source": sec_target if sec_target in valid_sec_ids else center_id,
+            "target": sid,
+            "value": cand["score"],
+        })
+
+    return {"categories": categories, "nodes": nodes, "links": links}
+
+
+# ---------------------------------------------------------------------------
+# 4. 点时间(Point-in-Time) 10年活跃股面板历史回测 (strictly causal)
+# ---------------------------------------------------------------------------
+def compute_atlas_pit_backtest(
+    panel_path: str = DEFAULT_PANEL_PATH,
+    min_samples: int = MIN_BACKTEST_SAMPLES,
+) -> Dict[str, Any]:
+    """
+    基于 cache/factor_panel.npz 检验大盘回调反弹窗口下:
+    - 1-1 破冰首阳 (高容量中大盘代理: 成交额前30%且>=5亿)
+    - 2-2 双阳接力 (高容量中大盘代理)
+    vs 同期高容量等权基准的 T+1/T+3/T+5 扣费收益与 MFE3。
+    """
+    if not panel_path or not os.path.exists(panel_path):
+        return {"available": False, "status": "insufficient_data", "message": "未检测到 cache/factor_panel.npz，暂缺长周期点时间历史回测。"}
+
+    try:
+        key = (panel_path, os.path.getmtime(panel_path), min_samples)
+    except OSError:
+        return {"available": False, "status": "insufficient_data", "message": "无法读取 factor_panel.npz 元数据。"}
+
+    with _PANEL_CACHE_LOCK:
+        if _BACKTEST_CACHE["key"] == key and _BACKTEST_CACHE["data"] is not None:
+            return _BACKTEST_CACHE["data"]
+
+    try:
+        with np.load(panel_path, allow_pickle=True) as z:
+            if "open" not in z.files:
+                return {"available": False, "status": "insufficient_data", "message": "历史面板缺少 open 开盘价矩阵，无法严格评估阳线实体。"}
+            dates = [str(x) for x in z["dates"]]
+            O = np.asarray(z["open"], dtype=float)
+            H = np.asarray(z["high"], dtype=float)
+            L = np.asarray(z["low"], dtype=float)
+            C = np.asarray(z["close"], dtype=float)
+            V = np.asarray(z["volume"], dtype=float)
+            A = np.asarray(z["amount"], dtype=float)
+    except Exception as e:
+        logger.warning(f"atlas pit load failed: {e}")
+        return {"available": False, "status": "insufficient_data", "message": f"读取历史面板失败: {e}"}
+
+    T, N = C.shape
+    if T < 40:
+        return {"available": False, "status": "insufficient_data", "message": "历史样本天数不足。"}
+
+    c_df = pd.DataFrame(C)
+    v_df = pd.DataFrame(V)
+    ma5 = c_df.rolling(5, min_periods=5).mean().to_numpy()
+    bbi = (
+        c_df.rolling(3, min_periods=3).mean()
+        + c_df.rolling(6, min_periods=6).mean()
+        + c_df.rolling(12, min_periods=12).mean()
+        + c_df.rolling(24, min_periods=24).mean()
+    ).to_numpy() / 4.0
+    v_ma5_prev = v_df.rolling(5, min_periods=5).mean().shift(1).to_numpy()
+    v_ma5_prev2 = v_df.rolling(5, min_periods=5).mean().shift(2).to_numpy()
+
+    ret1 = np.full((T, N), np.nan)
+    ret1[1:] = C[1:] / np.where(C[:-1] > 0, C[:-1], np.nan) - 1.0
+    ret5 = np.full((T, N), np.nan)
+    ret5[5:] = C[5:] / np.where(C[:-5] > 0, C[:-5], np.nan) - 1.0
+
+    with np.errstate(invalid="ignore"):
+        valid_counts = np.sum(np.isfinite(ret1), axis=1)
+        mkt_ret = np.where(valid_counts > 0, np.nansum(ret1, axis=1) / np.where(valid_counts > 0, valid_counts, 1), np.nan)
+    mkt_cum5 = pd.Series(mkt_ret).rolling(5).sum().shift(1).to_numpy()
+    mkt_cum10 = pd.Series(mkt_ret).rolling(10).sum().shift(1).to_numpy()
+
+    rows_11: List[Tuple[float, float, float, float]] = []
+    rows_22: List[Tuple[float, float, float, float]] = []
+    rows_bm: List[Tuple[float, float, float, float]] = []
+    trigger_days = 0
+
+    for t in range(26, T - 6):
+        mr_t = mkt_ret[t]
+        if not np.isfinite(mr_t) or not np.isfinite(mkt_cum10[t]):
+            continue
+        if not ((mkt_cum10[t] <= -0.025 or (np.isfinite(mkt_cum5[t]) and mkt_cum5[t] <= -0.015)) and mr_t >= 0.004):
+            continue
+
+        amt_row = A[t]
+        valid_amt = amt_row[np.isfinite(amt_row) & (amt_row > 0)]
+        if len(valid_amt) < 30:
+            continue
+        amt_cut = max(5e8, float(np.nanpercentile(valid_amt, 70)))
+
+        trigger_days += 1
+        for j in range(N):
+            c_t, o_t, h_t, l_t = C[t, j], O[t, j], H[t, j], L[t, j]
+            c_y, o_y, h_y, l_y = C[t - 1, j], O[t - 1, j], H[t - 1, j], L[t - 1, j]
+            c_2 = C[t - 2, j]
+            a_t, v_t, v_y = A[t, j], V[t, j], V[t - 1, j]
+            if not (np.isfinite(c_t) and np.isfinite(o_t) and np.isfinite(c_y) and np.isfinite(c_2) and c_t > 0 and c_y > 0 and c_2 > 0):
+                continue
+            if not np.isfinite(a_t) or a_t < amt_cut:
+                continue
+            if not (np.isfinite(C[t + 1, j]) and np.isfinite(C[t + 3, j]) and np.isfinite(C[t + 5, j])):
+                continue
+
+            pct_t = float((c_t / c_y - 1.0) * 100.0)
+            if h_t <= l_t or pct_t >= 9.6:
+                continue
+            rng_t = h_t - l_t
+            body_t = (c_t - o_t) / rng_t
+            upper_t = (h_t - max(o_t, c_t)) / rng_t
+
+            r1 = float(C[t + 1, j] / c_t - 1.0 - ROUND_TRIP_COST)
+            r3 = float(C[t + 3, j] / c_t - 1.0 - ROUND_TRIP_COST)
+            r5 = float(C[t + 5, j] / c_t - 1.0 - ROUND_TRIP_COST)
+            mfe3 = float(np.nanmax(H[t + 1:t + 4, j]) / c_t - 1.0)
+            stat = (r1, r3, r5, mfe3)
+            rows_bm.append(stat)
+
+            pct_y = float((c_y / c_2 - 1.0) * 100.0)
+            vr_t = v_t / v_ma5_prev[t, j] if np.isfinite(v_ma5_prev[t, j]) and v_ma5_prev[t, j] > 0 else 0.0
+            vr_2d = ((v_t + v_y) * 0.5) / v_ma5_prev2[t, j] if np.isfinite(v_ma5_prev2[t, j]) and v_ma5_prev2[t, j] > 0 else 0.0
+            above_m5 = np.isfinite(ma5[t, j]) and c_t >= ma5[t, j] * 0.995
+            above_bi = np.isfinite(bbi[t, j]) and c_t >= bbi[t, j] * 0.995
+
+            rng_y = max(h_y - l_y, 1e-6)
+            body_y = (c_y - o_y) / rng_y
+            ret2 = (c_t / c_2 - 1.0) * 100.0
+            if (
+                c_y > o_y and pct_y >= 1.5 and body_y >= 0.45
+                and c_t > o_t and pct_t >= 2.0 and body_t >= 0.50 and upper_t <= 0.35
+                and l_t >= l_y * 0.995 and c_t >= h_y * 0.995
+                and 4.5 <= ret2 <= 24.0 and vr_2d >= 1.20 and above_m5
+            ):
+                rows_22.append(stat)
+
+            r5_prev = ret5[t - 1, j] * 100.0 if np.isfinite(ret5[t - 1, j]) else 0.0
+            if (
+                r5_prev <= 6.5 and pct_y < 3.5
+                and c_t > o_t and pct_t >= 3.0 and body_t >= 0.55 and upper_t <= 0.35
+                and vr_t >= 1.35 and above_m5 and above_bi
+            ):
+                rows_11.append(stat)
+
+    def _summ(rows: List[Tuple[float, float, float, float]], bench_t3: Optional[float], key_id: str, label: str) -> Dict[str, Any]:
+        n = len(rows)
+        if n < min_samples:
+            return {"key": key_id, "label": label, "status": "insufficient_data", "n": n,
+                    "t1_avg_pct": None, "t1_win_pct": None, "t3_avg_pct": None, "t3_win_pct": None,
+                    "t5_avg_pct": None, "t5_win_pct": None, "mfe3_avg_pct": None, "t3_alpha_pct": None}
+        a = np.asarray(rows, dtype=float) * 100.0
+        t3_avg = float(np.mean(a[:, 1]))
+        return {
+            "key": key_id, "label": label, "status": "ok", "n": n,
+            "t1_avg_pct": round(float(np.mean(a[:, 0])), 2),
+            "t1_win_pct": round(float(np.mean(a[:, 0] > 0) * 100.0), 1),
+            "t3_avg_pct": round(t3_avg, 2),
+            "t3_win_pct": round(float(np.mean(a[:, 1] > 0) * 100.0), 1),
+            "t5_avg_pct": round(float(np.mean(a[:, 2])), 2),
+            "t5_win_pct": round(float(np.mean(a[:, 2] > 0) * 100.0), 1),
+            "mfe3_avg_pct": round(float(np.mean(a[:, 3])), 2),
+            "t3_alpha_pct": round(t3_avg - bench_t3, 2) if bench_t3 is not None else None,
+        }
+
+    bm_sum = _summ(rows_bm, None, "benchmark", "📊 同期高容量活跃股等权基准")
+    bench_t3 = bm_sum.get("t3_avg_pct")
+    strategies = [
+        _summ(rows_11, bench_t3, "1-1", "🔥 1-1 破冰首阳（高容量中大盘）"),
+        _summ(rows_22, bench_t3, "2-2", "🚀 2-2 双阳接力（高容量中大盘）"),
+        bm_sum,
+    ]
+
+    res = {
+        "available": True,
+        "status": "ok",
+        "universe_size": int(N),
+        "sample_days": int(T),
+        "trigger_days": int(trigger_days),
+        "sample_from": dates[0],
+        "sample_to": dates[-1],
+        "cost_pct": round(ROUND_TRIP_COST * 100.0, 2),
+        "strategies": strategies,
+        "caveats": [
+            f"基于 {dates[0]} ~ {dates[-1]} 共 {T} 个交易日 × {N} 只活跃股（成交额前30%且≥5亿模拟中大盘容量），所有收益均扣除 {ROUND_TRIP_COST*100:.2f}% 双边交易成本，并剔除一字板与涨停买不进标的。",
+            "点时间历史回测存在幸存者偏差与成分股变迁约束，统计结果仅用于横向对比 1-1 / 2-2 相对同期基准的超额结构特征，不构成未来收益保证。",
+        ],
+    }
+    with _PANEL_CACHE_LOCK:
+        _BACKTEST_CACHE["key"] = key
+        _BACKTEST_CACHE["data"] = res
+    return res
+
+
+# ---------------------------------------------------------------------------
+# 5. 共振攻击图谱引擎主类 (实时预热 + 历史日期点时间回放)
+# ---------------------------------------------------------------------------
+class AtlasPickerEngine:
+    TTL_TRADING = 90
+    TTL_OFFHOURS = 600
+
+    def __init__(
+        self,
+        index_engine: Any = None,
+        resonance_engine: Any = None,
+        intraday_engine: Any = None,
+        rebound_picks_engine: Any = None,
+        data_fetcher: Any = None,
+        panel_path: str = DEFAULT_PANEL_PATH,
+    ) -> None:
+        self.index_engine = index_engine
+        self.resonance_engine = resonance_engine
+        self.intraday_engine = intraday_engine
+        self.rebound_picks_engine = rebound_picks_engine
+        self.data_fetcher = data_fetcher
+        self.panel_path = panel_path
+
+        self._lock = threading.Lock()
+        self._building = False
+        self._live_cache: Optional[Tuple[float, Dict[str, Any]]] = None
+        self._history_cache: Dict[str, Dict[str, Any]] = {}
+
+        self._local = threading.local()
+        self.QQ_MINUTE_URL = "https://web.ifzq.gtimg.cn/appstock/app/minute/query"
+
+    def _session(self) -> requests.Session:
+        s = getattr(self._local, "session", None)
+        if s is None:
+            s = requests.Session()
+            s.trust_env = False
+            s.headers.update({
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36",
+                "Referer": "https://gu.qq.com/",
+            })
+            adapter = HTTPAdapter(pool_connections=12, pool_maxsize=12)
+            s.mount("http://", adapter)
+            s.mount("https://", adapter)
+            self._local.session = s
+        return s
+
+    @staticmethod
+    def _is_trading() -> bool:
+        now = datetime.now()
+        if now.weekday() >= 5:
+            return False
+        t = now.time()
+        return (dtime(9, 25) <= t <= dtime(11, 35)) or (dtime(12, 55) <= t <= dtime(15, 10))
+
+    def _fetch_float_yi_batch(self, codes: List[str]) -> Dict[str, float]:
+        """批量查询腾讯简化快照一次补齐缺失的流通市值(亿元, parts[44])"""
+        out: Dict[str, float] = {}
+        clean = [_norm_code(c) for c in codes if _norm_code(c)]
+        for idx in range(0, len(clean), 40):
+            chunk = clean[idx:idx + 40]
+            syms = ",".join(_full_symbol(c) for c in chunk)
+            try:
+                resp = self._session().get(f"http://qt.gtimg.cn/q={syms}", timeout=5)
+                resp.encoding = "gbk"
+                for line in resp.text.strip().split(";"):
+                    if "~" not in line:
+                        continue
+                    parts = line.split("~")
+                    if len(parts) > 44:
+                        c = _norm_code(parts[2])
+                        f_yi = _f(parts[44])
+                        if c and f_yi is not None and f_yi > 0:
+                            out[c] = round(f_yi, 1)
+                        if c and parts[1]:
+                            with _NAME_CACHE_LOCK:
+                                _NAME_CACHE[c] = str(parts[1]).strip()
+            except Exception as e:
+                logger.debug(f"atlas batch quote failed: {e}")
+        return out
+
+    def _fetch_minute(self, full_sym: str) -> Tuple[List[str], Optional[float]]:
+        """复用轻量 1 分钟分时抓取用于识别领先指数拐点的先手启动时间"""
+        try:
+            resp = self._session().get(self.QQ_MINUTE_URL, params={"code": full_sym}, timeout=4)
+            if resp.status_code == 200:
+                node = (resp.json().get("data") or {}).get(full_sym) or {}
+                mnode = node.get("data") or {}
+                rows = mnode.get("data") or []
+                qt = (node.get("qt") or {}).get(full_sym) or []
+                pc = _f(qt[4]) if len(qt) > 4 else None
+                if rows:
+                    return rows, pc
+        except Exception:
+            pass
+        return [], None
+
+    def _get_name_map(self) -> Dict[str, str]:
+        with _NAME_CACHE_LOCK:
+            if len(_NAME_CACHE) >= 80:
+                return dict(_NAME_CACHE)
+        names: Dict[str, str] = {}
+        if self.data_fetcher is not None:
+            try:
+                for row in self.data_fetcher.get_stock_list():
+                    c = _norm_code(row.get("code"))
+                    n = str(row.get("name") or "").strip()
+                    if c and n:
+                        names[c] = n
+            except Exception:
+                pass
+        with _NAME_CACHE_LOCK:
+            _NAME_CACHE.update(names)
+            return dict(_NAME_CACHE)
+
+    def _compute_live(self) -> Dict[str, Any]:
+        market_ctx = detect_market_rebound_window(self.index_engine, self.resonance_engine, target_date=None)
+
+        intraday = None
+        if self.intraday_engine is not None:
+            try:
+                intraday = self.intraday_engine.build_intraday()
+            except Exception as e:
+                logger.warning(f"atlas intraday fetch failed: {e}")
+
+        th = (intraday or {}).get("themes") or {}
+        boards: List[Dict[str, Any]] = list(th.get("main_attack") or [])
+        if len(boards) < 6:
+            seen_names = {b.get("name") for b in boards}
+            for row in (th.get("industry_inflow") or []):
+                nm = row.get("name")
+                if nm and nm not in seen_names and (row.get("net_yi") or 0) > 0:
+                    boards.append(row)
+                    seen_names.add(nm)
+                    if len(boards) >= 6:
+                        break
+        boards = boards[:6]
+
+        merged_pool: Dict[str, Dict[str, Any]] = {}
+        if self.rebound_picks_engine is not None and boards:
+            codes_to_fetch = [b.get("code") for b in boards if b.get("code")]
+            raw_by_code: Dict[str, List[Dict[str, Any]]] = {}
+            if codes_to_fetch:
+                with ThreadPoolExecutor(max_workers=min(6, len(codes_to_fetch))) as ex:
+                    futs = {c: ex.submit(self.rebound_picks_engine._fetch_board_stocks, c, 120) for c in codes_to_fetch}
+                    for c, fut in futs.items():
+                        try:
+                            raw_by_code[c] = fut.result()
+                        except Exception:
+                            raw_by_code[c] = []
+            for rank_i, b in enumerate(boards):
+                bname = str(b.get("name") or "")
+                for row in raw_by_code.get(b.get("code") or "", []):
+                    parsed = _parse_board_row(row)
+                    if not parsed:
+                        continue
+                    code, name, price, pct, amt_yi, _, float_yi = parsed
+                    if (pct is not None and pct < 0.5) or (amt_yi is not None and amt_yi < PREFILTER_MIN_AMOUNT_YI):
+                        continue
+                    if float_yi is not None and float_yi < PREFILTER_MIN_FLOAT_YI:
+                        continue
+                    prev = merged_pool.get(code)
+                    if prev is None or (amt_yi or 0.0) > (prev.get("amount_yi") or 0.0):
+                        merged_pool[code] = {
+                            "code": code, "name": name, "board_name": bname, "board_rank": rank_i,
+                            "price": price, "pct": pct, "amount_yi": amt_yi, "float_yi": float_yi,
+                        }
+
+        if self.data_fetcher is not None:
+            try:
+                active = self.data_fetcher.get_stock_list() or []
+                for row in active[:80]:
+                    if row.get("is_demo"):
+                        continue
+                    code = _norm_code(row.get("code"))
+                    name = str(row.get("name") or "").strip()
+                    if not code or not name or "ST" in name.upper() or "退" in name:
+                        continue
+                    pct = _f(row.get("change_pct"))
+                    amt_raw = _f(row.get("amount"))
+                    amt_yi = round(amt_raw / 1e8, 2) if amt_raw is not None else None
+                    if (pct is not None and pct < 0.8) or (amt_yi is not None and amt_yi < PREFILTER_MIN_AMOUNT_YI):
+                        continue
+                    if code not in merged_pool:
+                        merged_pool[code] = {
+                            "code": code, "name": name,
+                            "board_name": str(row.get("industry") or "高成交主线"),
+                            "board_rank": 6,
+                            "price": _f(row.get("price")), "pct": pct,
+                            "amount_yi": amt_yi, "float_yi": None,
+                        }
+            except Exception as e:
+                logger.warning(f"atlas stock list fallback failed: {e}")
+
+        missing_f = [c for c, info in merged_pool.items() if info.get("float_yi") is None]
+        if missing_f:
+            f_map = self._fetch_float_yi_batch(missing_f)
+            for c, f_yi in f_map.items():
+                if c in merged_pool:
+                    merged_pool[c]["float_yi"] = f_yi
+
+        shortlist = [
+            info for info in merged_pool.values()
+            if (info.get("float_yi") is None or info["float_yi"] >= PREFILTER_MIN_FLOAT_YI)
+            and (info.get("amount_yi") is None or info["amount_yi"] >= PREFILTER_MIN_AMOUNT_YI)
+        ]
+        shortlist.sort(key=lambda x: (x.get("board_rank", 6), -(x.get("amount_yi") or 0.0)))
+        shortlist = shortlist[:MAX_DEEP_FETCH_STOCKS]
+
+        kline_map: Dict[str, pd.DataFrame] = {}
+        if self.data_fetcher is not None and shortlist:
+            with ThreadPoolExecutor(max_workers=6) as ex:
+                futs = {info["code"]: ex.submit(self.data_fetcher.get_kline, info["code"], "daily", 80) for info in shortlist}
+                for code, fut in futs.items():
+                    try:
+                        kline_map[code] = fut.result()
+                    except Exception:
+                        kline_map[code] = pd.DataFrame()
+
+        idx_min_map: Dict[str, List[str]] = {}
+        idx_prev_map: Dict[str, Optional[float]] = {}
+        with ThreadPoolExecutor(max_workers=3) as ex:
+            f_idx = {s: ex.submit(self._fetch_minute, s) for s in ("sh000001", "sz399006", "sh000852")}
+            for s, fut in f_idx.items():
+                rows, pc = fut.result()
+                idx_min_map[s] = rows
+                idx_prev_map[s] = pc
+        idx_timing = detect_index_resonance_time(idx_min_map, idx_prev_map)
+        idx_turn = idx_timing.get("turn_time")
+
+        timing_map: Dict[str, Dict[str, Any]] = {}
+        with ThreadPoolExecutor(max_workers=6) as ex:
+            f_min = {info["code"]: ex.submit(self._fetch_minute, _full_symbol(info["code"])) for info in shortlist[:25]}
+            for code, fut in f_min.items():
+                rows, pc = fut.result()
+                if rows:
+                    timing_map[code] = detect_stock_launch_time(rows, pc, idx_turn)
+
+        candidates: List[Dict[str, Any]] = []
+        for info in shortlist:
+            df = kline_map.get(info["code"])
+            if df is None or df.empty:
+                continue
+            cand = score_atlas_candidate(info, df, market_ctx, timing=timing_map.get(info["code"]))
+            if cand is not None:
+                candidates.append(cand)
+
+        candidates.sort(key=lambda x: (-x["score"], -(x.get("amount_yi") or 0.0)))
+        sectors_out = [
+            {
+                "name": b.get("name", ""),
+                "pct": b.get("pct"),
+                "net_yi": b.get("net_yi"),
+                "attack_score": b.get("attack_score"),
+                "leader_name": b.get("leader_name", ""),
+                "zt_count": b.get("zt_count", 0),
+            }
+            for b in boards
+        ]
+        bt = compute_atlas_pit_backtest(self.panel_path)
+        return {
+            "mode": "live",
+            "target_date": datetime.now().strftime("%Y-%m-%d"),
+            "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "index_turn_time": idx_turn,
+            "market_context": market_ctx,
+            "sectors": sectors_out,
+            "pool": candidates,
+            "backtest": bt,
+            "disclaimer": "共振攻击图谱为多维客观规则筛选与形态结构描述，不构成未来涨跌承诺或投资建议；请结合分歧承接与结构防守严格风控。",
+        }
+
+    def _compute_history(self, target_date: str) -> Dict[str, Any]:
+        """历史交易日点时间零前视复盘: 严格按 <= target_date 截断指数与活跃股面板重算 1-1/2-2 图谱"""
+        cutoff = str(target_date).strip()[:10]
+        market_ctx = detect_market_rebound_window(self.index_engine, resonance_engine=None, target_date=cutoff)
+        bt = compute_atlas_pit_backtest(self.panel_path)
+
+        empty_res = {
+            "mode": "history",
+            "target_date": cutoff,
+            "updated_at": cutoff,
+            "index_turn_time": None,
+            "market_context": market_ctx,
+            "sectors": [],
+            "pool": [],
+            "backtest": bt,
+            "history_note": f"历史复盘模式已严格截断至 {cutoff} 收盘，基于本地活跃股面板日K与成交额容量代理中大盘（无历史当日流通市值与盘中分时先手数据）。",
+            "disclaimer": "历史复盘为严格点时间(Point-in-Time)规则重演，用于验证方法论逻辑，不代表未来收益保证。",
+        }
+        if not self.panel_path or not os.path.exists(self.panel_path):
+            return empty_res
+
+        try:
+            with np.load(self.panel_path, allow_pickle=True) as z:
+                if "open" not in z.files:
+                    return empty_res
+                dates = [str(x)[:10] for x in z["dates"]]
+                codes = [_norm_code(c) for c in z["codes"]]
+                valid_idx = [idx for idx, d in enumerate(dates) if d <= cutoff]
+                if len(valid_idx) < 30:
+                    return empty_res
+                t_end = valid_idx[-1]
+                t_start = max(0, t_end - 79)
+                sub_dates = dates[t_start:t_end + 1]
+                O = np.asarray(z["open"][t_start:t_end + 1], dtype=float)
+                H = np.asarray(z["high"][t_start:t_end + 1], dtype=float)
+                L = np.asarray(z["low"][t_start:t_end + 1], dtype=float)
+                C = np.asarray(z["close"][t_start:t_end + 1], dtype=float)
+                V = np.asarray(z["volume"][t_start:t_end + 1], dtype=float)
+                A = np.asarray(z["amount"][t_start:t_end + 1], dtype=float)
+        except Exception as e:
+            logger.warning(f"atlas history panel read failed: {e}")
+            return empty_res
+
+        name_map = self._get_name_map()
+        last_i = len(sub_dates) - 1
+        hist_rows: List[Tuple[int, float, float]] = []
+        for j in range(len(codes)):
+            c_t = float(C[last_i, j])
+            c_y = float(C[last_i - 1, j])
+            a_t = float(A[last_i, j])
+            if not (math.isfinite(c_t) and math.isfinite(c_y) and math.isfinite(a_t) and c_t > 0 and c_y > 0):
+                continue
+            amt_yi = a_t / 1e8
+            pct_t = (c_t / c_y - 1.0) * 100.0
+            if pct_t >= 0.8 and amt_yi >= PREFILTER_MIN_AMOUNT_YI:
+                hist_rows.append((j, amt_yi, pct_t))
+        hist_rows.sort(key=lambda x: -x[1])
+
+        candidates: List[Dict[str, Any]] = []
+        for j, amt_yi, _ in hist_rows[:MAX_DEEP_FETCH_STOCKS]:
+            df_j = pd.DataFrame({
+                "date": sub_dates,
+                "open": O[:, j],
+                "high": H[:, j],
+                "low": L[:, j],
+                "close": C[:, j],
+                "volume": V[:, j],
+                "amount": A[:, j],
+            }).dropna(subset=["open", "high", "low", "close", "volume"]).reset_index(drop=True)
+            if len(df_j) < 25:
+                continue
+            code = codes[j]
+            ind_group = self.data_fetcher.get_stock_industry(code) if self.data_fetcher is not None else "高成交主线"
+            stock_name = (self.data_fetcher.get_stock_name(code, fallback=name_map.get(code))
+                          if self.data_fetcher is not None else name_map.get(code, f"标的{code}"))
+            info = {
+                "code": code,
+                "name": stock_name,
+                "board_name": ind_group if ind_group != "主板" else "高容量主线",
+                "board_rank": 1,
+                "amount_yi": round(amt_yi, 2),
+                "float_yi": None,
+            }
+            cand = score_atlas_candidate(info, df_j, market_ctx, timing=None)
+            if cand is not None:
+                candidates.append(cand)
+
+        candidates.sort(key=lambda x: (-x["score"], -(x.get("amount_yi") or 0.0)))
+        sec_counts: Dict[str, int] = {}
+        for c in candidates:
+            sec_counts[c["board_name"]] = sec_counts.get(c["board_name"], 0) + 1
+        sectors_out = [{"name": k, "pct": None, "net_yi": None, "attack_score": v * 15}
+                       for k, v in sorted(sec_counts.items(), key=lambda x: -x[1])[:6]]
+
+        empty_res["target_date"] = sub_dates[-1]
+        empty_res["sectors"] = sectors_out
+        empty_res["pool"] = candidates
+        return empty_res
+
+    def build(
+        self,
+        force: bool = False,
+        target_date: Optional[str] = None,
+        min_float_yi: float = DEFAULT_MIN_FLOAT_YI,
+        min_amount_yi: float = DEFAULT_MIN_AMOUNT_YI,
+        pattern: str = "ALL",
+    ) -> Dict[str, Any]:
+        cutoff = str(target_date).strip()[:10] if target_date else None
+        if cutoff:
+            base = self._history_cache.get(cutoff)
+            if base is None or force:
+                base = self._compute_history(cutoff)
+                self._history_cache[cutoff] = base
+        else:
+            ttl = self.TTL_TRADING if self._is_trading() else self.TTL_OFFHOURS
+            cached = self._live_cache
+            if cached and not force and (time.time() - cached[0]) < ttl:
+                base = cached[1]
+            else:
+                with self._lock:
+                    if self._building and cached:
+                        base = cached[1]
+                    else:
+                        self._building = True
+                        base = None
+                if base is None:
+                    try:
+                        base = self._compute_live()
+                        self._live_cache = (time.time(), base)
+                    finally:
+                        with self._lock:
+                            self._building = False
+
+        pool = base.get("pool") or []
+        pat_u = str(pattern or "ALL").upper()
+        filtered: List[Dict[str, Any]] = []
+        for c in pool:
+            f_yi = c.get("float_yi")
+            a_yi = c.get("amount_yi")
+            if base.get("mode") == "live" and min_float_yi > 0 and f_yi is not None and f_yi < min_float_yi:
+                continue
+            if min_amount_yi > 0 and a_yi is not None and a_yi < min_amount_yi:
+                continue
+            if pat_u != "ALL":
+                if pat_u not in (c.get("matched_patterns") or []):
+                    continue
+            else:
+                if not (c.get("matched_patterns") or []) and c.get("score", 0) < 55:
+                    continue
+            filtered.append(c)
+
+        strict_hits = [c for c in filtered if c.get("primary_pattern")]
+        graph = build_atlas_graph(base["market_context"], base.get("sectors") or [], filtered)
+        pat_counts = {p: sum(1 for c in filtered if p in (c.get("matched_patterns") or [])) for p in PATTERN_ORDER}
+
+        return {
+            "mode": base.get("mode", "live"),
+            "target_date": base.get("target_date"),
+            "updated_at": base.get("updated_at"),
+            "index_turn_time": base.get("index_turn_time"),
+            "history_note": base.get("history_note"),
+            "market_context": base.get("market_context"),
+            "sectors": base.get("sectors") or [],
+            "filters": {
+                "min_float_yi": float(min_float_yi),
+                "min_amount_yi": float(min_amount_yi),
+                "pattern": pat_u,
+            },
+            "summary": {
+                "total": len(filtered),
+                "strict_pattern_count": len(strict_hits),
+                "pattern_counts": pat_counts,
+            },
+            "graph": graph,
+            "candidates": filtered,
+            "backtest": base.get("backtest"),
+            "disclaimer": base.get("disclaimer"),
+        }
+

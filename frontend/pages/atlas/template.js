@@ -1,0 +1,115 @@
+export const atlasTemplate = `
+        <main class="atlas-workspace" id="atlasWorkspace">
+            <div class="atlas-replay-banner" id="atlasReplayBanner" style="display: none;">
+                <span class="atlas-rb-tag">⏪ 历史交易日回放</span>
+                <span class="atlas-rb-text" id="atlasReplayText">当前基于历史收盘面板零前视重算当日 1-1 / 2-2 攻击图谱。</span>
+            </div>
+
+            <section class="atlas-hero-card">
+                <div class="atlas-hero-head">
+                    <div class="atlas-hero-title-wrap">
+                        <span class="atlas-eyebrow">ATLAS RESONANCE · 指数 × 板块 × 中大盘 1-1/2-2 × 五维指标</span>
+                        <h1 class="atlas-title">大盘转折共振 · 中大盘中军攻击图谱选股</h1>
+                        <p class="atlas-subtitle">在大盘回调后的反弹第 1～2 天，聚焦高辨识度主攻方向里的中大盘核心中军，捕捉 <strong>1-1 破冰首阳</strong> 与 <strong>2-2 双阳接力</strong>，配合 BBI/SKDJ/DMI/OBV/MFI 过滤伪突破，给出分歧低吸观察区与结构防守位。</p>
+                    </div>
+                    <div class="atlas-hero-actions">
+                        <span class="atlas-meta-time" id="atlasUpdateTime">同步中...</span>
+                        <button type="button" class="atlas-refresh-btn" id="atlasRefreshBtn" title="跳过短缓存强制重算">
+                            <i class="fa-solid fa-rotate"></i> 刷新图谱
+                        </button>
+                    </div>
+                </div>
+
+                <div class="atlas-window-grid">
+                    <div class="atlas-window-main">
+                        <div class="atlas-window-badge" id="atlasWindowLabel">大盘窗口诊断中...</div>
+                        <p class="atlas-window-desc" id="atlasWindowDesc">正在同步四大指数回撤与反弹节拍及六指数小周期共振状态...</p>
+                        <div class="atlas-window-chips">
+                            <span class="atlas-info-pill"><strong>参考仓位纪律：</strong><span id="atlasPosHint">--</span></span>
+                            <span class="atlas-info-pill"><strong>小周期共振：</strong><span id="atlasResonanceLabel">--</span></span>
+                            <span class="atlas-info-pill" id="atlasTurnTimeWrap"><strong>今日拐点基准：</strong><span id="atlasTurnTime">--</span></span>
+                        </div>
+                    </div>
+                    <div class="atlas-indices-mini" id="atlasIndicesGrid">
+                        <div class="atlas-empty-mini">指数行情加载中...</div>
+                    </div>
+                </div>
+            </section>
+
+            <section class="atlas-graph-card">
+                <div class="atlas-section-head">
+                    <div>
+                        <h2>🧭 三层资金共振拓扑图谱（大盘转折 → 主攻板块 → 中大盘核心中军）</h2>
+                        <span class="atlas-sec-tip">点击板块节点可筛选下方该方向个股；点击个股节点可直接跳转「个股量化看板」深度验图</span>
+                    </div>
+                    <div class="atlas-graph-legend">
+                        <span class="agl-item"><i class="dot pat22"></i>2-2 双阳接力</span>
+                        <span class="agl-item"><i class="dot pat11"></i>1-1 破冰首阳</span>
+                        <span class="agl-item"><i class="dot patrev"></i>强反包 / 平台突破</span>
+                        <span class="agl-item"><i class="dot sec"></i>主攻板块</span>
+                    </div>
+                </div>
+                <div class="atlas-graph-box" id="atlasTopologyChart"></div>
+            </section>
+
+            <section class="atlas-controls-card">
+                <div class="atlas-filter-group">
+                    <span class="afg-label">攻击图谱</span>
+                    <div class="atlas-chip-row" id="atlasPatternFilters">
+                        <button type="button" class="atlas-chip active" data-atlas-pattern="ALL">全部形态</button>
+                        <button type="button" class="atlas-chip" data-atlas-pattern="1-1">🔥 1-1 破冰首阳</button>
+                        <button type="button" class="atlas-chip" data-atlas-pattern="2-2">🚀 2-2 双阳接力</button>
+                        <button type="button" class="atlas-chip" data-atlas-pattern="REVERSAL">⚔️ 强阳反包</button>
+                        <button type="button" class="atlas-chip" data-atlas-pattern="BREAKOUT">📈 平台突破</button>
+                    </div>
+                </div>
+                <div class="atlas-filter-split">
+                    <div class="atlas-filter-group">
+                        <span class="afg-label">流通市值</span>
+                        <div class="atlas-chip-row" id="atlasFloatFilters">
+                            <button type="button" class="atlas-chip" data-atlas-float="50">≥ 50亿</button>
+                            <button type="button" class="atlas-chip active" data-atlas-float="100">≥ 100亿 (默认)</button>
+                            <button type="button" class="atlas-chip" data-atlas-float="200">≥ 200亿</button>
+                            <button type="button" class="atlas-chip" data-atlas-float="500">≥ 500亿</button>
+                        </div>
+                    </div>
+                    <div class="atlas-filter-group">
+                        <span class="afg-label">成交额</span>
+                        <div class="atlas-chip-row" id="atlasAmountFilters">
+                            <button type="button" class="atlas-chip" data-atlas-amt="5">≥ 5亿</button>
+                            <button type="button" class="atlas-chip active" data-atlas-amt="8">≥ 8亿 (默认)</button>
+                            <button type="button" class="atlas-chip" data-atlas-amt="15">≥ 15亿</button>
+                        </div>
+                    </div>
+                    <label class="atlas-buyable-toggle">
+                        <input type="checkbox" id="atlasOnlyBuyable">
+                        <span>仅看未涨停标的（等分歧低吸）</span>
+                    </label>
+                </div>
+                <div class="atlas-status-bar">
+                    <span id="atlasCountSummary">正在构建中大盘共振图谱池...</span>
+                    <button type="button" class="atlas-sector-clear" id="atlasSectorClearBtn" style="display: none;">清除板块筛选 ✕</button>
+                </div>
+            </section>
+
+            <section class="atlas-cards-grid" id="atlasCardsGrid">
+                <div class="atlas-loading-box">正在并发计算中大盘 1-1 / 2-2 攻击图谱与五维技术指标...</div>
+            </section>
+
+            <section class="atlas-bt-card" id="atlasBacktestCard">
+                <div class="atlas-section-head">
+                    <div>
+                        <h2>📊 点时间（Point-in-Time）历史反弹窗口 · 1-1 / 2-2 统计对照</h2>
+                        <span class="atlas-sec-tip" id="atlasBtMeta">基于活跃股长历史日 K 严格因果回测，检验大盘回调反弹日高容量中大盘表现</span>
+                    </div>
+                </div>
+                <div class="atlas-bt-table-wrap" id="atlasBtTableWrap"></div>
+                <div class="atlas-bt-caveats" id="atlasBtCaveats"></div>
+            </section>
+
+            <footer class="atlas-footer">
+                <p id="atlasDisclaimer">共振攻击图谱为多维客观规则筛选与形态结构描述，不构成未来涨跌承诺或投资建议；请结合分歧承接与结构防守严格风控。</p>
+            </footer>
+        </main>
+`;
+

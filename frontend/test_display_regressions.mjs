@@ -152,6 +152,7 @@ const intradayMod = await import("./pages/intraday/index.js");
 const reportReviewMod = await import("./pages/report/review_view.js");
 const reportFocusMod = await import("./pages/report/focus_view.js");
 const journalMod = await import("./pages/report/journal_view.js");
+const atlasMod = await import("./pages/atlas/index.js");
 const guideMod = await import("./pages/guide/index.js");
 
 const { stockTemplate } = await import("./pages/stock/template.js");
@@ -162,6 +163,7 @@ const { newsTemplate } = await import("./pages/news/template.js");
 const { intradayTemplate } = await import("./pages/intraday/template.js");
 const { reviewTemplate } = await import("./pages/report/review_template.js");
 const { focusTemplate } = await import("./pages/report/focus_template.js");
+const { atlasTemplate } = await import("./pages/atlas/template.js");
 const { guideTemplate } = await import("./pages/guide/template.js");
 
 async function main() {
@@ -187,8 +189,9 @@ async function main() {
     assert.ok(allCss.includes("@media (max-width: 768px)"));
 
     const shellHtml = fs.readFileSync(path.join(__dirname, "index.html"), "utf8");
-    assert.ok(shellHtml.includes('/static/styles/main.css?v=4.2.1'));
-    assert.ok(shellHtml.includes('type="module" src="/static/main.js?v=4.2.1"'));
+    assert.ok(shellHtml.includes('/static/styles/main.css?v=4.3.0'));
+    assert.ok(shellHtml.includes('type="module" src="/static/main.js?v=4.3.0"'));
+    assert.ok(shellHtml.includes('id="tabAtlasView"'));
     assert.ok(shellHtml.includes('id="globalDateBar"'));
     assert.ok(shellHtml.includes('id="globalDateBtn"'));
     assert.ok(shellHtml.includes('id="globalPrevDayBtn"'));
@@ -202,7 +205,7 @@ async function main() {
 
     const allMarkup = [
         shellHtml, stockTemplate, macroTemplate, usMacroTemplate, mrdiTemplate,
-        newsTemplate, intradayTemplate, reviewTemplate, focusTemplate, guideTemplate,
+        newsTemplate, intradayTemplate, reviewTemplate, focusTemplate, atlasTemplate, guideTemplate,
     ].join("\n");
     assert.ok(allMarkup.includes('id="intradayReplayBanner"'));
 
@@ -223,6 +226,8 @@ async function main() {
     assert.deepEqual(mainMod.parseHashRoute("#/stock/300750"), { tab: "stock", opts: { code: "300750" } });
     assert.deepEqual(mainMod.parseHashRoute("#/intraday"), { tab: "intraday", opts: {} });
     assert.deepEqual(mainMod.parseHashRoute("#/guide"), { tab: "guide", opts: {} });
+    assert.deepEqual(mainMod.parseHashRoute("#/atlas"), { tab: "atlas", opts: {} });
+    assert.deepEqual(mainMod.parseHashRoute("#/atlas?date=2026-11-27"), { tab: "atlas", opts: { date: "2026-11-27" } });
     assert.deepEqual(mainMod.parseHashRoute("#/review?date=2026-11-27"), { tab: "review", opts: { date: "2026-11-27" } });
     assert.deepEqual(mainMod.parseHashRoute("#/stock/600519?date=2026-11-27"), { tab: "stock", opts: { code: "600519", date: "2026-11-27" } });
     assert.equal(mainMod.buildHashRoute("review", { date: "2026-11-27" }), "#/review?date=2026-11-27");
@@ -849,7 +854,51 @@ async function main() {
     assert.doesNotMatch(element("globalOuterTicker").innerHTML, /undefined|NaN|高胜率|多头期望/);
     assert.doesNotMatch(element("globalDefenseTicker").innerHTML, /undefined|NaN|高胜率|多头期望/);
 
-    console.log("PASS: ESM architecture, hash router, active-tab poller, modular CSS, score/ICE/factor/screener/news/intraday/journal/guide/resonance/rebound-picks/volume-pulse display regressions");
+    // -----------------------------------------------------------------------
+    // 12. 共振攻击图谱选股 (v4.3.0) 工作区挂载、迷你SVG高亮与契约回归
+    // -----------------------------------------------------------------------
+    assert.ok(allMarkup.includes('id="atlasWorkspace"'));
+    assert.ok(allMarkup.includes('id="atlasTopologyChart"'));
+    assert.ok(allMarkup.includes('id="atlasCardsGrid"'));
+    mainMod.switchWorkspace("atlas", { fromHash: true });
+    assert.equal(element("atlasWorkspace").style.display, "flex");
+    atlasMod.renderAtlasPage({
+        mode: "live",
+        target_date: "2026-12-02",
+        updated_at: "2026-12-02 15:00:00",
+        index_turn_time: "09:45",
+        market_context: {
+            window_code: "rebound_day1",
+            window_label: "🟢 回调反弹第 1 天 · 破冰先手窗",
+            window_desc: "测试窗口描述",
+            position_hint: "25% ~ 40%",
+            resonance_label: "右侧共振确认",
+            indices: [{ symbol: "sh000001", name: "上证指数", today_pct: 1.25, prev_pct: -0.9, drawdown_15d_pct: -3.8 }],
+        },
+        summary: { total: 1, strict_pattern_count: 1, pattern_counts: { "1-1": 1, "2-2": 0, REVERSAL: 0, BREAKOUT: 0 } },
+        graph: { categories: [{ name: "大盘转折" }, { name: "主攻板块" }, { name: "2-2 双阳接力" }, { name: "1-1 破冰首阳" }], nodes: [], links: [] },
+        candidates: [{
+            code: "600036", name: "招商银行", board_name: "银行", price: 38.5, pct: 4.2, ret2_pct: 4.5, vol_ratio: 1.65,
+            float_yi: 750.0, amount_yi: 42.5, is_limit_up: false, buy_status: "可跟踪·分歧低吸", buy_tone: "buyable",
+            primary_pattern: "1-1", primary_label: "🔥 1-1 破冰首阳", pattern_reason: "测试首阳说明",
+            dip_zone: [37.4, 37.9], defense_price: 36.8, score: 82.5, sync_label: "🚀 领涨先手(早8分)",
+            indicators: [{ key: "BBI", status: "bull", detail: "测试" }, { key: "SKDJ", status: "bull", detail: "测试" }],
+            mini_kline: [
+                { date: "2026-12-01", open: 36.8, high: 37.1, low: 36.6, close: 36.95, volume: 1000, bbi: 37.0, highlight: false },
+                { date: "2026-12-02", open: 37.0, high: 38.6, low: 36.9, close: 38.5, volume: 2200, bbi: 37.3, highlight: true },
+            ],
+        }],
+        backtest: { available: true, sample_from: "2016-01-01", sample_to: "2026-12-01", trigger_days: 50, cost_pct: 0.25, strategies: [{ key: "1-1", label: "🔥 1-1 破冰首阳", status: "insufficient_data", n: 2 }] },
+    });
+    assert.match(element("atlasWindowLabel").textContent, /回调反弹第 1 天/);
+    assert.match(element("atlasCardsGrid").innerHTML, /招商银行/);
+    assert.match(element("atlasCardsGrid").innerHTML, /1-1 破冰首阳/);
+    assert.match(element("atlasCardsGrid").innerHTML, /37\.40 ~ 37\.90/);
+    assert.match(element("atlasCardsGrid").innerHTML, /stroke-dasharray="3 2"/);
+    assert.doesNotMatch(element("atlasCardsGrid").innerHTML, /undefined|NaN|高胜率|多头期望/);
+    assert.doesNotMatch(element("atlasBtTableWrap").innerHTML, /undefined|NaN|高胜率|多头期望/);
+
+    console.log("PASS: ESM architecture, hash router, active-tab poller, modular CSS, score/ICE/factor/screener/news/intraday/journal/guide/resonance/rebound-picks/volume-pulse/atlas display regressions");
 }
 
 main().catch((error) => {

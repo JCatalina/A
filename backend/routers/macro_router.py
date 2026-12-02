@@ -115,3 +115,26 @@ def get_global_style_bar(force: bool = Query(False, description="是否跳过短
         logger.exception("global style bar failed")
         return JSONResponse(status_code=500, content={"status": "error", "message": str(e)})
 
+
+@router.get("/api/atlas/picks")
+def get_atlas_picks(
+    date: Optional[str] = Query(None, description="可选历史交易日 YYYY-MM-DD（点时间截断复盘）"),
+    min_float_yi: float = Query(100.0, ge=0, description="最低流通市值门槛(亿元，默认100)"),
+    min_amount_yi: float = Query(8.0, ge=0, description="最低当日成交额门槛(亿元，默认8)"),
+    pattern: Literal["ALL", "1-1", "2-2", "REVERSAL", "BREAKOUT"] = Query("ALL", description="攻击图谱类型筛选"),
+    force: bool = Query(False, description="是否跳过短TTL缓存强制重算"),
+):
+    """共振攻击图谱选股: 大盘转折窗口 × 主攻板块 × 中大盘 1-1/2-2 攻击图谱 × 五维技术指标共振"""
+    try:
+        data = services.atlas_picker_engine.build(
+            force=force,
+            target_date=date,
+            min_float_yi=min_float_yi,
+            min_amount_yi=min_amount_yi,
+            pattern=pattern,
+        )
+        return {"status": "success", "data": data}
+    except Exception as e:
+        logger.exception("atlas picks failed")
+        return JSONResponse(status_code=500, content={"status": "error", "message": str(e)})
+

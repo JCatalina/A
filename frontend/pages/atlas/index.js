@@ -1,0 +1,483 @@
+/**
+ * 共振攻击图谱选股工作区 (v4.3.0)
+ * 指数转折共振 × 主攻板块 × 中大盘 1-1/2-2 攻击图谱 × BBI/SKDJ/DMI/OBV/MFI 联合过滤
+ */
+import { escapeHtml } from "../../core/format.js";
+import { getOrInitChart } from "../../core/charts.js";
+import { registerWorkspace } from "../../core/poller.js";
+import { store, navigateToStock } from "../../core/store.js";
+import { atlasTemplate } from "./template.js";
+
+let currentPattern = "ALL";
+let currentMinFloat = 100;
+let currentMinAmount = 8;
+let currentSectorFilter = "";
+let onlyBuyable = false;
+let latestPayload = null;
+let atlasRequestId = 0;
+let mountedEl = null;
+
+function fmtPct(v) {
+    if (v == null || !Number.isFinite(Number(v))) return "--";
+    const n = Number(v);
+    return `${n >= 0 ? "+" : ""}${n.toFixed(2)}%`;
+}
+
+function pctToneClass(v) {
+    if (v == null || !Number.isFinite(Number(v))) return "flat";
+    return Number(v) > 0 ? "up" : (Number(v) < 0 ? "down" : "flat");
+}
+
+function patternBadgeClass(pat) {
+    if (pat === "2-2") return "pat-22";
+    if (pat === "1-1") return "pat-11";
+    if (pat === "REVERSAL") return "pat-rev";
+    if (pat === "BREAKOUT") return "pat-brk";
+    return "pat-plain";
+}
+
+/**
+ * 渲染最近 12 根 K 线 + BBI 曲线 + 底部量柱 SVG，用光框高亮标出 1-1 / 2-2 进攻阳线
+ */
+export function renderMiniKlineSvg(bars = []) {
+    if (!Array.isArray(bars) || !bars.length) {
+        return `<div class="atlas-mini-empty">暂无 K 线序列</div>`;
+    }
+    const W = 280;
+    const H = 98;
+    const padX = 8;
+    const kTop = 10;
+    const kBottom = 68;
+    const vTop = 74;
+    const vBottom = 93;
+
+    let minP = Infinity;
+    let maxP = -Infinity;
+    let maxV = 0;
+    for (const b of bars) {
+        const vals = [b.low, b.high, b.bbi].filter(x => x != null && Number.isFinite(Number(x)));
+        for (const v of vals) {
+            minP = Math.min(minP, Number(v));
+            maxP = Math.max(maxP, Number(v));
+        }
+        maxV = Math.max(maxV, Number(b.volume) || 0);
+    }
+    if (!Number.isFinite(minP) || !Number.isFinite(maxP) || maxP <= minP) {
+        minP = 0;
+        maxP = 1;
+    }
+    const padP = (maxP - minP) * 0.08 || 0.1;
+    minP -= padP;
+    maxP += padP;
+    const yPrice = (p) => kBottom - ((Number(p) - minP) / (maxP - minP)) * (kBottom - kTop);
+
+    const n = bars.length;
+    const step = (W - padX * 2) / Math.max(1, n);
+    const bodyW = Math.max(5, Math.min(11, step * 0.56));
+
+    const hlIndices = [];
+    const candles = [];
+    const vols = [];
+    const bbiPts = [];
+
+    bars.forEach((b, idx) => {
+        const cx = padX + (idx + 0.5) * step;
+        const o = Number(b.open ?? b.close ?? 0);
+        const c = Number(b.close ?? o);
+        const h = Number(b.high ?? Math.max(o, c));
+        const l = Number(b.low ?? Math.min(o, c));
+        const isUp = c >= o;
+        const color = isUp ? "#dc2626" : "#059669";
+
+        const yh = yPrice(h);
+        const yl = yPrice(l);
+        const yo = yPrice(o);
+        const yc = yPrice(c);
+        const topY = Math.min(yo, yc);
+        const rectH = Math.max(2, Math.abs(yo - yc));
+
+        if (b.highlight) hlIndices.push(idx);
+        candles.push(
+            `<line x1="${cx.toFixed(1)}" y1="${yh.toFixed(1)}" x2="${cx.toFixed(1)}" y2="${yl.toFixed(1)}" stroke="${color}" stroke-width="1.2"/>`
+            + `<rect x="${(cx - bodyW / 2).toFixed(1)}" y="${topY.toFixed(1)}" width="${bodyW.toFixed(1)}" height="${rectH.toFixed(1)}" rx="1" fill="${color}"/>`
+        );
+
+        const volVal = Number(b.volume) || 0;
+        const vh = maxV > 0 ? Math.max(2, (volVal / maxV) * (vBottom - vTop)) : 2;
+        vols.push(
+            `<rect x="${(cx - bodyW / 2).toFixed(1)}" y="${(vBottom - vh).toFixed(1)}" width="${bodyW.toFixed(1)}" height="${vh.toFixed(1)}" rx="1" fill="${color}" opacity="0.55"/>`
+        );
+
+        if (b.bbi != null && Number.isFinite(Number(b.bbi))) {
+            bbiPts.push(`${cx.toFixed(1)},${yPrice(b.bbi).toFixed(1)}`);
+        }
+    });
+
+    let hlBox = "";
+    if (hlIndices.length) {
+        const firstIdx = hlIndices[0];
+        const lastIdx = hlIndices[hlIndices.length - 1];
+        const bx = padX + firstIdx * step + 1;
+        const bw = (lastIdx - firstIdx + 1) * step - 2;
+        hlBox = `<rect x="${bx.toFixed(1)}" y="4" width="${Math.max(12, bw).toFixed(1)}" height="${(vBottom - 1).toFixed(1)}" rx="4" fill="rgba(217, 119, 6, 0.10)" stroke="#d97706" stroke-width="1.3" stroke-dasharray="3 2"/>`;
+    }
+
+    const bbiLine = bbiPts.length >= 2
+        ? `<polyline points="${bbiPts.join(" ")}" fill="none" stroke="#0284c7" stroke-width="1.4" stroke-linejoin="round"/>`
+        : "";
+
+    return `
+        <svg class="atlas-mini-svg" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" aria-label="12日K线图谱">
+            ${hlBox}
+            <line x1="${padX}" y1="${kBottom + 3}" x2="${W - padX}" y2="${kBottom + 3}" stroke="#e2e8f0" stroke-width="0.8"/>
+            ${vols.join("")}
+            ${candles.join("")}
+            ${bbiLine}
+        </svg>`;
+}
+
+function renderTopologyChart(graph) {
+    const el = document.getElementById("atlasTopologyChart");
+    if (!el) return;
+    if (!graph || !Array.isArray(graph.nodes) || graph.nodes.length <= 1) {
+        el.innerHTML = `<div class="atlas-graph-empty">当前筛选门槛下暂无满足条件的三层攻击节点，可尝试放宽流通市值或切换图谱类型。</div>`;
+        return;
+    }
+    if (el.querySelector(".atlas-graph-empty")) el.innerHTML = "";
+    const chart = getOrInitChart(el);
+    if (!chart) return;
+
+    const palette = ["#0284c7", "#0ea5e9", "#dc2626", "#d97706", "#7c3aed", "#64748b"];
+    const option = {
+        tooltip: {
+            trigger: "item",
+            backgroundColor: "rgba(15, 23, 42, 0.94)",
+            borderColor: "#334155",
+            textStyle: { color: "#f8fafc", fontSize: 12 },
+            formatter: (params) => {
+                if (params.dataType !== "node") return "";
+                const d = params.data || {};
+                const m = d.meta || {};
+                if (d.node_type === "index") {
+                    return `<strong>${escapeHtml(d.name)}</strong><br/>${escapeHtml(m.desc || "")}<br/>参考仓位：${escapeHtml(m.position_hint || "--")}`;
+                }
+                if (d.node_type === "sector") {
+                    return `<strong>板块：${escapeHtml(d.name)}</strong><br/>涨幅：${fmtPct(m.pct)} ｜ 净流：${m.net_yi != null ? `${m.net_yi}亿` : "--"}<br/>入选核心股：${m.matched_count || 0} 只（点击筛选）`;
+                }
+                return `<strong>${escapeHtml(d.stock_name || d.name)} (${escapeHtml(d.code || "")})</strong><br/>图谱：${escapeHtml(m.pattern || "--")} ｜ 评分：${m.score ?? "--"} 分<br/>涨幅：${fmtPct(m.pct)} ｜ 成交额：${m.amount_yi ?? "--"}亿 ｜ 流通：${m.float_yi != null ? `${m.float_yi}亿` : "历史面板"}<br/>状态：${escapeHtml(m.buy_status || "--")}（点击查看个股看板）`;
+            },
+        },
+        series: [{
+            type: "graph",
+            layout: "none",
+            roam: false,
+            left: "4%",
+            right: "14%",
+            top: 20,
+            bottom: 20,
+            categories: (graph.categories || []).map((c, idx) => ({
+                name: c.name,
+                itemStyle: { color: palette[idx % palette.length] },
+            })),
+            data: (graph.nodes || []).map(n => ({
+                ...n,
+                label: {
+                    show: true,
+                    position: n.node_type === "stock" ? "right" : (n.node_type === "index" ? "bottom" : "top"),
+                    color: "#0f172a",
+                    fontSize: n.node_type === "stock" ? 11 : 12,
+                    fontWeight: n.node_type === "stock" ? 600 : 700,
+                },
+            })),
+            links: (graph.links || []).map(l => ({
+                ...l,
+                lineStyle: { color: "#94a3b8", width: 1.4, curveness: 0.14, opacity: 0.72 },
+            })),
+            emphasis: { focus: "adjacency", lineStyle: { width: 2.5, color: "#0284c7" } },
+        }],
+    };
+    chart.setOption(option, true);
+
+    chart.off("click");
+    chart.on("click", (params) => {
+        if (params.dataType !== "node") return;
+        const d = params.data || {};
+        if (d.node_type === "sector" && d.board_name) {
+            currentSectorFilter = currentSectorFilter === d.board_name ? "" : d.board_name;
+            if (latestPayload) renderAtlasPage(latestPayload, { skipGraph: true });
+        } else if (d.node_type === "stock" && d.code) {
+            navigateToStock(d.code);
+        }
+    });
+}
+
+function renderBacktest(bt) {
+    const wrap = document.getElementById("atlasBtTableWrap");
+    const metaEl = document.getElementById("atlasBtMeta");
+    const cavEl = document.getElementById("atlasBtCaveats");
+    if (!wrap) return;
+
+    if (!bt || !bt.available) {
+        wrap.innerHTML = `<div class="atlas-empty-mini">${escapeHtml(bt?.message || "暂无足够点时间历史回测样本。")}</div>`;
+        if (cavEl) cavEl.innerHTML = "";
+        return;
+    }
+    if (metaEl) {
+        metaEl.textContent = `区间 ${bt.sample_from} ~ ${bt.sample_to} · 触发反弹窗口 ${bt.trigger_days || 0} 天 · 已扣双边 ${bt.cost_pct}% 交易成本`;
+    }
+    const rowsHtml = (bt.strategies || []).map(s => {
+        if (s.status !== "ok") {
+            return `<tr><td>${escapeHtml(s.label)}</td><td>${s.n || 0}</td><td colspan="6" class="bt-insufficient">样本不足（&lt; 5 条），暂不输出统计均值</td></tr>`;
+        }
+        return `<tr>
+            <td><strong>${escapeHtml(s.label)}</strong></td>
+            <td>${s.n}</td>
+            <td class="${pctToneClass(s.t1_avg_pct)}">${fmtPct(s.t1_avg_pct)}</td>
+            <td>${s.t1_win_pct != null ? `${s.t1_win_pct}%` : "--"}</td>
+            <td class="${pctToneClass(s.t3_avg_pct)}">${fmtPct(s.t3_avg_pct)}</td>
+            <td>${s.t3_win_pct != null ? `${s.t3_win_pct}%` : "--"}</td>
+            <td class="${pctToneClass(s.t5_avg_pct)}">${fmtPct(s.t5_avg_pct)}</td>
+            <td class="${pctToneClass(s.t3_alpha_pct)}">${s.t3_alpha_pct != null ? fmtPct(s.t3_alpha_pct) : "基准"}</td>
+        </tr>`;
+    }).join("");
+
+    wrap.innerHTML = `
+        <table class="atlas-bt-table">
+            <thead>
+                <tr>
+                    <th>图谱形态（高容量中大盘）</th>
+                    <th>触发样本数</th>
+                    <th>T+1 均值</th>
+                    <th>T+1 正收益占比</th>
+                    <th>T+3 均值</th>
+                    <th>T+3 正收益占比</th>
+                    <th>T+5 均值</th>
+                    <th>T+3 超额对照</th>
+                </tr>
+            </thead>
+            <tbody>${rowsHtml}</tbody>
+        </table>`;
+    if (cavEl) {
+        cavEl.innerHTML = (bt.caveats || []).map(c => `<p>• ${escapeHtml(c)}</p>`).join("");
+    }
+}
+
+export function renderAtlasPage(data, opts = {}) {
+    if (!data) return;
+    latestPayload = data;
+    const mkt = data.market_context || {};
+
+    const timeEl = document.getElementById("atlasUpdateTime");
+    if (timeEl) {
+        timeEl.textContent = data.mode === "history"
+            ? `历史截面 ${data.target_date || "--"}`
+            : `更新于 ${data.updated_at || "--"}`;
+    }
+
+    const replayBanner = document.getElementById("atlasReplayBanner");
+    const replayText = document.getElementById("atlasReplayText");
+    if (replayBanner) {
+        const isHist = data.mode === "history";
+        replayBanner.style.display = isHist ? "flex" : "none";
+        if (isHist && replayText && data.history_note) replayText.textContent = data.history_note;
+    }
+
+    const winLabel = document.getElementById("atlasWindowLabel");
+    if (winLabel) winLabel.textContent = mkt.window_label || "大盘共振窗口待评估";
+    const winDesc = document.getElementById("atlasWindowDesc");
+    if (winDesc) winDesc.textContent = mkt.window_desc || "";
+    const posHint = document.getElementById("atlasPosHint");
+    if (posHint) posHint.textContent = mkt.position_hint || "--";
+    const resLbl = document.getElementById("atlasResonanceLabel");
+    if (resLbl) resLbl.textContent = mkt.resonance_label || "--";
+    const turnEl = document.getElementById("atlasTurnTime");
+    if (turnEl) turnEl.textContent = data.index_turn_time || (data.mode === "history" ? "历史模式不涉及" : "暂未触发日内统一拐点");
+
+    const idxGrid = document.getElementById("atlasIndicesGrid");
+    if (idxGrid) {
+        idxGrid.innerHTML = (mkt.indices || []).map(idx => `
+            <div class="atlas-idx-mini">
+                <div class="aim-top">
+                    <span class="aim-name">${escapeHtml(idx.name || idx.symbol)}</span>
+                    <span class="aim-chg ${pctToneClass(idx.today_pct)}">${fmtPct(idx.today_pct)}</span>
+                </div>
+                <div class="aim-sub">
+                    <span>昨 ${fmtPct(idx.prev_pct)}</span>
+                    <span>15日回撤 ${idx.drawdown_15d_pct != null ? `${idx.drawdown_15d_pct}%` : "--"}</span>
+                </div>
+            </div>`).join("");
+    }
+
+    if (!opts.skipGraph) renderTopologyChart(data.graph);
+
+    let list = Array.isArray(data.candidates) ? data.candidates : [];
+    if (currentSectorFilter) list = list.filter(c => c.board_name === currentSectorFilter);
+    if (onlyBuyable) list = list.filter(c => !c.is_limit_up);
+
+    const clearBtn = document.getElementById("atlasSectorClearBtn");
+    if (clearBtn) {
+        clearBtn.style.display = currentSectorFilter ? "inline-flex" : "none";
+        if (currentSectorFilter) clearBtn.textContent = `板块：${currentSectorFilter} ✕`;
+    }
+
+    const sumEl = document.getElementById("atlasCountSummary");
+    const patCounts = data.summary?.pattern_counts || {};
+    if (sumEl) {
+        sumEl.textContent = `当前筛选共 ${list.length} 只中大盘核心标的 · 1-1 首阳 ${patCounts["1-1"] || 0} 只 · 2-2 双阳 ${patCounts["2-2"] || 0} 只 · 反包 ${patCounts.REVERSAL || 0} 只 · 突破 ${patCounts.BREAKOUT || 0} 只`;
+    }
+
+    const cardsEl = document.getElementById("atlasCardsGrid");
+    if (cardsEl) {
+        if (!list.length) {
+            cardsEl.innerHTML = `<div class="atlas-empty-box">当前门槛（流通市值 ≥ ${currentMinFloat}亿 / 成交额 ≥ ${currentMinAmount}亿）下暂无命中该图谱的标的；可点击上方「全部形态」或调低至「≥ 50亿」查看扩展观察池。</div>`;
+        } else {
+            cardsEl.innerHTML = list.map(c => {
+                const patCls = patternBadgeClass(c.primary_pattern);
+                const floatText = c.float_yi != null ? `${c.float_yi}亿` : "历史面板";
+                const dipTxt = Array.isArray(c.dip_zone) && c.dip_zone.length === 2
+                    ? `${c.dip_zone[0].toFixed(2)} ~ ${c.dip_zone[1].toFixed(2)}`
+                    : "--";
+                const indHtml = (c.indicators || []).map(it =>
+                    `<span class="atlas-ind-pill st-${escapeHtml(it.status)}" title="${escapeHtml(it.detail || "")}">${escapeHtml(it.key)}·${escapeHtml(it.status === "bull" ? "强" : (it.status === "warn" ? "高" : "平"))}</span>`
+                ).join("");
+                return `
+                <article class="atlas-stock-card" data-code="${escapeHtml(c.code)}">
+                    <div class="asc-head">
+                        <div class="asc-title-group">
+                            <button type="button" class="asc-stock-link" data-jump-code="${escapeHtml(c.code)}" title="打开个股量化看板">
+                                ${escapeHtml(c.name)} <small>${escapeHtml(c.code)}</small>
+                            </button>
+                            <span class="asc-pat-badge ${patCls}">${escapeHtml(c.primary_label)}</span>
+                            <span class="asc-board-tag">${escapeHtml(c.board_name || "主线")}</span>
+                        </div>
+                        <div class="asc-score-wrap">
+                            <span class="asc-score-num">${c.score ?? "--"}</span><small>分</small>
+                        </div>
+                    </div>
+                    <div class="asc-metrics-row">
+                        <span class="asc-chg ${pctToneClass(c.pct)}">${fmtPct(c.pct)}</span>
+                        <span>2日 ${fmtPct(c.ret2_pct)}</span>
+                        <span>量比 <strong>${c.vol_ratio != null ? `${c.vol_ratio}x` : "--"}</strong></span>
+                        <span>成交 <strong>${c.amount_yi != null ? `${c.amount_yi}亿` : "--"}</strong></span>
+                        <span>流通 <strong>${floatText}</strong></span>
+                        <span class="asc-buy-tag tone-${escapeHtml(c.buy_tone || "buyable")}">${escapeHtml(c.buy_status || "可跟踪")}</span>
+                    </div>
+                    ${c.sync_label && c.sync_label !== "—" ? `<div class="asc-sync-row">分时先手：<strong>${escapeHtml(c.sync_label)}</strong></div>` : ""}
+                    <div class="asc-svg-wrap">${renderMiniKlineSvg(c.mini_kline)}</div>
+                    <p class="asc-pat-reason">${escapeHtml(c.pattern_reason || "")}</p>
+                    <div class="asc-dip-box">
+                        <span>🎯 分歧低吸区：<strong>${dipTxt}</strong></span>
+                        <span>🛡️ 结构防守：<strong>${c.defense_price != null ? Number(c.defense_price).toFixed(2) : "--"}</strong></span>
+                    </div>
+                    <div class="asc-ind-row">${indHtml}</div>
+                </article>`;
+            }).join("");
+        }
+    }
+
+    renderBacktest(data.backtest);
+    const disc = document.getElementById("atlasDisclaimer");
+    if (disc && data.disclaimer) disc.textContent = data.disclaimer;
+}
+
+export async function loadAtlasPicks(force = false) {
+    const reqId = ++atlasRequestId;
+    const params = new URLSearchParams({
+        min_float_yi: String(currentMinFloat),
+        min_amount_yi: String(currentMinAmount),
+        pattern: currentPattern,
+    });
+    if (store.selectedDate) params.set("date", store.selectedDate);
+    if (force) params.set("force", "true");
+
+    try {
+        const res = await fetch(`/api/atlas/picks?${params.toString()}`);
+        const json = await res.json();
+        if (reqId !== atlasRequestId) return;
+        if (!res.ok || json.status !== "success" || !json.data) {
+            const cardsEl = document.getElementById("atlasCardsGrid");
+            if (cardsEl) cardsEl.innerHTML = `<div class="atlas-empty-box">暂未能获取共振图谱数据，请稍后重试。</div>`;
+            return;
+        }
+        store.atlasData = json.data;
+        renderAtlasPage(json.data);
+    } catch (err) {
+        if (reqId !== atlasRequestId) return;
+        console.warn("loadAtlasPicks failed:", err);
+    }
+}
+
+function bindAtlasEvents() {
+    document.querySelectorAll("#atlasPatternFilters .atlas-chip").forEach(btn => {
+        btn.addEventListener("click", () => {
+            document.querySelectorAll("#atlasPatternFilters .atlas-chip").forEach(b => b.classList.remove("active"));
+            btn.classList.add("active");
+            currentPattern = btn.dataset.atlasPattern || "ALL";
+            loadAtlasPicks(false);
+        });
+    });
+    document.querySelectorAll("#atlasFloatFilters .atlas-chip").forEach(btn => {
+        btn.addEventListener("click", () => {
+            document.querySelectorAll("#atlasFloatFilters .atlas-chip").forEach(b => b.classList.remove("active"));
+            btn.classList.add("active");
+            currentMinFloat = Number(btn.dataset.atlasFloat) || 0;
+            loadAtlasPicks(false);
+        });
+    });
+    document.querySelectorAll("#atlasAmountFilters .atlas-chip").forEach(btn => {
+        btn.addEventListener("click", () => {
+            document.querySelectorAll("#atlasAmountFilters .atlas-chip").forEach(b => b.classList.remove("active"));
+            btn.classList.add("active");
+            currentMinAmount = Number(btn.dataset.atlasAmt) || 0;
+            loadAtlasPicks(false);
+        });
+    });
+    document.getElementById("atlasOnlyBuyable")?.addEventListener("change", (e) => {
+        onlyBuyable = Boolean(e.target.checked);
+        if (latestPayload) renderAtlasPage(latestPayload, { skipGraph: true });
+    });
+    document.getElementById("atlasSectorClearBtn")?.addEventListener("click", () => {
+        currentSectorFilter = "";
+        if (latestPayload) renderAtlasPage(latestPayload, { skipGraph: true });
+    });
+    document.getElementById("atlasRefreshBtn")?.addEventListener("click", async () => {
+        const btn = document.getElementById("atlasRefreshBtn");
+        btn?.classList.add("is-loading");
+        try {
+            await loadAtlasPicks(true);
+        } finally {
+            btn?.classList.remove("is-loading");
+        }
+    });
+    document.getElementById("atlasCardsGrid")?.addEventListener("click", (e) => {
+        const jump = e.target.closest("[data-jump-code]");
+        if (jump?.dataset.jumpCode) {
+            navigateToStock(jump.dataset.jumpCode);
+        }
+    });
+}
+
+export function mount(rootEl) {
+    if (mountedEl) return mountedEl;
+    const tmp = document.createElement("div");
+    tmp.innerHTML = atlasTemplate.trim();
+    mountedEl = tmp.firstElementChild;
+    mountedEl.style.display = "none";
+    rootEl.appendChild(mountedEl);
+
+    bindAtlasEvents();
+    registerWorkspace("atlas", () => loadAtlasPicks(false), 90000, "atlas:poll");
+    return mountedEl;
+}
+
+export function onEnter() {
+    loadAtlasPicks(false);
+}
+
+export function onDateChange() {
+    currentSectorFilter = "";
+    loadAtlasPicks(false);
+}
+
+export function onLeave() {}
+

@@ -9,10 +9,11 @@ export const REPLAY_SUPPORTED_TABS = new Set([
     "review",
     "focus",
     "stock",
+    "atlas",
 ]);
 
 export const store = {
-    activeTab: "index",         // index | us | mrdi | news | intraday | review | focus | stock | guide
+    activeTab: "index",         // index | us | mrdi | news | intraday | review | focus | stock | atlas | guide
     macroSubView: "single",     // single | resonance | volume_pulse
     selectedDate: null,         // null=实时/最新, "YYYY-MM-DD"=历史交易日全局回放
     latestTradingDate: null,    // 最近交易日（来自 /api/market/trading-dates）
@@ -39,6 +40,7 @@ export const store = {
     reboundPicksData: null,
     volumePulseData: null,
     intradayData: null,
+    atlasData: null,
 };
 
 const listeners = new Map();

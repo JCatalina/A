@@ -8,6 +8,7 @@ import os
 import threading
 from typing import Callable, List, Tuple
 
+from atlas_picker_engine import AtlasPickerEngine
 from data_fetcher import DataFetcher
 from factor_engine import FactorEngine
 from global_style_engine import GlobalStyleEngine
@@ -52,6 +53,13 @@ class ServiceContainer:
         )
         self.volume_pulse_engine = VolumePulseEngine()
         self.global_style_engine = GlobalStyleEngine()
+        self.atlas_picker_engine = AtlasPickerEngine(
+            index_engine=self.index_engine,
+            resonance_engine=self.resonance_engine,
+            intraday_engine=self.intraday_engine,
+            rebound_picks_engine=self.rebound_picks_engine,
+            data_fetcher=self.data_fetcher,
+        )
 
 
 services = ServiceContainer()
@@ -90,6 +98,7 @@ def start_prewarm_threads(container: ServiceContainer = services) -> None:
         ("rebound-picks-prewarm", container.rebound_picks_engine.build),
         ("volume-pulse-prewarm", container.volume_pulse_engine.build),
         ("global-style-prewarm", container.global_style_engine.get_snapshot),
+        ("atlas-prewarm", container.atlas_picker_engine.build),
     ]
     for name, fn in jobs:
         threading.Thread(
