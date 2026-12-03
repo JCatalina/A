@@ -472,7 +472,7 @@ if __name__ == "__main__":
                 # 验证冷启动回测优先读盘不重算
                 bt_path = os.path.join(td, "atlas_backtest_latest.json")
                 with open(bt_path, "w", encoding="utf-8") as fh:
-                    json.dump({"available": True, "status": "ok", "dual_comparison": {"all": {}}, "marker": "disk"}, fh)
+                    json.dump({"available": True, "status": "ok", "dual_comparison": {"all": {"ACCUM": {}}}, "marker": "disk"}, fh)
                 with patch("atlas_picker_engine.BACKTEST_REPORT_PATH", bt_path):
                     bt_res = compute_atlas_pit_backtest(panel_path=missing_panel)
                     self.assertEqual(bt_res.get("marker"), "disk")
@@ -550,3 +550,111 @@ if __name__ == "__main__":
                     self.assertEqual(eng.warm_recent_history_snapshots(days=3, pause_sec=0.0), 0)
                 finally:
                     eng._history_warm_lock.release()
+
+    def test_accum_pattern_detects_deep_drop_smart_money_accumulation(self):
+        import numpy as np
+        import pandas as pd
+        from atlas_picker_engine import detect_attack_patterns
+
+        # 构造 45 日走势: 前期从 100 跌至 60 (-40%), 近4日出现放量建仓阳 + 缩量长下影站稳BBI
+        n = 45
+        closes = np.concatenate([
+            np.linspace(100.0, 96.0, 10),
+            np.linspace(95.0, 62.0, 28),
+            np.array([61.0, 61.5, 68.0, 67.2, 67.8, 69.5, 70.2]),
+        ])
+        opens = closes * 0.995
+        highs = np.maximum(opens, closes) * 1.01
+        lows = np.minimum(opens, closes) * 0.99
+        vols = np.full(n, 1e6, dtype=float)
+
+        # 第 -4 日 (index -4) 为放量建仓大阳 (+10.5%, 量比 > 2)
+        opens[-4] = 61.8
+        closes[-4] = 68.0
+        highs[-4] = 68.5
+        lows[-4] = 61.5
+        vols[-4] = 2.6e6
+        # 第 -3 日缩量假阴洗盘不破底
+        opens[-3] = 68.2
+        closes[-3] = 67.2
+        vols[-3] = 1.1e6
+        # 最后一日长下影温和阳线站稳 BBI
+        opens[-1] = 69.8
+        closes[-1] = 70.2
+        highs[-1] = 70.6
+        lows[-1] = 68.1
+        vols[-1] = 1.4e6
+
+        dates = pd.bdate_range("2026-09-01", periods=n).strftime("%Y-%m-%d").tolist()
+        df = pd.DataFrame({
+            "date": dates,
+            "open": opens,
+            "high": highs,
+            "low": lows,
+            "close": closes,
+            "volume": vols,
+            "amount": vols * closes,
+        })
+        pat = detect_attack_patterns(df, code="300394")
+        self.assertIn("ACCUM", pat["matched_patterns"])
+        self.assertEqual(pat["primary_pattern"], "ACCUM")
+        self.assertIn("潜伏", pat["entry_hint"])
+
+    def test_accum_pattern_rejects_high_chase_without_drawdown(self):
+        import numpy as np
+        import pandas as pd
+        from atlas_picker_engine import detect_attack_patterns
+
+        # 构造单边慢牛上涨 (无深跌), 不应误触 ACCUM
+        n = 45
+        closes = np.linspace(50.0, 75.0, n)
+        opens = closes * 0.99
+        highs = closes * 1.01
+        lows = opens * 0.99
+        vols = np.full(n, 1e6, dtype=float)
+        vols[-3] = 2.0e6
+        closes[-3] = closes[-4] * 1.05
+
+        dates = pd.bdate_range("2026-09-01", periods=n).strftime("%Y-%m-%d").tolist()
+        df = pd.DataFrame({
+            "date": dates,
+            "open": opens,
+            "high": highs,
+            "low": lows,
+            "close": closes,
+            "volume": vols,
+            "amount": vols * closes,
+        })
+        pat = detect_attack_patterns(df, code="300394")
+        self.assertNotIn("ACCUM", pat["matched_patterns"])
+
+    def test_quick_prefilter_allows_accum_and_backtest_has_accum_key(self):
+        import tempfile
+        import numpy as np
+        from atlas_picker_engine import _load_panel_matrix_cached, _quick_attack_prefilter, compute_atlas_pit_backtest
+
+        with tempfile.TemporaryDirectory() as td:
+            panel_path = os.path.join(td, "panel.npz")
+            T, N = 65, 35
+            dates = [f"2026-{(i // 28) + 1:02d}-{(i % 28) + 1:02d}" for i in range(T)]
+            codes = [f"6003{i:02d}" for i in range(N)]
+            C = np.full((T, N), 20.0, dtype=np.float32)
+            # 第 0 只构造深跌至 14 后回升到 15.8 (超过 BBI 且距高点回撤 >= 20%)
+            C[:20, 0] = 24.0
+            C[20:45, 0] = np.linspace(23.5, 14.0, 25)
+            C[45:49, 0] = np.array([14.2, 15.0, 15.3, 15.6])
+            C[49, 0] = 15.8
+            O = C * 0.995
+            H = C * 1.01
+            L = C * 0.985
+            L[49, 0] = 15.2  # 明显下影线
+            V = np.full((T, N), 1e7, dtype=np.float32)
+            A = np.full((T, N), 8e8, dtype=np.float32)
+            np.savez_compressed(panel_path, dates=np.array(dates, dtype="U10"), codes=np.array(codes, dtype="U6"),
+                                open=O, high=H, low=L, close=C, volume=V, amount=A, raw_close=C)
+            bundle = _load_panel_matrix_cached(panel_path)
+            self.assertIsNotNone(bundle)
+            self.assertTrue(_quick_attack_prefilter(bundle, 49, 0))
+            bt = compute_atlas_pit_backtest(panel_path=panel_path, min_samples=1, force=True)
+            self.assertTrue(bt.get("available"))
+            self.assertIn("ACCUM", bt["dual_comparison"]["all"])

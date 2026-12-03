@@ -233,6 +233,7 @@
 .agl-item .dot.pat22 { background: #dc2626; }
 .agl-item .dot.pat11 { background: #d97706; }
 .agl-item .dot.patrev { background: #7c3aed; }
+.agl-item .dot.patacc { background: #0d9488; }
 .agl-item .dot.sec { background: #0ea5e9; }
 
 .atlas-graph-box {
@@ -377,6 +378,7 @@
 .asc-pat-badge.pat-11 { background: rgba(217, 119, 6, 0.14); color: #b45309; }
 .asc-pat-badge.pat-rev { background: rgba(124, 58, 237, 0.12); color: #6d28d9; }
 .asc-pat-badge.pat-brk { background: rgba(2, 132, 199, 0.12); color: #0369a1; }
+.asc-pat-badge.pat-acc { background: rgba(13, 148, 136, 0.14); color: #0f766e; }
 .asc-pat-badge.pat-plain { background: var(--bg-subtle); color: var(--color-text-muted); }
 
 .asc-board-tag {

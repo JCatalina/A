@@ -10,7 +10,7 @@ export const atlasTemplate = `
                     <div class="atlas-hero-title-wrap">
                         <span class="atlas-eyebrow">ATLAS RESONANCE · 指数 × 板块 × 中大盘 1-1/2-2 × 五维指标</span>
                         <h1 class="atlas-title">大盘转折共振 · 中大盘中军攻击图谱选股</h1>
-                        <p class="atlas-subtitle">在大盘回调后的反弹第 1～2 天，聚焦高辨识度主攻方向里的中大盘核心中军，捕捉 <strong>1-1 破冰首阳</strong> 与 <strong>2-2 双阳接力</strong>，配合 BBI/SKDJ/DMI/OBV/MFI 过滤伪突破，给出分歧低吸观察区与结构防守位。</p>
+                        <p class="atlas-subtitle">在大盘回调后的反弹第 1～2 天，聚焦高辨识度主攻方向里的中大盘核心中军，捕捉 <strong>1-1 破冰首阳</strong>、<strong>2-2 双阳接力</strong> 及深跌吸筹阶段的 <strong>🧲 聪明资金潜伏</strong>，配合 BBI/SKDJ/DMI/OBV/MFI 过滤伪突破，给出分歧低吸观察区与结构防守位。</p>
                     </div>
                     <div class="atlas-hero-actions">
                         <span class="atlas-meta-time" id="atlasUpdateTime">同步中...</span>
@@ -46,6 +46,7 @@ export const atlasTemplate = `
                         <span class="agl-item"><i class="dot pat22"></i>2-2 双阳接力</span>
                         <span class="agl-item"><i class="dot pat11"></i>1-1 破冰首阳</span>
                         <span class="agl-item"><i class="dot patrev"></i>强反包 / 平台突破</span>
+                        <span class="agl-item"><i class="dot patacc"></i>聪明资金潜伏</span>
                         <span class="agl-item"><i class="dot sec"></i>主攻板块</span>
                     </div>
                 </div>
@@ -81,6 +82,7 @@ export const atlasTemplate = `
                         <button type="button" class="atlas-chip" data-atlas-pattern="2-2">🚀 2-2 双阳接力</button>
                         <button type="button" class="atlas-chip" data-atlas-pattern="REVERSAL">⚔️ 强阳反包</button>
                         <button type="button" class="atlas-chip" data-atlas-pattern="BREAKOUT">📈 平台突破</button>
+                        <button type="button" class="atlas-chip" data-atlas-pattern="ACCUM">🧲 聪明资金潜伏</button>
                     </div>
                 </div>
                 <div class="atlas-filter-split">

@@ -37,6 +37,7 @@ function patternBadgeClass(pat) {
     if (pat === "1-1") return "pat-11";
     if (pat === "REVERSAL") return "pat-rev";
     if (pat === "BREAKOUT") return "pat-brk";
+    if (pat === "ACCUM") return "pat-acc";
     return "pat-plain";
 }
 
@@ -153,7 +154,7 @@ function renderTopologyChart(graph) {
     const chart = getOrInitChart(el);
     if (!chart) return;
 
-    const palette = ["#0284c7", "#0ea5e9", "#dc2626", "#d97706", "#7c3aed", "#64748b"];
+    const palette = ["#0284c7", "#0ea5e9", "#dc2626", "#d97706", "#7c3aed", "#0d9488", "#64748b"];
     const option = {
         tooltip: {
             trigger: "item",
@@ -233,7 +234,7 @@ function renderBacktest(bt) {
     }
     const dual = bt.dual_comparison && bt.dual_comparison[currentBtRegime];
     if (dual) {
-        const pats = ["2-2", "1-1", "REVERSAL", "BREAKOUT"];
+        const pats = ["2-2", "1-1", "REVERSAL", "BREAKOUT", "ACCUM"];
         const fmtArm = (arm, isDip) => {
             if (!arm || arm.status !== "ok") {
                 return `<td colspan="${isDip ? 7 : 6}" class="bt-insufficient">样本不足（${arm?.n ?? 0} 条）</td>`;
