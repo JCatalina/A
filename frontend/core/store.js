@@ -41,7 +41,29 @@ export const store = {
     volumePulseData: null,
     intradayData: null,
     atlasData: null,
+    lastNonStockOrigin: null,   // { tabKey, label, macroSubView, scrollY }
+    pendingScrollRestore: null, // { tabKey, scrollY }
 };
+
+export function getWorkspaceLabel(tabKey, macroSubView = "single") {
+    if (tabKey === "index") {
+        if (macroSubView === "resonance") return "六指数共振";
+        if (macroSubView === "volume_pulse") return "分时量价脉搏";
+        return "大盘研判";
+    }
+    const map = {
+        us: "美股研判",
+        mrdi: "MRDI 动量共振",
+        news: "金融消息面",
+        intraday: "盘中情绪",
+        review: "A股复盘",
+        focus: "明日重点",
+        atlas: "图谱选股",
+        guide: "专业解说",
+        stock: "个股量化看板",
+    };
+    return map[tabKey] || "大盘研判";
+}
 
 const listeners = new Map();
 
@@ -84,6 +106,21 @@ export function navigateTo(tabKey, opts = {}) {
  */
 export function navigateToStock(code) {
     emit("nav:stock", { code });
+}
+
+/**
+ * 打开右侧宽幅「👁 个股速览抽屉」而不离开当前选股列表
+ * @param {string} code
+ */
+export function openStockQuickView(code) {
+    emit("stock:quick-view", { code });
+}
+
+/**
+ * 从个股看板一键直达跳出前的非个股来源工作区，并恢复其滚动位置
+ */
+export function returnToOriginWorkspace() {
+    emit("nav:return-origin");
 }
 
 /**

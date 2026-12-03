@@ -4,7 +4,7 @@
  * - 盘中定时同步实时行情并计算 5 档触线预警，当日同股同状态去重 Toast + 可选提示音
  */
 import { escapeHtml } from "./format.js";
-import { store, navigateToStock } from "./store.js";
+import { store, navigateToStock, openStockQuickView } from "./store.js";
 import { registerGlobal } from "./poller.js";
 
 const ALERT_TOAST_CODES = new Set(["broken_defense", "in_dip_zone", "hit_target"]);
@@ -206,6 +206,7 @@ function showWatchlistToast(item) {
     `;
     toast.querySelector(".wl-toast-close")?.addEventListener("click", () => toast.remove());
     toast.querySelector(".wl-toast-goto")?.addEventListener("click", () => {
+        toggleWatchlistDrawer(false);
         navigateToStock(item.code);
         toast.remove();
     });
@@ -292,6 +293,7 @@ function renderWatchlistDrawer() {
                 </div>
                 ${it.note ? `<div class="wl-ic-note">${escapeHtml(it.note)}</div>` : ""}
                 <div class="wl-ic-actions">
+                    <button type="button" class="wl-mini-btn" data-wl-peek="${escapeHtml(it.code)}">👁 速览</button>
                     <button type="button" class="wl-mini-btn" data-wl-jump="${escapeHtml(it.code)}">📈 看图</button>
                     <button type="button" class="wl-mini-btn" data-wl-edit="${escapeHtml(it.code)}">${isEditing ? "收起" : "✏️ 设阈值"}</button>
                     <button type="button" class="wl-mini-btn danger" data-wl-del="${escapeHtml(it.code)}">移除</button>
@@ -395,6 +397,12 @@ function bindDrawerEvents() {
     });
 
     document.getElementById("wlListBody")?.addEventListener("click", async (e) => {
+        const peekEl = e.target.closest?.("[data-wl-peek]");
+        if (peekEl?.dataset.wlPeek) {
+            toggleWatchlistDrawer(false);
+            openStockQuickView(peekEl.dataset.wlPeek);
+            return;
+        }
         const jumpEl = e.target.closest?.("[data-wl-jump]");
         if (jumpEl) {
             toggleWatchlistDrawer(false);

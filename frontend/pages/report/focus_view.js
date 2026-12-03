@@ -2,7 +2,7 @@
  * 明日重点关注晨报工作区
  */
 import { escapeHtml, rptPct } from "../../core/format.js";
-import { store, navigateTo, navigateToStock } from "../../core/store.js";
+import { store, navigateTo, navigateToStock, openStockQuickView } from "../../core/store.js";
 import { registerWorkspace } from "../../core/poller.js";
 import { toggleWatchlistStock, isInWatchlist, onWatchlistChange } from "../../core/watchlist.js";
 import { focusTemplate } from "./focus_template.js";
@@ -176,6 +176,7 @@ function renderFocusAtlasSection(summary) {
                   <div class="far-right">
                     <span class="far-px">${w.price != null ? Number(w.price).toFixed(2) : "--"} (${rptPct(w.pct)})</span>
                     <span class="far-lvl">低吸 ${escapeHtml(dipStr)} · 防守 ${w.defense_price != null ? Number(w.defense_price).toFixed(2) : "--"}</span>
+                    <button type="button" class="mini-peek-btn" data-fa-peek="${escapeHtml(w.code)}" title="右侧滑出K线速览">👁 速览</button>
                     <button type="button" class="wl-star-btn ${saved ? "active" : ""}" data-fa-star="${escapeHtml(w.code)}">${saved ? "★ 已自选" : "⭐ 收藏"}</button>
                   </div>
                 </div>`;
@@ -200,6 +201,11 @@ export function mount(rootEl) {
     document.getElementById("focusSections")?.addEventListener("click", async (e) => {
         if (e.target.closest?.("#focusGotoAtlasBtn")) {
             navigateTo("atlas");
+            return;
+        }
+        const peekEl = e.target.closest?.("[data-fa-peek]");
+        if (peekEl?.dataset.faPeek) {
+            openStockQuickView(peekEl.dataset.faPeek);
             return;
         }
         const jumpEl = e.target.closest?.("[data-fa-jump]");

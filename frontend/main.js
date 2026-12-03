@@ -1,9 +1,10 @@
 /**
  * A-QUANT MASTER 前端模块化应用入口（按需挂载 Keep-Alive 工作区 + Hash 路由 + 智能轮询）
  */
-import { store, on, setSelectedDate, REPLAY_SUPPORTED_TABS } from "./core/store.js";
+import { store, on, setSelectedDate, REPLAY_SUPPORTED_TABS, getWorkspaceLabel } from "./core/store.js";
 import { resizeAllCharts } from "./core/charts.js";
 import { notifyTabActivated, startPoller, setWorkspacePollingPaused } from "./core/poller.js";
+import { initStockQuickDrawer, closeStockQuickDrawer } from "./core/stock_drawer.js";
 import { mountHeader } from "./pages/header.js";
 import * as macroPage from "./pages/macro/index.js";
 import * as usPage from "./pages/us_macro/index.js";
@@ -111,6 +112,15 @@ export function switchWorkspace(tabKey, opts = {}) {
     const entry = WORKSPACE_REGISTRY[targetKey];
 
     const prevKey = store.activeTab;
+    if (prevKey && prevKey !== "stock" && targetKey === "stock") {
+        store.lastNonStockOrigin = {
+            tabKey: prevKey,
+            macroSubView: store.macroSubView || "single",
+            label: getWorkspaceLabel(prevKey, store.macroSubView),
+            scrollY: (typeof window !== "undefined" && Number.isFinite(window.scrollY)) ? window.scrollY : 0,
+        };
+    }
+
     if (prevKey && prevKey !== targetKey && mountedWorkspaces.has(prevKey)) {
         try {
             WORKSPACE_REGISTRY[prevKey]?.mod?.onLeave?.();
@@ -142,10 +152,22 @@ export function switchWorkspace(tabKey, opts = {}) {
         console.warn("[main] onEnter error:", targetKey, err);
     }
 
+    const canRestoreScroll = (opts.restoreScroll || (opts.fromHash && prevKey === "stock"))
+        && targetKey !== "stock"
+        && store.lastNonStockOrigin?.tabKey === targetKey;
+    if (canRestoreScroll && typeof window !== "undefined" && typeof window.scrollTo === "function") {
+        const restoreY = Number(store.lastNonStockOrigin.scrollY || 0);
+        setTimeout(() => {
+            try { window.scrollTo({ top: restoreY, behavior: "auto" }); } catch (_) {}
+        }, 50);
+    }
+
     if (!opts.fromHash && typeof window !== "undefined" && window.location) {
         const nextHash = buildHashRoute(targetKey, opts);
         if (window.location.hash !== nextHash) {
-            if (typeof window.history?.replaceState === "function") {
+            if (opts.historyMode === "push" && typeof window.history?.pushState === "function") {
+                window.history.pushState(null, "", nextHash);
+            } else if (typeof window.history?.replaceState === "function") {
                 window.history.replaceState(null, "", nextHash);
             } else {
                 window.location.hash = nextHash;
@@ -159,30 +181,57 @@ export function bootstrapApp() {
     appStarted = true;
 
     mountHeader();
+    initStockQuickDrawer();
 
     for (const [key, reg] of Object.entries(WORKSPACE_REGISTRY)) {
         document.getElementById(reg.tabId)?.addEventListener("click", () => {
-            switchWorkspace(key);
+            closeStockQuickDrawer();
+            switchWorkspace(key, { historyMode: "push" });
         });
     }
 
-    on("nav:go", ({ tabKey, opts }) => switchWorkspace(tabKey, opts || {}));
-    on("nav:stock", ({ code }) => switchWorkspace("stock", { code }));
-    on("nav:macro-index", ({ symbol, market }) => {
-        if (market === "us") {
-            switchWorkspace("us", { symbol });
+    on("nav:go", ({ tabKey, opts }) => {
+        closeStockQuickDrawer();
+        switchWorkspace(tabKey, { historyMode: "push", ...(opts || {}) });
+    });
+    on("nav:stock", ({ code }) => {
+        closeStockQuickDrawer();
+        switchWorkspace("stock", { code, historyMode: "push" });
+    });
+    on("nav:return-origin", () => {
+        closeStockQuickDrawer();
+        const ori = store.lastNonStockOrigin;
+        if (ori && ori.tabKey && ori.tabKey !== "stock") {
+            switchWorkspace(ori.tabKey, {
+                subView: ori.tabKey === "index" ? ori.macroSubView : undefined,
+                restoreScroll: true,
+                historyMode: "push",
+            });
         } else {
-            switchWorkspace("index", { symbol, subView: "single" });
+            switchWorkspace("atlas", { historyMode: "push" });
+        }
+    });
+    on("nav:macro-index", ({ symbol, market }) => {
+        closeStockQuickDrawer();
+        if (market === "us") {
+            switchWorkspace("us", { symbol, historyMode: "push" });
+        } else {
+            switchWorkspace("index", { symbol, subView: "single", historyMode: "push" });
         }
     });
     on("nav:macro-subview", ({ subView }) => {
-        switchWorkspace("index", { subView });
+        closeStockQuickDrawer();
+        switchWorkspace("index", { subView, historyMode: "push" });
     });
     on("macro:subview-changed", (subView) => {
         if (store.activeTab !== "index" || typeof window === "undefined") return;
         const nextHash = buildHashRoute("index", { subView });
-        if (window.location.hash !== nextHash && typeof window.history?.replaceState === "function") {
-            window.history.replaceState(null, "", nextHash);
+        if (window.location.hash !== nextHash) {
+            if (typeof window.history?.pushState === "function") {
+                window.history.pushState(null, "", nextHash);
+            } else if (typeof window.history?.replaceState === "function") {
+                window.history.replaceState(null, "", nextHash);
+            }
         }
     });
     on("date:changed", ({ date }) => {
@@ -209,13 +258,20 @@ export function bootstrapApp() {
     });
 
     if (typeof window !== "undefined") {
-        window.addEventListener("hashchange", () => {
-            const { tab, opts } = parseHashRoute(window.location.hash);
+        let lastBrowserHash = "";
+        const syncFromLocation = () => {
+            const curHash = window.location?.hash || "";
+            if (curHash === lastBrowserHash) return;
+            lastBrowserHash = curHash;
+            closeStockQuickDrawer();
+            const { tab, opts } = parseHashRoute(curHash);
             if ((opts.date || null) !== store.selectedDate) {
                 setSelectedDate(opts.date || null);
             }
             switchWorkspace(tab, { ...opts, fromHash: true });
-        });
+        };
+        window.addEventListener("hashchange", syncFromLocation);
+        window.addEventListener("popstate", syncFromLocation);
         window.addEventListener("resize", () => {
             resizeAllCharts();
         });

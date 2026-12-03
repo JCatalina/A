@@ -45,14 +45,15 @@ export function renderRichThemeCard(th, idx, opts = {}) {
         </div>`;
 
     const renderStockMini = (st) => `
-        <button type="button" class="rc-stock-mini tone-${escapeHtml(st.tone || "seal")}" data-jump-stock="${escapeHtml(st.code || "")}">
+        <div class="rc-stock-mini tone-${escapeHtml(st.tone || "seal")}" data-jump-stock="${escapeHtml(st.code || "")}">
             <div class="rc-st-top">
                 <span class="rc-st-badge tone-${escapeHtml(st.tone || "seal")}">${escapeHtml(st.badge || "")}</span>
                 <strong class="rc-st-name">${escapeHtml(st.name || "")}</strong>
                 <span class="rc-st-pct">${rptPct(st.pct)}</span>
+                <button type="button" class="mini-peek-btn" data-peek-stock="${escapeHtml(st.code || "")}" title="右侧滑出K线速览">👁</button>
             </div>
             <div class="rc-st-meta">${escapeHtml(st.meta || "")}</div>
-        </button>`;
+        </div>`;
 
     let stocksHtml = "";
     if (roleCards.length) {
@@ -75,6 +76,7 @@ export function renderRichThemeCard(th, idx, opts = {}) {
                         <button type="button" class="pick-stock-btn" data-jump-stock="${escapeHtml(c.code || "")}">
                             <b>${escapeHtml(c.name || "")}</b> <small>${escapeHtml(c.code || "")}</small>
                         </button>
+                        <button type="button" class="mini-peek-btn" data-peek-stock="${escapeHtml(c.code || "")}" title="右侧滑出K线速览">👁 速览</button>
                         <span class="pick-role-badge role-${escapeHtml(c.role || "capacity_leader")}">${escapeHtml(c.role_label || "")}</span>
                         ${c.launch_time ? `<span class="rb-cand-launch" title="${escapeHtml(c.sync_label || "")}">⏱ ${escapeHtml(c.launch_time)}</span>` : ""}
                         <span class="rb-cand-pct">${c.pct != null ? rptPct(c.pct) : "—"}</span>

@@ -3,7 +3,7 @@
  */
 import { escapeHtml, rptPct, rptNum } from "../../core/format.js";
 import { createRequestGuard } from "../../core/api.js";
-import { store, navigateToStock } from "../../core/store.js";
+import { store, navigateToStock, openStockQuickView } from "../../core/store.js";
 import { renderRichThemeCard } from "../../core/theme_card.js";
 
 const reboundGuard = createRequestGuard();
@@ -158,10 +158,13 @@ export function renderReboundPicks(d) {
                         <tr>
                             <td class="muted">${idx + 1}</td>
                             <td>
-                                <button type="button" class="pick-stock-btn" data-jump-stock="${escapeHtml(c.code || "")}">
-                                    <strong>${escapeHtml(c.name || "")}</strong>
-                                    <small>${escapeHtml(c.code || "")} →</small>
-                                </button>
+                                <div style="display:flex;align-items:center;gap:6px;">
+                                    <button type="button" class="pick-stock-btn" data-jump-stock="${escapeHtml(c.code || "")}">
+                                        <strong>${escapeHtml(c.name || "")}</strong>
+                                        <small>${escapeHtml(c.code || "")} →</small>
+                                    </button>
+                                    <button type="button" class="mini-peek-btn" data-peek-stock="${escapeHtml(c.code || "")}" title="右侧滑出K线速览">👁</button>
+                                </div>
                             </td>
                             <td>${escapeHtml(c.board_name || "—")}</td>
                             <td><span class="pick-role-badge role-${escapeHtml(c.role || "capacity_leader")}">${escapeHtml(c.role_label || "")}</span></td>
@@ -216,6 +219,11 @@ export function bindReboundPicksEvents() {
                 else expandedRichThemeKeys.add(k);
                 if (store.reboundPicksData) renderReboundPicks(store.reboundPicksData);
             }
+            return;
+        }
+        const peekBtn = e.target.closest("[data-peek-stock]");
+        if (peekBtn?.dataset.peekStock) {
+            openStockQuickView(peekBtn.dataset.peekStock);
             return;
         }
         const stBtn = e.target.closest("[data-jump-stock]");

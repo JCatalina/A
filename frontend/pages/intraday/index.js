@@ -5,7 +5,7 @@ import { escapeHtml, rptPct, rptNum, rptTone, rptCard, fmtSigned, chartTheme } f
 import { createRequestGuard } from "../../core/api.js";
 import { getOrInitChart, resizeCharts } from "../../core/charts.js";
 import { renderRichThemeCard } from "../../core/theme_card.js";
-import { store, navigateToStock, navigateToMacroSubView } from "../../core/store.js";
+import { store, navigateToStock, navigateToMacroSubView, openStockQuickView } from "../../core/store.js";
 import { registerWorkspace } from "../../core/poller.js";
 import { intradayTemplate } from "./template.js";
 
@@ -645,6 +645,11 @@ function bindIntradayEvents() {
         if (ladBtn) {
             intradayLadderViewMode = ladBtn.dataset.ladderMode || "today";
             if (store.intradayData) renderIntradayEcology(store.intradayData);
+            return;
+        }
+        const peekBtn = e.target.closest("[data-peek-stock]");
+        if (peekBtn?.dataset.peekStock) {
+            openStockQuickView(peekBtn.dataset.peekStock);
             return;
         }
         const stBtn = e.target.closest("[data-jump-stock]");

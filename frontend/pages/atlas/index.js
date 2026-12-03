@@ -5,7 +5,7 @@
 import { escapeHtml } from "../../core/format.js";
 import { getOrInitChart, disposeChart } from "../../core/charts.js";
 import { registerWorkspace } from "../../core/poller.js";
-import { store, navigateToStock } from "../../core/store.js";
+import { store, navigateToStock, openStockQuickView } from "../../core/store.js";
 import { toggleWatchlistStock, isInWatchlist, onWatchlistChange } from "../../core/watchlist.js";
 import { atlasTemplate } from "./template.js";
 
@@ -18,6 +18,8 @@ let currentBtRegime = "all";
 let btExpanded = false;
 let onlyBuyable = false;
 let latestPayload = null;
+let latestFetchedAt = 0;
+let latestFetchedDate = "__init__";
 let atlasRequestId = 0;
 let mountedEl = null;
 
@@ -213,7 +215,7 @@ function renderTopologyChart(graph) {
             currentSectorFilter = currentSectorFilter === d.board_name ? "" : d.board_name;
             if (latestPayload) renderAtlasPage(latestPayload, { skipGraph: true });
         } else if (d.node_type === "stock" && d.code) {
-            navigateToStock(d.code);
+            openStockQuickView(d.code);
         }
     });
 }
@@ -402,6 +404,7 @@ export function renderAtlasPage(data, opts = {}) {
                             <span class="asc-board-tag">${escapeHtml(c.board_name || "主线")}</span>
                         </div>
                         <div class="asc-score-wrap">
+                            <button type="button" class="mini-peek-btn" data-peek-code="${escapeHtml(c.code)}" title="右侧滑出K线速览">👁 速览</button>
                             <button type="button" class="wl-star-btn ${isInWatchlist(c.code) ? "active" : ""}" data-atlas-star="${escapeHtml(c.code)}" title="加入或移出个人自选盯盘">${isInWatchlist(c.code) ? "★" : "⭐"}</button>
                             <span class="asc-score-num">${c.score ?? "--"}</span><small>分</small>
                         </div>
@@ -503,7 +506,10 @@ export function renderWatchlist(wl, mode = "live") {
                 <div class="awl-sub-meta">防守 ${w.defense_price != null ? Number(w.defense_price).toFixed(2) : "--"} (垫 +${w.dist_to_defense_pct ?? "--"}%)</div>
             </td>
             <td>
-                <button type="button" class="wl-star-btn ${isInWatchlist(w.code) ? "active" : ""}" data-awl-star="${escapeHtml(w.code)}" title="加入或移出个人自选盯盘">${isInWatchlist(w.code) ? "★ 已自选" : "⭐ 盯盘"}</button>
+                <div style="display:flex;align-items:center;gap:4px;">
+                    <button type="button" class="mini-peek-btn" data-peek-code="${escapeHtml(w.code)}" title="右侧滑出K线速览">👁</button>
+                    <button type="button" class="wl-star-btn ${isInWatchlist(w.code) ? "active" : ""}" data-awl-star="${escapeHtml(w.code)}" title="加入或移出个人自选盯盘">${isInWatchlist(w.code) ? "★ 已自选" : "⭐ 盯盘"}</button>
+                </div>
             </td>
         </tr>`;
     }).join("");
@@ -549,6 +555,8 @@ export async function loadAtlasPicks(force = false) {
             if (cardsEl) cardsEl.innerHTML = `<div class="atlas-empty-box">暂未能获取共振图谱数据，请稍后重试。</div>`;
             return;
         }
+        latestFetchedAt = Date.now();
+        latestFetchedDate = store.selectedDate || null;
         store.atlasData = json.data;
         renderAtlasPage(json.data);
     } catch (err) {
@@ -616,6 +624,11 @@ function bindAtlasEvents() {
             if (latestPayload) renderAtlasPage(latestPayload, { skipGraph: true });
             return;
         }
+        const peek = e.target.closest("[data-peek-code]");
+        if (peek?.dataset.peekCode) {
+            openStockQuickView(peek.dataset.peekCode);
+            return;
+        }
         const jump = e.target.closest("[data-jump-code]");
         if (jump?.dataset.jumpCode) {
             navigateToStock(jump.dataset.jumpCode);
@@ -642,6 +655,11 @@ function bindAtlasEvents() {
                 trigger_date: item.trigger_date || "",
             });
             if (latestPayload) renderWatchlist(latestPayload.watchlist, latestPayload.mode);
+            return;
+        }
+        const peek = e.target.closest("[data-peek-code]");
+        if (peek?.dataset.peekCode) {
+            openStockQuickView(peek.dataset.peekCode);
             return;
         }
         const jump = e.target.closest("[data-jump-code]");
@@ -685,11 +703,16 @@ export function mount(rootEl) {
 }
 
 export function onEnter() {
+    const curDate = store.selectedDate || null;
+    if (latestPayload && latestFetchedDate === curDate && (Date.now() - latestFetchedAt) < 30000) {
+        return;
+    }
     loadAtlasPicks(false);
 }
 
 export function onDateChange() {
     currentSectorFilter = "";
+    latestFetchedAt = 0;
     loadAtlasPicks(false);
 }
 

@@ -4,7 +4,8 @@
 import { escapeHtml, formatCodeBadge } from "../../core/format.js";
 import { createRequestGuard } from "../../core/api.js";
 import { getOrInitChart, resizeCharts } from "../../core/charts.js";
-import { store, on, navigateToMacroSubView } from "../../core/store.js";
+import { fetchStockAnalysisCached, buildStockKlineMarkings } from "../../core/stock_analysis_cache.js";
+import { store, on, navigateToMacroSubView, returnToOriginWorkspace } from "../../core/store.js";
 import { registerWorkspace } from "../../core/poller.js";
 import { toggleWatchlistStock, isInWatchlist, onWatchlistChange } from "../../core/watchlist.js";
 import { stockTemplate } from "./template.js";
@@ -44,6 +45,21 @@ function syncStockWatchlistBtn(code) {
     btn.textContent = saved ? "★ 已自选" : "⭐ 加自选";
 }
 
+function syncStockOriginBar() {
+    const bar = document.getElementById("stockOriginBar");
+    const btn = document.getElementById("stockBackOriginBtn");
+    const tip = document.getElementById("stockOriginTip");
+    if (!bar || !btn) return;
+    const ori = store.lastNonStockOrigin;
+    if (ori && ori.tabKey && ori.tabKey !== "stock") {
+        btn.textContent = `← 返回${ori.label || "上一页"}`;
+        if (tip) tip.textContent = `当前来自「${ori.label || "来源页"}」，点此一键直达原位置（浏览器后退可逐只回退）`;
+        bar.style.display = "flex";
+    } else {
+        bar.style.display = "none";
+    }
+}
+
 function getStockCharts() {
     return {
         klineChartInst: getOrInitChart("klineChart"),
@@ -60,28 +76,28 @@ export async function loadStockAnalysis(code, period = store.currentPeriod, auto
         store.currentStockCode = code;
         store.currentPeriod = period;
 
-        const qs = new URLSearchParams({ code, period });
-        if (dateStr) qs.set("date", dateStr);
-        const res = await fetch(`/api/stock/analysis?${qs.toString()}`);
-        const json = await res.json();
+        const data = await fetchStockAnalysisCached(code, period, dateStr, { force: !!opts.force });
         if (!stockGuard.isLatest(requestId)) return;
         if ((store.selectedDate || null) !== (dateStr || null)) return;
-        if (json.status !== "success" || !json.data) {
+        if (!data) {
             if (typeof alert === "function") alert(dateStr ? `未能获取 ${code} 截至 ${dateStr} 的历史K线数据` : "未能获取股票数据，请检查代码是否正确（如 600519 或 300033）");
             return;
         }
 
-        store.currentStockData = json.data;
-        renderStockSummary(json.data);
-        renderKlineAndSubchart(json.data);
-        renderChipsDistribution(json.data.chips, json.data.price);
-        renderPredictionAndPlan(json.data);
-        renderLevelsMatrix(json.data.clustered_levels);
+        store.currentStockData = data;
+        renderStockSummary(data);
+        renderKlineAndSubchart(data);
+        renderChipsDistribution(data.chips, data.price);
+        renderPredictionAndPlan(data);
+        renderLevelsMatrix(data.clustered_levels);
 
         if (autoScroll && typeof window !== "undefined") {
             window.scrollTo({ top: 0, behavior: "smooth" });
         }
     } catch (e) {
+        if (e?.payload && typeof alert === "function") {
+            alert(dateStr ? `未能获取 ${code} 截至 ${dateStr} 的历史K线数据` : "未能获取股票数据，请检查代码是否正确（如 600519 或 300033）");
+        }
         console.error("Error loading stock analysis", e);
     }
 }
@@ -145,110 +161,11 @@ export function renderKlineAndSubchart(data) {
     const bollLower = rawK.map(item => item.boll_lower);
     const bbiLine = rawK.map(item => item.bbi);
 
-    const markLines = [];
-    const markAreas = [];
-    const markPoints = [];
-
-    const ac = data.atlas_context;
-    if (layers.atlas && ac && store.currentPeriod === "daily") {
-        if (Array.isArray(ac.dip_zone) && ac.dip_zone.length >= 2) {
-            const dLow = Number(ac.dip_zone[0]);
-            const dHigh = Number(ac.dip_zone[1]);
-            if (Number.isFinite(dLow) && Number.isFinite(dHigh) && dLow > 0 && dHigh > 0) {
-                markAreas.push([
-                    {
-                        yAxis: Math.min(dLow, dHigh),
-                        name: "分歧低吸区",
-                        itemStyle: { color: "rgba(245, 158, 11, 0.14)" },
-                        label: { show: true, position: "insideLeft", formatter: `🎯 分歧低吸带 ${dLow.toFixed(2)}~${dHigh.toFixed(2)}`, color: "#b45309", fontSize: 10 },
-                    },
-                    { yAxis: Math.max(dLow, dHigh) },
-                ]);
-            }
-        }
-        const defP = Number(ac.defense_price);
-        if (Number.isFinite(defP) && defP > 0) {
-            markLines.push({
-                yAxis: defP,
-                lineStyle: { color: "#ea580c", type: "dashed", width: 2 },
-                label: {
-                    show: true,
-                    formatter: `🛡️ 图谱防守 ${defP.toFixed(2)}`,
-                    position: "insideStartBottom",
-                    color: "#c2410c",
-                    fontSize: 11,
-                    backgroundColor: "rgba(234, 88, 12, 0.14)",
-                    padding: [2, 6],
-                    borderRadius: 3,
-                },
-            });
-        }
-        if (ac.trigger_date) {
-            const tIdx = dates.indexOf(String(ac.trigger_date).slice(0, 10));
-            if (tIdx >= 0 && rawK[tIdx]) {
-                markPoints.push({
-                    name: "图谱起爆",
-                    coord: [dates[tIdx], rawK[tIdx].low],
-                    value: "🚀 起爆",
-                    symbol: "pin",
-                    symbolSize: 34,
-                    itemStyle: { color: "#d97706" },
-                    label: { fontSize: 10, color: "#fff" },
-                });
-            }
-        }
-    }
-
-    const levels = data.clustered_levels || {};
-    if (layers.support && levels.supports) {
-        levels.supports.forEach((s) => {
-            markLines.push({
-                yAxis: s.center_price,
-                lineStyle: { color: "#059669", type: "dashed", width: s.stars >= 4 ? 2 : 1 },
-                label: {
-                    show: true,
-                    formatter: `${s.label || "S"} 强支撑 ${s.center_price.toFixed(2)} (⭐${s.stars})`,
-                    position: "insideEndBottom",
-                    color: "#059669",
-                    fontSize: 11,
-                    backgroundColor: "rgba(5, 150, 105, 0.12)",
-                    padding: [2, 6],
-                    borderRadius: 3,
-                },
-            });
-            if (s.price_range && s.price_range.length === 2) {
-                markAreas.push([
-                    { yAxis: s.price_range[0], itemStyle: { color: "rgba(5, 150, 105, 0.08)" } },
-                    { yAxis: s.price_range[1] },
-                ]);
-            }
-        });
-    }
-
-    if (layers.resistance && levels.resistances) {
-        levels.resistances.forEach((r) => {
-            markLines.push({
-                yAxis: r.center_price,
-                lineStyle: { color: "#dc2626", type: "dashed", width: r.stars >= 4 ? 2 : 1 },
-                label: {
-                    show: true,
-                    formatter: `${r.label || "R"} 强压力 ${r.center_price.toFixed(2)} (⭐${r.stars})`,
-                    position: "insideEndTop",
-                    color: "#dc2626",
-                    fontSize: 11,
-                    backgroundColor: "rgba(220, 38, 38, 0.12)",
-                    padding: [2, 6],
-                    borderRadius: 3,
-                },
-            });
-            if (r.price_range && r.price_range.length === 2) {
-                markAreas.push([
-                    { yAxis: r.price_range[0], itemStyle: { color: "rgba(220, 38, 38, 0.08)" } },
-                    { yAxis: r.price_range[1] },
-                ]);
-            }
-        });
-    }
+    const { markLines, markAreas, markPoints } = buildStockKlineMarkings(
+        data,
+        store.currentPeriod,
+        layers
+    );
 
     let subSeries = [];
     const subYAxis = {
@@ -796,6 +713,9 @@ function bindStockEvents() {
         layers.atlas = e.target.checked;
         if (store.currentStockData) renderKlineAndSubchart(store.currentStockData);
     });
+    document.getElementById("stockBackOriginBtn")?.addEventListener("click", () => {
+        returnToOriginWorkspace();
+    });
     document.getElementById("stockWatchlistBtn")?.addEventListener("click", async () => {
         const d = store.currentStockData;
         const code = d?.code || store.currentStockCode;
@@ -878,6 +798,7 @@ export function mount(rootEl) {
 }
 
 export function onEnter(opts = {}) {
+    syncStockOriginBar();
     const targetDate = opts?.date !== undefined ? opts.date : store.selectedDate;
     const loadedDate = store.currentStockData?.is_replay ? store.currentStockData.asof_date : null;
     const dateMismatch = (targetDate || null) !== (loadedDate || null);

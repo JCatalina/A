@@ -1002,6 +1002,36 @@ async function main() {
     assert.match(element("atlasBtTableWrap").innerHTML, /70\.8%/);
     assert.doesNotMatch(element("atlasBtTableWrap").innerHTML, /undefined|NaN|高胜率|多头期望/);
 
+    // -----------------------------------------------------------------------
+    // 10. 个股详情快捷返回来源页 + 历史栈 + 速览抽屉事件与 DOM 契约回归
+    // -----------------------------------------------------------------------
+    assert.ok(allMarkup.includes('id="stockOriginBar"'));
+    assert.ok(allMarkup.includes('id="stockBackOriginBtn"'));
+    mainMod.switchWorkspace("atlas", { fromHash: true });
+    storeMod.store.selectedDate = null;
+    mainMod.switchWorkspace("stock", { code: "300394", historyMode: "push" });
+    assert.equal(storeMod.store.lastNonStockOrigin?.tabKey, "atlas");
+    assert.equal(storeMod.store.lastNonStockOrigin?.label, "图谱选股");
+    assert.equal(element("stockOriginBar").style.display, "flex");
+    assert.match(element("stockBackOriginBtn").textContent, /返回图谱选股/);
+
+    // 在个股页内切第二只股票，不应覆盖最初来源工作区
+    mainMod.switchWorkspace("stock", { code: "300502", historyMode: "push" });
+    assert.equal(storeMod.store.lastNonStockOrigin?.tabKey, "atlas");
+    storeMod.returnToOriginWorkspace();
+    assert.equal(storeMod.store.activeTab, "atlas");
+
+    // 校验速览事件与 DOM 抽屉生命周期
+    const drawerMod = await import("./core/stock_drawer.js");
+    drawerMod.initStockQuickDrawer();
+    storeMod.openStockQuickView("300394");
+    assert.equal(drawerMod.isStockQuickDrawerOpen(), true);
+    assert.equal(element("stockQuickDrawer").style.display, "flex");
+    assert.match(element("sqdWatchlistBtn").textContent, /自选/);
+    drawerMod.closeStockQuickDrawer();
+    assert.equal(drawerMod.isStockQuickDrawerOpen(), false);
+    assert.equal(element("stockQuickDrawer").style.display, "none");
+
     console.log("PASS: ESM architecture, hash router, active-tab poller, modular CSS, score/ICE/factor/screener/news/intraday/journal/guide/resonance/rebound-picks/volume-pulse/atlas display regressions");
     process.exit(0);
 }

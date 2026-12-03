@@ -3,6 +3,11 @@ export const stockTemplate = `
 
             <!-- 左侧核心分析看板 (占 70% 宽) -->
             <section class="left-chart-panel">
+                <!-- 返回来源工作区导航条 -->
+                <div class="stock-origin-bar" id="stockOriginBar" style="display: none;">
+                    <button type="button" class="stock-back-btn" id="stockBackOriginBtn">← 返回来源页</button>
+                    <span class="stock-origin-tip" id="stockOriginTip">浏览器后退键可逐级返回</span>
+                </div>
                 <!-- 个股主状态卡片 -->
                 <div class="stock-summary-bar" id="stockSummaryBar">
                     <div class="stock-name-tag">
