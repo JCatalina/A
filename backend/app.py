@@ -56,6 +56,7 @@ async def lifespan(_app: FastAPI):
         resonance_engine=services.resonance_engine,
         rebound_picks_engine=services.rebound_picks_engine,
         volume_pulse_engine=services.volume_pulse_engine,
+        atlas_picker_engine=services.atlas_picker_engine,
     )
     _scheduler.start()
     yield

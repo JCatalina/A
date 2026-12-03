@@ -414,3 +414,139 @@ if __name__ == "__main__":
                     arm = rep["dual_comparison"][rg][pat]
                     self.assertEqual(arm["chase_next_open"]["status"], "insufficient_data")
                     self.assertEqual(arm["dip_3d_entry"]["status"], "insufficient_data")
+
+
+    def test_history_snapshot_and_seed_fallback_and_backtest_disk_cache(self):
+        import json
+        import tempfile
+        import numpy as np
+        from unittest.mock import patch
+        from atlas_picker_engine import AtlasPickerEngine, compute_atlas_pit_backtest
+
+        with tempfile.TemporaryDirectory() as td:
+            seed_path = os.path.join(td, "atlas_seed_120d.npz")
+            snap_dir = os.path.join(td, "snaps")
+            T, N = 50, 12
+            dates = [f"2026-06-{i+1:02d}" if i < 30 else f"2026-07-{i-29:02d}" for i in range(T)]
+            codes = [f"6000{i:02d}" for i in range(N)]
+            base_c = np.full((T, N), 20.0, dtype=np.float32)
+            # 在最后第2天构造一个强阳线满足 1-1 初筛
+            base_o = np.full((T, N), 19.9, dtype=np.float32)
+            base_h = np.full((T, N), 20.2, dtype=np.float32)
+            base_l = np.full((T, N), 19.8, dtype=np.float32)
+            base_v = np.full((T, N), 1e7, dtype=np.float32)
+            base_a = np.full((T, N), 6e8, dtype=np.float32)
+            base_o[-2, 0] = 20.0
+            base_c[-2, 0] = 21.4
+            base_h[-2, 0] = 21.45
+            base_l[-2, 0] = 19.95
+            base_v[-2, 0] = 2.5e7
+            np.savez_compressed(
+                seed_path,
+                dates=np.array(dates, dtype="U10"),
+                codes=np.array(codes, dtype="U6"),
+                open=base_o, high=base_h, low=base_l, close=base_c,
+                volume=base_v, amount=base_a, raw_close=base_c,
+            )
+
+            missing_panel = os.path.join(td, "not_exists.npz")
+            with patch("atlas_picker_engine.DEFAULT_PANEL_PATH", missing_panel), \
+                 patch("atlas_picker_engine.SEED_PANEL_PATH", seed_path):
+                eng = AtlasPickerEngine(panel_path=missing_panel, snapshot_dir=snap_dir)
+                with patch("atlas_picker_engine.detect_market_rebound_window", return_value={
+                    "window_code": "rebound_day1", "window_label": "测试窗口", "window_desc": "测试",
+                    "position_hint": "30%", "resonance_label": "测试", "indices": [],
+                }):
+                    res1 = eng.build(target_date=dates[-1])
+                    self.assertEqual(res1["mode"], "history")
+                    self.assertEqual(res1["target_date"], dates[-1])
+                    snap_file = os.path.join(snap_dir, f"{dates[-1]}.json")
+                    self.assertTrue(os.path.exists(snap_file))
+
+                    # 模拟服务重启 (清空内存缓存), 确认直接走磁盘快照而不调用 _compute_history
+                    eng2 = AtlasPickerEngine(panel_path=missing_panel, snapshot_dir=snap_dir)
+                    with patch.object(eng2, "_compute_history", side_effect=AssertionError("should hit disk snapshot")):
+                        res2 = eng2.build(target_date=dates[-1])
+                        self.assertEqual(res2["target_date"], dates[-1])
+
+                # 验证冷启动回测优先读盘不重算
+                bt_path = os.path.join(td, "atlas_backtest_latest.json")
+                with open(bt_path, "w", encoding="utf-8") as fh:
+                    json.dump({"available": True, "status": "ok", "dual_comparison": {"all": {}}, "marker": "disk"}, fh)
+                with patch("atlas_picker_engine.BACKTEST_REPORT_PATH", bt_path):
+                    bt_res = compute_atlas_pit_backtest(panel_path=missing_panel)
+                    self.assertEqual(bt_res.get("marker"), "disk")
+
+
+    def test_live_panel_asof_and_excludes_today_from_trigger_anchors(self):
+        import tempfile
+        import numpy as np
+        from datetime import datetime as _dt
+        from unittest.mock import patch
+        from atlas_picker_engine import AtlasPickerEngine
+
+        with tempfile.TemporaryDirectory() as td:
+            seed_path = os.path.join(td, "atlas_seed_120d.npz")
+            T, N = 45, 8
+            dates = [f"2026-11-{i+1:02d}" for i in range(30)] + [f"2026-12-{i+1:02d}" for i in range(15)]
+            # dates[-1] = 2026-12-15
+            codes = [f"6001{i:02d}" for i in range(N)]
+            base = np.full((T, N), 20.0, dtype=np.float32)
+            np.savez_compressed(
+                seed_path,
+                dates=np.array(dates, dtype="U10"),
+                codes=np.array(codes, dtype="U6"),
+                open=base, high=base * 1.01, low=base * 0.99, close=base,
+                volume=np.full((T, N), 1e7, dtype=np.float32),
+                amount=np.full((T, N), 6e8, dtype=np.float32),
+                raw_close=base,
+            )
+            missing_panel = os.path.join(td, "none.npz")
+            with patch("atlas_picker_engine.DEFAULT_PANEL_PATH", missing_panel), \
+                 patch("atlas_picker_engine.SEED_PANEL_PATH", seed_path), \
+                 patch("atlas_picker_engine.detect_market_rebound_window", return_value={
+                     "window_code": "rebound_day1", "window_label": "测试", "window_desc": "测试",
+                     "position_hint": "30%", "resonance_label": "测试", "indices": [],
+                 }):
+                eng = AtlasPickerEngine(panel_path=missing_panel, snapshot_dir=os.path.join(td, "snaps"))
+                res = eng.build(target_date=None)
+                self.assertEqual(res["panel_source"], "seed_120d")
+                self.assertEqual(res["panel_asof_date"], dates[-1])
+
+
+    def test_warm_recent_history_snapshots_skips_existing_and_respects_lock(self):
+        import tempfile
+        import numpy as np
+        from unittest.mock import patch
+        from atlas_picker_engine import AtlasPickerEngine
+
+        with tempfile.TemporaryDirectory() as td:
+            seed_path = os.path.join(td, "atlas_seed_120d.npz")
+            snap_dir = os.path.join(td, "snaps")
+            T, N = 40, 6
+            dates = [f"2026-10-{i+1:02d}" for i in range(30)] + [f"2026-11-{i+1:02d}" for i in range(10)]
+            codes = [f"6002{i:02d}" for i in range(N)]
+            base = np.full((T, N), 20.0, dtype=np.float32)
+            np.savez_compressed(
+                seed_path,
+                dates=np.array(dates, dtype="U10"),
+                codes=np.array(codes, dtype="U6"),
+                open=base, high=base * 1.01, low=base * 0.99, close=base,
+                volume=np.full((T, N), 1e7, dtype=np.float32),
+                amount=np.full((T, N), 6e8, dtype=np.float32),
+                raw_close=base,
+            )
+            with patch("atlas_picker_engine.detect_market_rebound_window", return_value={
+                "window_code": "rebound_day1", "window_label": "测试", "window_desc": "测试",
+                "position_hint": "30%", "resonance_label": "测试", "indices": [],
+            }):
+                eng = AtlasPickerEngine(panel_path=seed_path, snapshot_dir=snap_dir)
+                created1 = eng.warm_recent_history_snapshots(days=2, pause_sec=0.0, yield_during_trading=False)
+                self.assertEqual(created1, 2)
+                created2 = eng.warm_recent_history_snapshots(days=2, pause_sec=0.0, yield_during_trading=False)
+                self.assertEqual(created2, 0)
+                self.assertTrue(eng._history_warm_lock.acquire(blocking=False))
+                try:
+                    self.assertEqual(eng.warm_recent_history_snapshots(days=3, pause_sec=0.0), 0)
+                finally:
+                    eng._history_warm_lock.release()

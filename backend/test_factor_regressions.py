@@ -175,6 +175,79 @@ class EngineScoringTests(unittest.TestCase):
         short = eng.score(code, df.iloc[-200:])
         self.assertFalse(short["available"])
 
+    def test_panel_save_seed_and_incremental_update(self):
+        import tempfile
+        from unittest.mock import patch
+
+        panel = synthetic_panel(n_stocks=10, n_days=60, reversal=0.04, seed=11)
+        with tempfile.TemporaryDirectory() as td:
+            seed_path = os.path.join(td, "seed_35d.npz")
+            panel.save_seed(seed_path, days=35)
+            loaded = fe.Panel.load(seed_path)
+            self.assertIsNotNone(loaded)
+            self.assertEqual(len(loaded.dates), 35)
+            self.assertEqual(len(loaded.codes), 10)
+
+            old_last = str(panel.dates[-1])
+            new_day = "2026-12-03"
+            def _fake_fetch(fetcher, code, bars):
+                return [
+                    {"date": old_last, "open": 10.0, "close": 10.2, "high": 10.3, "low": 9.9,
+                     "volume": 1e6, "amount": 1e7, "raw_close": 10.2},
+                    {"date": new_day, "open": 10.2, "close": 10.8, "high": 10.9, "low": 10.1,
+                     "volume": 2e6, "amount": 2e7, "raw_close": 10.8},
+                ]
+
+            with patch("factor_engine.fetch_stock_rows", side_effect=_fake_fetch):
+                inc = fe.update_panel_incremental(None, panel, panel.codes + ["999999"], bars=65, workers=2)
+            self.assertIn(new_day, list(inc.dates))
+            self.assertEqual(inc.meta.get("update_mode"), "incremental")
+            self.assertEqual(len(inc.codes), 11)
+
 
 if __name__ == "__main__":
     unittest.main()
+
+
+    def test_intraday_bar_cutoff_atomic_save_and_freshness(self):
+        import tempfile
+        from datetime import datetime as _dt
+        from unittest.mock import MagicMock, patch
+
+        panel = synthetic_panel(n_stocks=10, n_days=40, reversal=0.04, seed=12)
+        with tempfile.TemporaryDirectory() as td:
+            p_path = os.path.join(td, "panel.npz")
+            panel.save(p_path)
+            self.assertTrue(os.path.exists(p_path))
+            self.assertFalse(os.path.exists(f"{p_path}.tmp.npz"))
+
+            # 1) 验证盘中 10:30 自动剔除当日未收盘 bar, 15:20 保留当日收盘 bar
+            fake_fetcher = MagicMock()
+            fake_fetcher._get_symbol_prefix.return_value = "sh600519"
+            fake_kline = {"data": {"sh600519": {"day": [
+                ["2026-12-02", "10", "10.5", "10.6", "9.9", "1000"],
+                ["2026-12-03", "10.5", "10.7", "10.8", "10.4", "500"],
+            ]}}}
+            fake_factors = pd.Series({"2026-12-01": 1.0})
+
+            with patch("factor_engine._get_json", return_value=fake_kline), \
+                 patch("factor_engine.fetch_hfq_factors", return_value=fake_factors), \
+                 patch("factor_engine.datetime") as mock_dt:
+                mock_dt.now.return_value = _dt(2026, 12, 3, 10, 30, 0)
+                rows_intraday = fe.fetch_stock_rows(fake_fetcher, "600519", bars=10)
+                self.assertEqual([r["date"] for r in rows_intraday], ["2026-12-02"])
+
+                mock_dt.now.return_value = _dt(2026, 12, 3, 15, 20, 0)
+                rows_postclose = fe.fetch_stock_rows(fake_fetcher, "600519", bars=10)
+                self.assertEqual([r["date"] for r in rows_postclose], ["2026-12-02", "2026-12-03"])
+
+            # 2) 验证 panel_is_fresh 在 15:15 后缺今日收盘返回 False
+            eng = self._engine(panel)
+            eng.panel.meta["built_at"] = "2026-12-02 15:30:00"
+            last_d = str(eng.panel.dates[-1])
+            dt_same_day_post = _dt.strptime(last_d + " 15:20:00", "%Y-%m-%d %H:%M:%S")
+            # 若 last_d 是周六/周日仅作基线; 用真实工作日测试
+            eng.panel.frames["close"].index = pd.Index(["2026-12-01"] * (len(eng.panel.dates) - 1) + ["2026-12-02"])
+            eng.panel.meta["built_at"] = "2026-12-02 15:20:00"
+            self.assertTrue(eng.panel_is_fresh(now=_dt(2026, 12, 3, 10, 30, 0)))
+            self.assertFalse(eng.panel_is_fresh(now=_dt(2026, 12, 3, 15, 20, 0)))

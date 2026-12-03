@@ -142,6 +142,10 @@ def start_prewarm_threads(
         if t3_wait > 0:
             _t.sleep(t3_wait)
         _spawn_group(tier3, gap=1.5 if d3 > 0 else 0.0)
+        # Tier 4 (最低优先级): 在全部实时服务预热完成后再等待 45s，静默预热近 15 个交易日历史快照
+        if d3 > 0:
+            _t.sleep(45.0)
+        _spawn_group([("atlas-history-warm", lambda: container.atlas_picker_engine.warm_recent_history_snapshots(days=15))])
 
     threading.Thread(target=_orchestrate, daemon=True, name="prewarm-orchestrator").start()
 

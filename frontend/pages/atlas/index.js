@@ -532,7 +532,11 @@ export async function loadAtlasPicks(force = false) {
         min_amount_yi: String(currentMinAmount),
         pattern: currentPattern,
     });
-    if (store.selectedDate) params.set("date", store.selectedDate);
+    if (store.selectedDate) {
+        params.set("date", store.selectedDate);
+        const metaEl = document.getElementById("atlasUpdateMeta");
+        if (metaEl) metaEl.textContent = `正在切换至 ${store.selectedDate} 历史截面...`;
+    }
     if (force) params.set("force", "true");
 
     try {

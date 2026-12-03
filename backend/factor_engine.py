@@ -1,4 +1,4 @@
-﻿"""
+"""
 个股横截面因子模型 (factor-v1)
 
 动机: 点时间评估 (eval_reports/latest.md) 已证明现有"看多评分"对 10 日收益没有可用的横截面预测力
@@ -41,7 +41,7 @@ import logging
 import os
 import time
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime
+from datetime import datetime, time as dtime, timedelta
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import numpy as np
@@ -67,6 +67,7 @@ CACHE_DIR = os.path.join(os.path.dirname(__file__), "cache")
 PANEL_CACHE = os.path.join(CACHE_DIR, "factor_panel.npz")
 REPORT_DIR = os.path.join(os.path.dirname(__file__), "eval_reports")
 REPORT_PATH = os.path.join(REPORT_DIR, "factor_model_latest.json")
+ATLAS_SEED_PATH = os.path.join(REPORT_DIR, "atlas_seed_120d.npz")
 CAVEATS = [
     "股票池为当前按成交额排序的活跃股 (不含已退市股): 存在幸存者与流动性选择偏差, 分位组合绝对收益偏乐观, 截面排序结论受影响较小",
     "价格为后复权 (腾讯不复权价 × 新浪累计因子); 因子表按查询时点获取, 历史收益率一致",
@@ -110,9 +111,30 @@ class Panel:
     def save(self, path: str = PANEL_CACHE) -> None:
         os.makedirs(os.path.dirname(path), exist_ok=True)
         arrays = {f: self.frames[f].to_numpy(dtype=np.float64) for f in self.FIELDS}
-        np.savez_compressed(path, dates=np.array(list(self.dates), dtype="U10"),
+        tmp_path = f"{path}.tmp.npz"
+        np.savez_compressed(tmp_path, dates=np.array(list(self.dates), dtype="U10"),
                             codes=np.array(self.codes, dtype="U6"),
                             meta=np.array(json.dumps(self.meta, ensure_ascii=False)), **arrays)
+        os.replace(tmp_path, path)
+
+    def save_seed(self, path: str = ATLAS_SEED_PATH, days: int = 120) -> str:
+        """导出近 N 个交易日的 float32 压缩轻量复盘种子包 (~2MB), 供随仓部署开箱复盘"""
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        n_days = max(35, int(days))
+        tail_dates = list(self.dates)[-n_days:]
+        arrays = {f: self.frames[f].iloc[-n_days:].to_numpy(dtype=np.float32) for f in self.FIELDS}
+        seed_meta = dict(self.meta or {})
+        seed_meta.update({"seed_days": len(tail_dates), "dtype": "float32"})
+        tmp_path = f"{path}.tmp.npz"
+        np.savez_compressed(
+            tmp_path,
+            dates=np.array(tail_dates, dtype="U10"),
+            codes=np.array(self.codes, dtype="U6"),
+            meta=np.array(json.dumps(seed_meta, ensure_ascii=False)),
+            **arrays,
+        )
+        os.replace(tmp_path, path)
+        return path
 
     @classmethod
     def load(cls, path: str = PANEL_CACHE) -> Optional["Panel"]:
@@ -230,13 +252,34 @@ def apply_hfq(rows: List[Dict[str, Any]], factors: pd.Series) -> List[Dict[str, 
     return rows
 
 
-def fetch_stock_rows(fetcher, code: str, bars: int = PANEL_BARS) -> List[Dict[str, Any]]:
+def latest_completed_trade_date(now: Optional[datetime] = None) -> str:
+    """估算当前最近一个应已完成收盘的交易日 (工作日 15:15 前取上一工作日, 15:15 后取当日)"""
+    cur = now or datetime.now()
+    wd = cur.weekday()
+    if wd == 5:
+        return (cur.date() - timedelta(days=1)).isoformat()
+    if wd == 6:
+        return (cur.date() - timedelta(days=2)).isoformat()
+    if cur.time() >= dtime(15, 15):
+        return cur.date().isoformat()
+    delta = 3 if wd == 0 else 1
+    return (cur.date() - timedelta(days=delta)).isoformat()
+
+
+def fetch_stock_rows(fetcher, code: str, bars: int = PANEL_BARS, cutoff_date: Optional[str] = None) -> List[Dict[str, Any]]:
     """个股日 K = 腾讯 **不复权** 价 (按 end 日期翻页) × 新浪 **后复权** 因子。
 
     返回字段: open/close/high/low 为后复权价 (用于一切收益率与价格比率因子);
     volume 为股; amount = 成交量 × 不复权 (开+收)/2 (成交额量级正确, 用于 amihud / vwap);
     raw_close 为不复权收盘价。不合并实时快照, 不请求流通股本。
+    若在工作日 15:10 前调用且未显式传 cutoff_date, 自动剔除当日未收盘 Bar 防止半根K线污染历史面板。
     """
+    eff_cutoff = str(cutoff_date).strip()[:10] if cutoff_date else None
+    if eff_cutoff is None:
+        now = datetime.now()
+        if now.weekday() < 5 and now.time() < dtime(15, 10):
+            eff_cutoff = (now.date() - timedelta(days=1)).isoformat()
+
     sym = fetcher._get_symbol_prefix(code)
     rows: List[Dict[str, Any]] = []
     seen = set()
@@ -268,6 +311,8 @@ def fetch_stock_rows(fetcher, code: str, bars: int = PANEL_BARS) -> List[Dict[st
             break
         end = (pd.Timestamp(batch[0]["date"]) - pd.Timedelta(days=1)).strftime("%Y-%m-%d")
     rows.sort(key=lambda r: r["date"])
+    if eff_cutoff:
+        rows = [r for r in rows if r["date"] <= eff_cutoff]
     rows = rows[-bars:]
     if not rows:
         return []
@@ -291,7 +336,93 @@ def build_panel(fetcher, codes: List[str], bars: int = PANEL_BARS, workers: int 
     meta = {"built_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"), "bars": bars,
             "requested": len(codes), "usable": len(records), "source": "tencent_raw_x_sina_hfq",
             "adjustment": "hfq (后复权: 腾讯不复权价 × 新浪累计因子)",
-            "universe_rule": "hs_a sorted by current amount desc, ex ST/退/BSE"}
+            "universe_rule": "hs_a sorted by current amount desc, ex ST/退/BSE",
+            "update_mode": "full"}
+    return Panel.from_records(records, meta)
+
+
+def update_panel_incremental(
+    fetcher,
+    existing: Panel,
+    codes: List[str],
+    bars: int = PANEL_BARS,
+    workers: int = 4,
+    progress: Optional[Callable[[str], None]] = None,
+) -> Panel:
+    """
+    基于已有 Panel 增量追加最新交易日 K 线:
+    - 已在旧面板中的标的仅补拉最近 inc_bars 根 (单页 1 次请求), 耗时从 ~2 分钟降至 ~10 秒;
+    - 新进入活跃池的标的拉取完整 bars 根;
+    - 按日期去重合并后截断保留最新 bars 根。
+    """
+    if existing is None or len(existing.dates) == 0:
+        return build_panel(fetcher, codes, bars=bars, workers=workers, progress=progress)
+
+    last_d = str(existing.dates[-1])[:10]
+    try:
+        gap_days = max(1, (datetime.now() - datetime.strptime(last_d, "%Y-%m-%d")).days)
+    except ValueError:
+        gap_days = 10
+    inc_bars = min(80, max(15, gap_days + 12))
+
+    old_codes = set(existing.codes)
+    old_dates = [str(d)[:10] for d in existing.dates]
+    cutoff_new = last_d
+
+    def _fetch_one(code: str) -> List[Dict[str, Any]]:
+        if code not in old_codes:
+            return fetch_stock_rows(fetcher, code, bars)
+        recent = fetch_stock_rows(fetcher, code, inc_bars)
+        old_rows: List[Dict[str, Any]] = []
+        # 提取旧面板中严格早于增量窗口的数据行
+        recent_min_d = recent[0]["date"] if recent else "9999-12-31"
+        c_s = existing.frames["close"][code]
+        o_s = existing.frames["open"][code]
+        h_s = existing.frames["high"][code]
+        l_s = existing.frames["low"][code]
+        v_s = existing.frames["volume"][code]
+        a_s = existing.frames["amount"][code]
+        rc_s = existing.frames["raw_close"][code]
+        for idx_d, d_str in enumerate(old_dates):
+            if d_str >= recent_min_d and recent:
+                break
+            cv = float(c_s.iloc[idx_d])
+            if not np.isfinite(cv) or cv <= 0:
+                continue
+            old_rows.append({
+                "date": d_str,
+                "open": float(o_s.iloc[idx_d]),
+                "close": cv,
+                "high": float(h_s.iloc[idx_d]),
+                "low": float(l_s.iloc[idx_d]),
+                "volume": float(v_s.iloc[idx_d]),
+                "amount": float(a_s.iloc[idx_d]),
+                "raw_close": float(rc_s.iloc[idx_d]),
+            })
+        merged = old_rows + [r for r in (recent or []) if r.get("date")]
+        return merged[-bars:]
+
+    records: Dict[str, List[Dict[str, Any]]] = {}
+    done = 0
+    with ThreadPoolExecutor(max_workers=workers) as ex:
+        for code, rows in zip(codes, ex.map(_fetch_one, codes)):
+            done += 1
+            if rows:
+                records[code] = rows
+            if progress and done % 50 == 0:
+                progress(f"incremental panel {done}/{len(codes)} updated, {len(records)} usable")
+
+    meta = {
+        "built_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "bars": bars,
+        "requested": len(codes),
+        "usable": len(records),
+        "source": "tencent_raw_x_sina_hfq",
+        "adjustment": "hfq (后复权: 腾讯不复权价 × 新浪累计因子)",
+        "universe_rule": "hs_a sorted by current amount desc, ex ST/退/BSE",
+        "update_mode": "incremental",
+        "prev_last_date": cutoff_new,
+    }
     return Panel.from_records(records, meta)
 
 
@@ -630,27 +761,52 @@ class FactorEngine:
             except Exception as e:
                 logger.warning(f"factor score refresh failed: {e}")
 
-    def panel_is_fresh(self, max_age_days: int = 1) -> bool:
-        if self.panel is None or self.report is None:
+    def panel_is_fresh(self, max_age_days: int = 1, now: Optional[datetime] = None) -> bool:
+        if self.panel is None or self.report is None or len(self.panel.dates) == 0:
             return False
         built = self.panel.meta.get("built_at", "")
         try:
-            age = (datetime.now() - datetime.strptime(built, "%Y-%m-%d %H:%M:%S")).days
+            built_dt = datetime.strptime(built, "%Y-%m-%d %H:%M:%S")
         except ValueError:
             return False
-        return age <= max_age_days
 
-    # ---- 重建
+        cur = now or datetime.now()
+        last_panel_date = str(self.panel.dates[-1])[:10]
+        expected = latest_completed_trade_date(cur)
+        age_days = (cur.date() - built_dt.date()).days
+
+        if cur.weekday() < 5:
+            if cur.time() >= dtime(15, 15):
+                # 盘后要求面板已包含今日收盘, 或今日 15:15 后刚刚重建确认过
+                if last_panel_date >= expected:
+                    return True
+                return built_dt.date() == cur.date() and built_dt.time() >= dtime(15, 15)
+            # 盘中: 面板至少包含上一工作日收盘, 或今日已经增量同步过
+            if last_panel_date >= expected:
+                return age_days <= max(max_age_days, 3)
+            return built_dt.date() == cur.date()
+
+        return age_days <= max(max_age_days, 3) and last_panel_date >= expected
+
+    # ---- 重建 (支持增量追加)
     def rebuild(self, codes: Optional[List[str]] = None, workers: int = 4,
-                progress: Optional[Callable[[str], None]] = None) -> Dict[str, Any]:
+                progress: Optional[Callable[[str], None]] = None,
+                incremental: bool = True) -> Dict[str, Any]:
         codes = codes or fetch_universe_codes(self.fetcher, self.universe_size)
         if progress:
             progress(f"universe {len(codes)} codes")
-        panel = build_panel(self.fetcher, codes, self.bars, workers, progress)
+        if incremental and self.panel is not None and len(self.panel.dates) >= 200:
+            panel = update_panel_incremental(self.fetcher, self.panel, codes, self.bars, workers, progress)
+        else:
+            panel = build_panel(self.fetcher, codes, self.bars, workers, progress)
         if len(panel.codes) < MIN_CROSS_SECTION:
             raise RuntimeError(f"panel too small: {len(panel.codes)} codes")
         report = walk_forward_evaluate(panel)
         panel.save()
+        try:
+            panel.save_seed(ATLAS_SEED_PATH, days=120)
+        except Exception as e:
+            logger.warning(f"factor seed save failed: {e}")
         os.makedirs(REPORT_DIR, exist_ok=True)
         with open(REPORT_PATH, "w", encoding="utf-8") as fh:
             json.dump(report, fh, ensure_ascii=False, indent=1)

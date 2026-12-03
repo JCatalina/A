@@ -33,7 +33,7 @@ class RefreshScheduler(threading.Thread):
     def __init__(self, data_fetcher, scanner_engine, index_engine, ice_engine,
                  factor_engine=None, news_engine=None, market_report=None, intraday_engine=None,
                  prediction_journal=None, resonance_engine=None, rebound_picks_engine=None,
-                 volume_pulse_engine=None, startup_grace_seconds: float = 90.0):
+                 volume_pulse_engine=None, atlas_picker_engine=None, startup_grace_seconds: float = 90.0):
         super().__init__(daemon=True, name="refresh-scheduler")
         self.fetcher = data_fetcher
         self.scanner = scanner_engine
@@ -47,6 +47,7 @@ class RefreshScheduler(threading.Thread):
         self.resonance = resonance_engine
         self.rebound_picks = rebound_picks_engine
         self.volume_pulse = volume_pulse_engine
+        self.atlas_picker = atlas_picker_engine
         self.startup_grace_seconds = max(0.0, float(startup_grace_seconds))
         self._started_at = time.monotonic()
         self._last_intraday_ts = 0.0
@@ -257,8 +258,26 @@ class RefreshScheduler(threading.Thread):
                         _note_failure(f"Ice calibration {sym}", e)
                 if self.factor is not None:
                     try:
+                        # 确保盘后 15:15 之后再执行增量补拉，避免 15:05 上游日K未落全抢跑
+                        if calib_day == date.today():
+                            ready_dt = datetime.combine(calib_day, dtime(15, 15))
+                            wait_s = (ready_dt - datetime.now()).total_seconds()
+                            if wait_s > 0:
+                                self._stop.wait(min(wait_s, 900.0))
                         rep = self.factor.rebuild()
-                        logger.info("Post-close factor rebuild finished: status=%s", rep.get("status"))
+                        panel_obj = getattr(self.factor, "panel", None)
+                        last_d = str(panel_obj.dates[-1])[:10] if (panel_obj is not None and len(panel_obj.dates) > 0) else ""
+                        if calib_day == date.today() and last_d and last_d < calib_day.isoformat():
+                            raise RuntimeError(f"incremental panel lagging: last_date={last_d} < {calib_day.isoformat()}")
+                        logger.info("Post-close factor rebuild finished: status=%s, last_date=%s", rep.get("status"), last_d)
+                        if self.atlas_picker is not None:
+                            threading.Thread(
+                                target=lambda: self.atlas_picker.warm_recent_history_snapshots(
+                                    days=5, pause_sec=1.5, yield_during_trading=False
+                                ),
+                                daemon=True,
+                                name="postclose-atlas-history",
+                            ).start()
                     except Exception as e:
                         _note_failure("Post-close factor rebuild", e)
             except Exception as e:

@@ -20,6 +20,7 @@ import json
 import logging
 import math
 import os
+import re
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -43,7 +44,10 @@ from rebound_picks_engine import (
 logger = logging.getLogger(__name__)
 
 DEFAULT_PANEL_PATH = os.path.join(os.path.dirname(__file__), "cache", "factor_panel.npz")
+SEED_PANEL_PATH = os.path.join(os.path.dirname(__file__), "eval_reports", "atlas_seed_120d.npz")
 BACKTEST_REPORT_PATH = os.path.join(os.path.dirname(__file__), "eval_reports", "atlas_backtest_latest.json")
+HISTORY_SNAPSHOT_DIR = os.path.join(os.path.dirname(__file__), "cache", "atlas_history")
+HISTORY_SNAPSHOT_SCHEMA = "v4.4.1"
 DEFAULT_MIN_FLOAT_YI = 100.0
 DEFAULT_MIN_AMOUNT_YI = 8.0
 PREFILTER_MIN_FLOAT_YI = 50.0
@@ -62,8 +66,124 @@ PATTERN_META = {
 
 _PANEL_CACHE_LOCK = threading.Lock()
 _BACKTEST_CACHE: Dict[str, Any] = {"key": None, "data": None}
+_LOADED_PANEL_CACHE: Dict[str, Any] = {"key": None, "data": None}
 _NAME_CACHE_LOCK = threading.Lock()
 _NAME_CACHE: Dict[str, str] = {}
+
+
+def _resolve_panel_path(panel_path: str) -> Optional[str]:
+    """优先使用完整本地面板; 缺失且为默认路径时回退到随仓分发的 120 日轻量种子包"""
+    if panel_path and os.path.exists(panel_path):
+        return panel_path
+    if (not panel_path or os.path.normpath(panel_path) == os.path.normpath(DEFAULT_PANEL_PATH)) and os.path.exists(SEED_PANEL_PATH):
+        return SEED_PANEL_PATH
+    return None
+
+
+def _load_panel_matrix_cached(panel_path: str) -> Optional[Dict[str, Any]]:
+    """
+    将因子面板矩阵及预计算指标矩阵按 (resolved_path, mtime) 常驻内存:
+    避免切换历史日期时重复解压 .npz 与重复计算均线/量比矩阵。
+    """
+    resolved = _resolve_panel_path(panel_path)
+    if not resolved:
+        return None
+    try:
+        mtime = os.path.getmtime(resolved)
+    except OSError:
+        return None
+    key = (resolved, mtime)
+    with _PANEL_CACHE_LOCK:
+        if _LOADED_PANEL_CACHE["key"] == key and _LOADED_PANEL_CACHE["data"] is not None:
+            return _LOADED_PANEL_CACHE["data"]
+
+    try:
+        with np.load(resolved, allow_pickle=True) as z:
+            if "open" not in z.files:
+                return None
+            dates = [str(x)[:10] for x in z["dates"]]
+            codes = [_norm_code(c) for c in z["codes"]]
+            O = np.asarray(z["open"], dtype=np.float64)
+            H = np.asarray(z["high"], dtype=np.float64)
+            L = np.asarray(z["low"], dtype=np.float64)
+            C = np.asarray(z["close"], dtype=np.float64)
+            V = np.asarray(z["volume"], dtype=np.float64)
+            A = np.asarray(z["amount"], dtype=np.float64)
+            RC = np.asarray(z["raw_close"], dtype=np.float64) if "raw_close" in z.files else None
+    except Exception as e:
+        logger.warning(f"load cached panel matrix failed: {e}")
+        return None
+
+    c_df = pd.DataFrame(C)
+    v_df = pd.DataFrame(V)
+    ma5 = c_df.rolling(5, min_periods=5).mean().to_numpy()
+    bbi = (
+        c_df.rolling(3, min_periods=3).mean()
+        + c_df.rolling(6, min_periods=6).mean()
+        + c_df.rolling(12, min_periods=12).mean()
+        + c_df.rolling(24, min_periods=24).mean()
+    ).to_numpy() / 4.0
+    vol_ma5_prev = v_df.rolling(5, min_periods=5).mean().shift(1).to_numpy()
+    vol_ma5_prev2 = v_df.rolling(5, min_periods=5).mean().shift(2).to_numpy()
+    high_20_prev = c_df.rolling(20, min_periods=15).max().shift(1).to_numpy()
+
+    bundle = {
+        "sig": f"{os.path.basename(resolved)}:{mtime:.3f}",
+        "resolved_path": resolved,
+        "panel_source": "seed_120d" if os.path.normpath(resolved) == os.path.normpath(SEED_PANEL_PATH) else "full",
+        "panel_asof_date": dates[-1] if dates else None,
+        "dates": dates,
+        "codes": codes,
+        "O": O, "H": H, "L": L, "C": C, "V": V, "A": A, "RC": RC,
+        "ma5": ma5, "bbi": bbi,
+        "vol_ma5_prev": vol_ma5_prev, "vol_ma5_prev2": vol_ma5_prev2,
+        "high_20_prev": high_20_prev,
+    }
+    with _PANEL_CACHE_LOCK:
+        _LOADED_PANEL_CACHE["key"] = key
+        _LOADED_PANEL_CACHE["data"] = bundle
+    return bundle
+
+
+def _quick_attack_prefilter(bundle: Dict[str, Any], t: int, j: int) -> bool:
+    """
+    基于常驻预计算矩阵对第 t 天第 j 只股做微秒级预初筛 (宽松覆盖 4 种起爆图谱 + T字/涨停豁免):
+    仅过滤明显不满足涨幅或量能门槛的弱势股, 确保与 detect_attack_patterns 零漏检。
+    """
+    if t < 25:
+        return False
+    C = bundle["C"]
+    O = bundle["O"]
+    H = bundle["H"]
+    L = bundle["L"]
+    V = bundle["V"]
+    c_t, o_t, h_t, l_t = float(C[t, j]), float(O[t, j]), float(H[t, j]), float(L[t, j])
+    c_y, o_y = float(C[t - 1, j]), float(O[t - 1, j])
+    c_2 = float(C[t - 2, j])
+    if not (
+        math.isfinite(c_t) and math.isfinite(o_t) and math.isfinite(h_t) and math.isfinite(l_t)
+        and math.isfinite(c_y) and math.isfinite(o_y) and math.isfinite(c_2)
+        and c_t > 0 and c_y > 0 and c_2 > 0
+    ):
+        return False
+
+    pct_t = (c_t / c_y - 1.0) * 100.0
+    if pct_t < 1.8 or c_t < o_t * 0.995:
+        return False
+    # 涨停/强攻豁免实体与量能限制; 非涨停要求实体>=0.30且量比>=0.95
+    if pct_t >= 8.5:
+        return True
+    rng_t = h_t - l_t
+    if rng_t <= 0 or (c_t - o_t) / rng_t < 0.30:
+        return False
+
+    v_t = float(V[t, j])
+    v_y = float(V[t - 1, j])
+    vm5 = float(bundle["vol_ma5_prev"][t, j])
+    vm5_2 = float(bundle["vol_ma5_prev2"][t, j])
+    vr1 = (v_t / vm5) if (math.isfinite(vm5) and vm5 > 0 and math.isfinite(v_t)) else 1.5
+    vr2 = (((v_t + v_y) * 0.5) / vm5_2) if (math.isfinite(vm5_2) and vm5_2 > 0 and math.isfinite(v_t) and math.isfinite(v_y)) else 1.5
+    return max(vr1, vr2) >= 0.95
 
 
 def _f(x: Any) -> Optional[float]:
@@ -832,6 +952,7 @@ def _summarize_dual_arm(
 def compute_atlas_pit_backtest(
     panel_path: str = DEFAULT_PANEL_PATH,
     min_samples: int = MIN_BACKTEST_SAMPLES,
+    force: bool = False,
 ) -> Dict[str, Any]:
     """
     基于 cache/factor_panel.npz 严格点时间双口径对照回测 (strictly causal):
@@ -841,20 +962,40 @@ def compute_atlas_pit_backtest(
        - dip_3d_entry: 3日内未破防守线且回踩低吸区成交
     3) 兼容旧版反弹窗口 1-1 / 2-2 / benchmark 摘要 (strategies)
     """
-    if not panel_path or not os.path.exists(panel_path):
+    resolved = _resolve_panel_path(panel_path)
+    is_default = (not panel_path or os.path.normpath(panel_path) == os.path.normpath(DEFAULT_PANEL_PATH))
+
+    # 冷启动优先复用已落盘的体检报告 (<5ms), 避免每次服务重启后重跑 16 秒全量矩阵
+    if not force and is_default and os.path.exists(BACKTEST_REPORT_PATH):
+        try:
+            rep_mtime = os.path.getmtime(BACKTEST_REPORT_PATH)
+            panel_fresh = (not os.path.exists(DEFAULT_PANEL_PATH)) or (rep_mtime >= os.path.getmtime(DEFAULT_PANEL_PATH))
+            if panel_fresh:
+                with open(BACKTEST_REPORT_PATH, "r", encoding="utf-8") as fh:
+                    disk_rep = json.load(fh)
+                if isinstance(disk_rep, dict) and disk_rep.get("available") and disk_rep.get("dual_comparison"):
+                    cache_key = (BACKTEST_REPORT_PATH, rep_mtime, min_samples)
+                    with _PANEL_CACHE_LOCK:
+                        _BACKTEST_CACHE["key"] = cache_key
+                        _BACKTEST_CACHE["data"] = disk_rep
+                    return disk_rep
+        except Exception as e:
+            logger.debug("load cached backtest report failed: %s", e)
+
+    if not resolved:
         return {"available": False, "status": "insufficient_data", "message": "未检测到 cache/factor_panel.npz，暂缺长周期点时间历史回测。"}
 
     try:
-        key = (panel_path, os.path.getmtime(panel_path), min_samples)
+        key = (resolved, os.path.getmtime(resolved), min_samples)
     except OSError:
         return {"available": False, "status": "insufficient_data", "message": "无法读取 factor_panel.npz 元数据。"}
 
     with _PANEL_CACHE_LOCK:
-        if _BACKTEST_CACHE["key"] == key and _BACKTEST_CACHE["data"] is not None:
+        if not force and _BACKTEST_CACHE["key"] == key and _BACKTEST_CACHE["data"] is not None:
             return _BACKTEST_CACHE["data"]
 
     try:
-        with np.load(panel_path, allow_pickle=True) as z:
+        with np.load(resolved, allow_pickle=True) as z:
             if "open" not in z.files:
                 return {"available": False, "status": "insufficient_data", "message": "历史面板缺少 open 开盘价矩阵，无法严格评估阳线实体。"}
             dates = [str(x) for x in z["dates"]]
@@ -1168,6 +1309,7 @@ class AtlasPickerEngine:
         rebound_picks_engine: Any = None,
         data_fetcher: Any = None,
         panel_path: str = DEFAULT_PANEL_PATH,
+        snapshot_dir: str = HISTORY_SNAPSHOT_DIR,
     ) -> None:
         self.index_engine = index_engine
         self.resonance_engine = resonance_engine
@@ -1175,11 +1317,14 @@ class AtlasPickerEngine:
         self.rebound_picks_engine = rebound_picks_engine
         self.data_fetcher = data_fetcher
         self.panel_path = panel_path
+        self.snapshot_dir = snapshot_dir
 
         self._lock = threading.Lock()
         self._building = False
         self._live_cache: Optional[Tuple[float, Dict[str, Any]]] = None
         self._history_cache: Dict[str, Dict[str, Any]] = {}
+        self._quote_meta_cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
+        self._history_warm_lock = threading.Lock()
 
         self._local = threading.local()
         self.QQ_MINUTE_URL = "https://web.ifzq.gtimg.cn/appstock/app/minute/query"
@@ -1208,11 +1353,19 @@ class AtlasPickerEngine:
         return (dtime(9, 25) <= t <= dtime(11, 35)) or (dtime(12, 55) <= t <= dtime(15, 10))
 
     def _fetch_quote_meta_batch(self, codes: List[str]) -> Dict[str, Dict[str, Any]]:
-        """批量查询腾讯简化快照一次补齐中文名/现价/昨收/涨跌幅/最低价/成交额(亿)/流通市值(亿)"""
+        """批量查询腾讯简化快照一次补齐中文名/现价/昨收/涨跌幅/最低价/成交额(亿)/流通市值(亿)，带60s内存缓存"""
         out: Dict[str, Dict[str, Any]] = {}
         clean = [_norm_code(c) for c in codes if _norm_code(c)]
-        for idx in range(0, len(clean), 40):
-            chunk = clean[idx:idx + 40]
+        now = time.time()
+        missing: List[str] = []
+        for c in clean:
+            cached = self._quote_meta_cache.get(c)
+            if cached and (now - cached[0]) < 60.0:
+                out[c] = cached[1]
+            else:
+                missing.append(c)
+        for idx in range(0, len(missing), 40):
+            chunk = missing[idx:idx + 40]
             syms = ",".join(_full_symbol(c) for c in chunk)
             try:
                 resp = self._session().get(f"http://qt.gtimg.cn/q={syms}", timeout=4)
@@ -1232,7 +1385,7 @@ class AtlasPickerEngine:
                         low_val = _f(parts[34])
                         amt_wan = _f(parts[37])
                         f_yi = _f(parts[44])
-                        out[c] = {
+                        entry = {
                             "name": nm or None,
                             "price": p_val,
                             "prev_close": pc_val,
@@ -1241,6 +1394,8 @@ class AtlasPickerEngine:
                             "amount_yi": round(float(amt_wan) / 10000.0, 2) if amt_wan is not None else None,
                             "float_yi": round(f_yi, 1) if (f_yi is not None and f_yi > 0) else None,
                         }
+                        self._quote_meta_cache[c] = (now, entry)
+                        out[c] = entry
                         if nm:
                             with _NAME_CACHE_LOCK:
                                 _NAME_CACHE[c] = nm
@@ -1433,10 +1588,13 @@ class AtlasPickerEngine:
         ]
         bt = compute_atlas_pit_backtest(self.panel_path)
         wl_items, wl_broken = self._build_divergence_watchlist(mode="live", market_ctx=market_ctx)
+        bundle_meta = _load_panel_matrix_cached(self.panel_path) or {}
         return {
             "mode": "live",
             "target_date": datetime.now().strftime("%Y-%m-%d"),
             "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "panel_asof_date": bundle_meta.get("panel_asof_date"),
+            "panel_source": bundle_meta.get("panel_source"),
             "index_turn_time": idx_turn,
             "market_context": market_ctx,
             "sectors": sectors_out,
@@ -1458,46 +1616,41 @@ class AtlasPickerEngine:
         回看近 1~3 个已完成交易日触发过 4 种起爆图谱(1-1/2-2/REVERSAL/BREAKOUT)的高容量标的,
         对照今日实时(或历史 cutoff_date 当日)价格, 严格剔除跌破结构防守线者。
         """
-        if not self.panel_path or not os.path.exists(self.panel_path):
+        bundle = _load_panel_matrix_cached(self.panel_path)
+        if not bundle:
             return [], 0
-        try:
-            with np.load(self.panel_path, allow_pickle=True) as z:
-                if "open" not in z.files:
-                    return [], 0
-                dates = [str(x)[:10] for x in z["dates"]]
-                codes = [_norm_code(c) for c in z["codes"]]
-                if mode == "history" and cutoff_date:
-                    valid_idx = [idx for idx, d in enumerate(dates) if d <= cutoff_date]
-                    if len(valid_idx) < 35:
-                        return [], 0
-                    t_eval = valid_idx[-1]
-                    trig_indices = [t_eval - k for k in (1, 2, 3) if t_eval - k >= 26]
-                else:
-                    today_str = datetime.now().strftime("%Y-%m-%d")
-                    T = len(dates)
-                    if T < 35:
-                        return [], 0
-                    t_eval = T - 1
-                    # 若面板已含今日收盘则严格从前1~3日起爆(T-2,T-3,T-4); 盘中尚未落盘今日则取(T-1,T-2,T-3)
-                    if dates[-1] >= today_str:
-                        trig_indices = [T - 1 - k for k in (1, 2, 3) if T - 1 - k >= 26]
-                    else:
-                        trig_indices = [T - k for k in (1, 2, 3) if T - k >= 26]
-                if not trig_indices:
-                    return [], 0
-                min_start = max(0, min(trig_indices) - 39)
-                max_end = t_eval + 1
-                sub_dates = dates[min_start:max_end]
-                O = np.asarray(z["open"][min_start:max_end], dtype=float)
-                H = np.asarray(z["high"][min_start:max_end], dtype=float)
-                L = np.asarray(z["low"][min_start:max_end], dtype=float)
-                C = np.asarray(z["close"][min_start:max_end], dtype=float)
-                V = np.asarray(z["volume"][min_start:max_end], dtype=float)
-                A = np.asarray(z["amount"][min_start:max_end], dtype=float)
-                RC = np.asarray(z["raw_close"][min_start:max_end], dtype=float) if "raw_close" in z.files else None
-        except Exception as e:
-            logger.warning(f"atlas watchlist panel load failed: {e}")
+        dates = bundle["dates"]
+        codes = bundle["codes"]
+        O_full, H_full, L_full, C_full = bundle["O"], bundle["H"], bundle["L"], bundle["C"]
+        V_full, A_full, RC_full = bundle["V"], bundle["A"], bundle["RC"]
+
+        if mode == "history" and cutoff_date:
+            valid_idx = [idx for idx, d in enumerate(dates) if d <= cutoff_date]
+            if len(valid_idx) < 35:
+                return [], 0
+            t_eval = valid_idx[-1]
+            trig_indices = [t_eval - k for k in (1, 2, 3) if t_eval - k >= 26]
+        else:
+            today_str = datetime.now().strftime("%Y-%m-%d")
+            completed_idx = [idx for idx, d in enumerate(dates) if d < today_str]
+            if len(completed_idx) < 35:
+                return [], 0
+            t_eval = completed_idx[-1]
+            # 盘中/盘后实时监控池严格使用已完成收盘日 (< today_str) 作为近1~3日起爆锚点
+            trig_indices = [t_eval - k for k in (0, 1, 2) if t_eval - k >= 26]
+        if not trig_indices:
             return [], 0
+
+        min_start = max(0, min(trig_indices) - 39)
+        max_end = t_eval + 1
+        sub_dates = dates[min_start:max_end]
+        O = O_full[min_start:max_end]
+        H = H_full[min_start:max_end]
+        L = L_full[min_start:max_end]
+        C = C_full[min_start:max_end]
+        V = V_full[min_start:max_end]
+        A = A_full[min_start:max_end]
+        RC = RC_full[min_start:max_end] if RC_full is not None else None
 
         rel_eval = t_eval - min_start
         name_map = self._get_name_map()
@@ -1522,7 +1675,7 @@ class AtlasPickerEngine:
                 if code.startswith(("688", "689")) and amt_yi > 100.0:
                     amt_yi /= 100.0
                 pct_t = (c_t / c_y - 1.0) * 100.0
-                if pct_t >= 2.0 and amt_yi >= PREFILTER_MIN_AMOUNT_YI:
+                if pct_t >= 2.0 and amt_yi >= PREFILTER_MIN_AMOUNT_YI and _quick_attack_prefilter(bundle, t_trig, j):
                     cand_indices.append((j, amt_yi))
             cand_indices.sort(key=lambda x: -x[1])
 
@@ -1598,10 +1751,7 @@ class AtlasPickerEngine:
             code = h["code"]
             m = meta_map.get(code) or {}
             ind_group = self.data_fetcher.get_stock_industry(code) if self.data_fetcher is not None else "高成交主线"
-            stock_name = m.get("name") or (
-                self.data_fetcher.get_stock_name(code, fallback=name_map.get(code))
-                if self.data_fetcher is not None else name_map.get(code, f"标的{code}")
-            )
+            stock_name = m.get("name") or name_map.get(code) or f"标的{code}"
 
             if mode == "live":
                 price_now = _f(m.get("price"))
@@ -1702,35 +1852,29 @@ class AtlasPickerEngine:
             "history_note": f"历史复盘模式已严格截断至 {cutoff} 收盘，基于本地活跃股面板日K与当日成交额重算；流通市值为当前流通股本×历史收盘价近似估算（无盘中分时先手数据）。",
             "disclaimer": "历史复盘为严格点时间(Point-in-Time)规则重演，用于验证方法论逻辑，不代表未来收益保证。",
         }
-        if not self.panel_path or not os.path.exists(self.panel_path):
+        bundle = _load_panel_matrix_cached(self.panel_path)
+        if not bundle:
             return empty_res
 
-        try:
-            with np.load(self.panel_path, allow_pickle=True) as z:
-                if "open" not in z.files:
-                    return empty_res
-                dates = [str(x)[:10] for x in z["dates"]]
-                codes = [_norm_code(c) for c in z["codes"]]
-                valid_idx = [idx for idx, d in enumerate(dates) if d <= cutoff]
-                if len(valid_idx) < 30:
-                    return empty_res
-                t_end = valid_idx[-1]
-                t_start = max(0, t_end - 79)
-                sub_dates = dates[t_start:t_end + 1]
-                O = np.asarray(z["open"][t_start:t_end + 1], dtype=float)
-                H = np.asarray(z["high"][t_start:t_end + 1], dtype=float)
-                L = np.asarray(z["low"][t_start:t_end + 1], dtype=float)
-                C = np.asarray(z["close"][t_start:t_end + 1], dtype=float)
-                V = np.asarray(z["volume"][t_start:t_end + 1], dtype=float)
-                A = np.asarray(z["amount"][t_start:t_end + 1], dtype=float)
-                RC = np.asarray(z["raw_close"][t_start:t_end + 1], dtype=float) if "raw_close" in z.files else None
-        except Exception as e:
-            logger.warning(f"atlas history panel read failed: {e}")
+        dates = bundle["dates"]
+        codes = bundle["codes"]
+        valid_idx = [idx for idx, d in enumerate(dates) if d <= cutoff]
+        if len(valid_idx) < 30:
             return empty_res
+        t_end = valid_idx[-1]
+        t_start = max(0, t_end - 79)
+        sub_dates = dates[t_start:t_end + 1]
+        O = bundle["O"][t_start:t_end + 1]
+        H = bundle["H"][t_start:t_end + 1]
+        L = bundle["L"][t_start:t_end + 1]
+        C = bundle["C"][t_start:t_end + 1]
+        V = bundle["V"][t_start:t_end + 1]
+        A = bundle["A"][t_start:t_end + 1]
+        RC = bundle["RC"][t_start:t_end + 1] if bundle["RC"] is not None else None
 
         name_map = self._get_name_map()
         last_i = len(sub_dates) - 1
-        hist_rows: List[Tuple[int, float, float, Optional[float]]] = []
+        hist_rows: List[Tuple[int, int, float, float, Optional[float]]] = []
         for j in range(len(codes)):
             c_t = float(C[last_i, j])
             c_y = float(C[last_i - 1, j])
@@ -1745,13 +1889,14 @@ class AtlasPickerEngine:
             pct_t = (c_t / c_y - 1.0) * 100.0
             raw_c = float(RC[last_i, j]) if RC is not None and math.isfinite(float(RC[last_i, j])) else None
             if pct_t >= 0.8 and amt_yi >= PREFILTER_MIN_AMOUNT_YI:
-                hist_rows.append((j, amt_yi, pct_t, raw_c))
-        hist_rows.sort(key=lambda x: -x[1])
+                is_pat_cand = 1 if _quick_attack_prefilter(bundle, t_end, j) else 0
+                hist_rows.append((is_pat_cand, j, amt_yi, pct_t, raw_c))
+        # 优先保留通过 4 图谱矩阵初筛的标的，再按成交额降序补足至 60 只调用精细 IndicatorEngine
+        hist_rows.sort(key=lambda x: (-x[0], -x[2]))
 
-        # 先对前 150 只高成交活跃股执行纯内存图谱与五维指标计算
         raw_map: Dict[str, Optional[float]] = {}
         scored: List[Dict[str, Any]] = []
-        for j, amt_yi, _, raw_c in hist_rows[:150]:
+        for _, j, amt_yi, _, raw_c in hist_rows[:60]:
             df_j = pd.DataFrame({
                 "date": sub_dates,
                 "open": O[:, j],
@@ -1765,8 +1910,7 @@ class AtlasPickerEngine:
                 continue
             code = codes[j]
             ind_group = self.data_fetcher.get_stock_industry(code) if self.data_fetcher is not None else "高成交主线"
-            stock_name = (self.data_fetcher.get_stock_name(code, fallback=name_map.get(code))
-                          if self.data_fetcher is not None else name_map.get(code, f"标的{code}"))
+            stock_name = name_map.get(code) or f"标的{code}"
             info = {
                 "code": code,
                 "name": stock_name,
@@ -1814,11 +1958,63 @@ class AtlasPickerEngine:
 
         wl_items, wl_broken = self._build_divergence_watchlist(mode="history", market_ctx=market_ctx, cutoff_date=sub_dates[-1])
         empty_res["target_date"] = sub_dates[-1]
+        empty_res["panel_asof_date"] = bundle.get("panel_asof_date")
+        empty_res["panel_source"] = bundle.get("panel_source")
         empty_res["sectors"] = sectors_out
         empty_res["pool"] = candidates
         empty_res["watchlist_pool"] = wl_items
         empty_res["watchlist_broken_base"] = wl_broken
         return empty_res
+
+    def _current_panel_sig(self) -> str:
+        resolved = _resolve_panel_path(self.panel_path)
+        if not resolved:
+            return "none"
+        try:
+            return f"{os.path.basename(resolved)}:{os.path.getmtime(resolved):.3f}"
+        except OSError:
+            return "none"
+
+    def _history_snapshot_path(self, cutoff: str) -> str:
+        safe_date = re.sub(r"[^0-9\-]", "", str(cutoff))[:10]
+        return os.path.join(self.snapshot_dir, f"{safe_date}.json")
+
+    def _load_history_snapshot(self, cutoff: str) -> Optional[Dict[str, Any]]:
+        if not self.snapshot_dir:
+            return None
+        path = self._history_snapshot_path(cutoff)
+        if not os.path.exists(path):
+            return None
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                snap = json.load(fh)
+            if not isinstance(snap, dict):
+                return None
+            if snap.get("_schema") != HISTORY_SNAPSHOT_SCHEMA:
+                return None
+            if snap.get("_panel_sig") != self._current_panel_sig():
+                return None
+            snap["backtest"] = compute_atlas_pit_backtest(self.panel_path)
+            return snap
+        except Exception as e:
+            logger.debug("load atlas history snapshot failed (%s): %s", cutoff, e)
+            return None
+
+    def _save_history_snapshot(self, cutoff: str, base: Dict[str, Any]) -> None:
+        if not self.snapshot_dir or not isinstance(base, dict) or not base.get("target_date"):
+            return
+        try:
+            os.makedirs(self.snapshot_dir, exist_ok=True)
+            to_save = {k: v for k, v in base.items() if k != "backtest"}
+            to_save["_schema"] = HISTORY_SNAPSHOT_SCHEMA
+            to_save["_panel_sig"] = self._current_panel_sig()
+            path = self._history_snapshot_path(cutoff)
+            tmp = f"{path}.tmp"
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump(to_save, fh, ensure_ascii=False)
+            os.replace(tmp, path)
+        except Exception as e:
+            logger.debug("save atlas history snapshot failed (%s): %s", cutoff, e)
 
     def build(
         self,
@@ -1830,10 +2026,15 @@ class AtlasPickerEngine:
     ) -> Dict[str, Any]:
         cutoff = str(target_date).strip()[:10] if target_date else None
         if cutoff:
-            base = self._history_cache.get(cutoff)
-            if base is None or force:
+            base = None if force else self._history_cache.get(cutoff)
+            if base is None and not force:
+                base = self._load_history_snapshot(cutoff)
+                if base is not None:
+                    self._history_cache[cutoff] = base
+            if base is None:
                 base = self._compute_history(cutoff)
                 self._history_cache[cutoff] = base
+                self._save_history_snapshot(cutoff, base)
         else:
             ttl = self.TTL_TRADING if self._is_trading() else self.TTL_OFFHOURS
             cached = self._live_cache
@@ -1898,6 +2099,8 @@ class AtlasPickerEngine:
             "mode": base.get("mode", "live"),
             "target_date": base.get("target_date"),
             "updated_at": base.get("updated_at"),
+            "panel_asof_date": base.get("panel_asof_date"),
+            "panel_source": base.get("panel_source"),
             "index_turn_time": base.get("index_turn_time"),
             "history_note": base.get("history_note"),
             "market_context": base.get("market_context"),
@@ -2030,7 +2233,52 @@ class AtlasPickerEngine:
             with _PANEL_CACHE_LOCK:
                 _BACKTEST_CACHE["key"] = None
                 _BACKTEST_CACHE["data"] = None
-        return compute_atlas_pit_backtest(self.panel_path)
+        return compute_atlas_pit_backtest(self.panel_path, force=force)
+
+    def warm_recent_history_snapshots(
+        self,
+        days: int = 15,
+        pause_sec: float = 2.0,
+        yield_during_trading: bool = True,
+    ) -> int:
+        """
+        最低优先级后台静默预生成最近 N 个已完成交易日的图谱历史快照:
+        - 单例非阻塞锁保证最多 1 路在跑;
+        - 若实时图谱正在构建则主动等待让路;
+        - 每生成 1 天主动休眠礼让 CPU/网络, 盘中交易时段加倍礼让 (>= 6s), 绝不影响实时同步。
+        """
+        if not self._history_warm_lock.acquire(blocking=False):
+            return 0
+        created = 0
+        try:
+            bundle = _load_panel_matrix_cached(self.panel_path)
+            if not bundle:
+                return 0
+            today_str = datetime.now().strftime("%Y-%m-%d")
+            dates = [d for d in (bundle.get("dates") or []) if d < today_str]
+            if len(dates) < 35:
+                return 0
+            target_dates = list(reversed(dates[-max(1, int(days)):]))
+            for d in target_dates:
+                if self._history_cache.get(d) is not None or self._load_history_snapshot(d) is not None:
+                    continue
+                if self._building:
+                    time.sleep(3.0)
+                try:
+                    base = self._compute_history(d)
+                    self._history_cache[d] = base
+                    self._save_history_snapshot(d, base)
+                    created += 1
+                except Exception as e:
+                    logger.debug("warm atlas history snapshot %s failed: %s", d, e)
+                sleep_s = max(float(pause_sec), 6.0) if (yield_during_trading and self._is_trading()) else float(pause_sec)
+                if sleep_s > 0:
+                    time.sleep(sleep_s)
+            if created > 0:
+                logger.info("Atlas history warm finished: generated %d snapshots", created)
+            return created
+        finally:
+            self._history_warm_lock.release()
 
 
 if __name__ == "__main__":
