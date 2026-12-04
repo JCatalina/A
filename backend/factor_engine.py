@@ -47,6 +47,8 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 import numpy as np
 import pandas as pd
 
+from core.cn_calendar import is_cn_trading_day, latest_completed_cn_trade_date, now_cn, to_cn_naive
+
 logger = logging.getLogger(__name__)
 
 MODEL_VERSION = "factor-v1-icir-walkforward"
@@ -67,7 +69,8 @@ CACHE_DIR = os.path.join(os.path.dirname(__file__), "cache")
 PANEL_CACHE = os.path.join(CACHE_DIR, "factor_panel.npz")
 REPORT_DIR = os.path.join(os.path.dirname(__file__), "eval_reports")
 REPORT_PATH = os.path.join(REPORT_DIR, "factor_model_latest.json")
-ATLAS_SEED_PATH = os.path.join(REPORT_DIR, "atlas_seed_120d.npz")
+# rebuild() 每日自动更新到 cache/ 不污染 Git; eval_reports/atlas_seed_120d.npz 仅作随仓冷启动基线
+ATLAS_SEED_PATH = os.path.join(CACHE_DIR, "atlas_seed_120d.npz")
 CAVEATS = [
     "股票池为当前按成交额排序的活跃股 (不含已退市股): 存在幸存者与流动性选择偏差, 分位组合绝对收益偏乐观, 截面排序结论受影响较小",
     "价格为后复权 (腾讯不复权价 × 新浪累计因子); 因子表按查询时点获取, 历史收益率一致",
@@ -253,17 +256,8 @@ def apply_hfq(rows: List[Dict[str, Any]], factors: pd.Series) -> List[Dict[str, 
 
 
 def latest_completed_trade_date(now: Optional[datetime] = None) -> str:
-    """估算当前最近一个应已完成收盘的交易日 (工作日 15:15 前取上一工作日, 15:15 后取当日)"""
-    cur = now or datetime.now()
-    wd = cur.weekday()
-    if wd == 5:
-        return (cur.date() - timedelta(days=1)).isoformat()
-    if wd == 6:
-        return (cur.date() - timedelta(days=2)).isoformat()
-    if cur.time() >= dtime(15, 15):
-        return cur.date().isoformat()
-    delta = 3 if wd == 0 else 1
-    return (cur.date() - timedelta(days=delta)).isoformat()
+    """估算当前最近一个应已完成收盘的交易日 (北京时间交易日 15:15 前取上一交易日, 自动跳过周末与法定节假日)"""
+    return latest_completed_cn_trade_date(now, cutoff_time=dtime(15, 15))
 
 
 def fetch_stock_rows(fetcher, code: str, bars: int = PANEL_BARS, cutoff_date: Optional[str] = None) -> List[Dict[str, Any]]:
@@ -272,12 +266,12 @@ def fetch_stock_rows(fetcher, code: str, bars: int = PANEL_BARS, cutoff_date: Op
     返回字段: open/close/high/low 为后复权价 (用于一切收益率与价格比率因子);
     volume 为股; amount = 成交量 × 不复权 (开+收)/2 (成交额量级正确, 用于 amihud / vwap);
     raw_close 为不复权收盘价。不合并实时快照, 不请求流通股本。
-    若在工作日 15:10 前调用且未显式传 cutoff_date, 自动剔除当日未收盘 Bar 防止半根K线污染历史面板。
+    若在交易日 15:10 前调用且未显式传 cutoff_date, 自动剔除当日未收盘 Bar 防止半根K线污染历史面板。
     """
     eff_cutoff = str(cutoff_date).strip()[:10] if cutoff_date else None
     if eff_cutoff is None:
-        now = datetime.now()
-        if now.weekday() < 5 and now.time() < dtime(15, 10):
+        now = now_cn()
+        if is_cn_trading_day(now.date()) and now.time() < dtime(15, 10):
             eff_cutoff = (now.date() - timedelta(days=1)).isoformat()
 
     sym = fetcher._get_symbol_prefix(code)
@@ -770,12 +764,12 @@ class FactorEngine:
         except ValueError:
             return False
 
-        cur = now or datetime.now()
+        cur = to_cn_naive(now)
         last_panel_date = str(self.panel.dates[-1])[:10]
         expected = latest_completed_trade_date(cur)
         age_days = (cur.date() - built_dt.date()).days
 
-        if cur.weekday() < 5:
+        if is_cn_trading_day(cur.date()):
             if cur.time() >= dtime(15, 15):
                 # 盘后要求面板已包含今日收盘, 或今日 15:15 后刚刚重建确认过
                 if last_panel_date >= expected:

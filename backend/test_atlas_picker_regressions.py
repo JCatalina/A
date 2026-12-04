@@ -343,12 +343,6 @@ class TestConfluenceScoringAndHistory(unittest.TestCase):
             res_22 = eng.build(target_date=str(dates[t_eval]), min_float_yi=100.0, min_amount_yi=8.0, pattern="2-2")
             self.assertEqual(res_22["watchlist"]["total"], 0)
 
-
-if __name__ == "__main__":
-    unittest.main()
-
-
-
     def test_stock_atlas_context_and_focus_summary_and_dual_backtest(self):
         import numpy as np
         import tempfile
@@ -451,6 +445,7 @@ if __name__ == "__main__":
 
             missing_panel = os.path.join(td, "not_exists.npz")
             with patch("atlas_picker_engine.DEFAULT_PANEL_PATH", missing_panel), \
+                 patch("atlas_picker_engine.CACHE_SEED_PANEL_PATH", missing_panel), \
                  patch("atlas_picker_engine.SEED_PANEL_PATH", seed_path):
                 eng = AtlasPickerEngine(panel_path=missing_panel, snapshot_dir=snap_dir)
                 with patch("atlas_picker_engine.detect_market_rebound_window", return_value={
@@ -469,19 +464,26 @@ if __name__ == "__main__":
                         res2 = eng2.build(target_date=dates[-1])
                         self.assertEqual(res2["target_date"], dates[-1])
 
-                # 验证冷启动回测优先读盘不重算
+                # 验证冷启动回测优先读盘不重算 (需校验 rules_rev 与最小样本规模)
                 bt_path = os.path.join(td, "atlas_backtest_latest.json")
                 with open(bt_path, "w", encoding="utf-8") as fh:
-                    json.dump({"available": True, "status": "ok", "dual_comparison": {"all": {"ACCUM": {}}}, "marker": "disk"}, fh)
+                    json.dump({
+                        "available": True,
+                        "status": "ok",
+                        "rules_rev": ape.ATLAS_RULES_REV,
+                        "panel_source": "seed_120d",
+                        "universe_size": 100,
+                        "sample_days": 120,
+                        "dual_comparison": {"all": {"ACCUM": {}}},
+                        "marker": "disk",
+                    }, fh)
                 with patch("atlas_picker_engine.BACKTEST_REPORT_PATH", bt_path):
                     bt_res = compute_atlas_pit_backtest(panel_path=missing_panel)
                     self.assertEqual(bt_res.get("marker"), "disk")
 
-
     def test_live_panel_asof_and_excludes_today_from_trigger_anchors(self):
         import tempfile
         import numpy as np
-        from datetime import datetime as _dt
         from unittest.mock import patch
         from atlas_picker_engine import AtlasPickerEngine
 
@@ -489,7 +491,6 @@ if __name__ == "__main__":
             seed_path = os.path.join(td, "atlas_seed_120d.npz")
             T, N = 45, 8
             dates = [f"2026-11-{i+1:02d}" for i in range(30)] + [f"2026-12-{i+1:02d}" for i in range(15)]
-            # dates[-1] = 2026-12-15
             codes = [f"6001{i:02d}" for i in range(N)]
             base = np.full((T, N), 20.0, dtype=np.float32)
             np.savez_compressed(
@@ -503,6 +504,7 @@ if __name__ == "__main__":
             )
             missing_panel = os.path.join(td, "none.npz")
             with patch("atlas_picker_engine.DEFAULT_PANEL_PATH", missing_panel), \
+                 patch("atlas_picker_engine.CACHE_SEED_PANEL_PATH", missing_panel), \
                  patch("atlas_picker_engine.SEED_PANEL_PATH", seed_path), \
                  patch("atlas_picker_engine.detect_market_rebound_window", return_value={
                      "window_code": "rebound_day1", "window_label": "测试", "window_desc": "测试",
@@ -560,8 +562,8 @@ if __name__ == "__main__":
         n = 45
         closes = np.concatenate([
             np.linspace(100.0, 96.0, 10),
-            np.linspace(95.0, 62.0, 28),
-            np.array([61.0, 61.5, 68.0, 67.2, 67.8, 69.5, 70.2]),
+            np.linspace(95.0, 62.0, 29),
+            np.array([61.0, 61.5, 68.0, 67.2, 69.5, 70.2]),
         ])
         opens = closes * 0.995
         highs = np.maximum(opens, closes) * 1.01
@@ -658,3 +660,111 @@ if __name__ == "__main__":
             bt = compute_atlas_pit_backtest(panel_path=panel_path, min_samples=1, force=True)
             self.assertTrue(bt.get("available"))
             self.assertIn("ACCUM", bt["dual_comparison"]["all"])
+
+    def test_backtest_does_not_overwrite_prod_report_on_custom_panel(self):
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as td:
+            sentinel = os.path.join(td, "prod_backtest.json")
+            sentinel_txt = '{"sentinel": "keep_me", "universe_size": 794}'
+            with open(sentinel, "w", encoding="utf-8") as fh:
+                fh.write(sentinel_txt)
+
+            panel_path = os.path.join(td, "synthetic.npz")
+            T, N = 50, 10
+            C = np.full((T, N), 20.0, dtype=np.float32)
+            np.savez_compressed(
+                panel_path,
+                dates=np.array([f"2026-01-{i+1:02d}" for i in range(T)], dtype="U10"),
+                codes=np.array([f"6000{i:02d}" for i in range(N)], dtype="U6"),
+                open=C * 0.99, high=C * 1.01, low=C * 0.98, close=C,
+                volume=np.full((T, N), 1e7, dtype=np.float32),
+                amount=np.full((T, N), 6e8, dtype=np.float32),
+            )
+            with patch("atlas_picker_engine.BACKTEST_REPORT_PATH", sentinel):
+                rep = ape.compute_atlas_pit_backtest(panel_path=panel_path, min_samples=5, force=True)
+                self.assertTrue(rep["available"])
+                with open(sentinel, "r", encoding="utf-8") as fh:
+                    self.assertEqual(fh.read(), sentinel_txt)
+
+    def test_prefilter_zero_miss_with_suspended_nan_bars(self):
+        with tempfile.TemporaryDirectory() as td:
+            panel_path = os.path.join(td, "nan_accum.npz")
+            T, N = 60, 4
+            dates = pd.bdate_range("2026-08-01", periods=T).strftime("%Y-%m-%d").tolist()
+            codes = ["002827", "600001", "600002", "600003"]
+            C = np.full((T, N), 20.0, dtype=np.float64)
+            C[:15, 0] = 28.0
+            C[15:40, 0] = np.linspace(27.0, 15.0, 25)
+            C[40:47, 0] = np.nan  # 连续停牌 7 日导致 rolling(24) 在第 49 根产生 NaN
+            C[47:50, 0] = np.array([15.2, 16.5, 16.9])
+            O = C * 0.995
+            H = C * 1.01
+            L = C * 0.985
+            O[48, 0] = 15.3
+            C[48, 0] = 16.5
+            H[48, 0] = 16.6
+            L[48, 0] = 15.2
+            L[49, 0] = 16.1
+            V = np.full((T, N), 1e6, dtype=np.float64)
+            V[48, 0] = 2.6e6
+            V[40:47, 0] = np.nan
+            A = C * V
+            np.savez_compressed(panel_path, dates=np.array(dates), codes=np.array(codes),
+                                open=O, high=H, low=L, close=C, volume=V, amount=A, raw_close=C)
+            bundle = ape._load_panel_matrix_cached(panel_path)
+            self.assertIsNotNone(bundle)
+            self.assertTrue(ape._quick_attack_prefilter(bundle, 49, 0))
+
+    def test_live_and_backtest_pattern_hits_identical_and_20cm_supported(self):
+        with tempfile.TemporaryDirectory() as td:
+            panel_path = os.path.join(td, "aligned.npz")
+            T, N = 50, 32
+            dates = pd.bdate_range("2026-08-01", periods=T).strftime("%Y-%m-%d").tolist()
+            codes = ["300394"] + [f"6001{i:02d}" for i in range(N - 1)]
+            C = np.full((T, N), 20.0, dtype=np.float64)
+            O = np.full((T, N), 19.95, dtype=np.float64)
+            H = np.full((T, N), 20.2, dtype=np.float64)
+            L = np.full((T, N), 19.8, dtype=np.float64)
+            V = np.full((T, N), 1e6, dtype=np.float64)
+            A = np.full((T, N), 1e9, dtype=np.float64)
+
+            # 第 30 天让 300394 (20cm) 收出 +14.5% 放量破冰阳线 (原 9.6% 硬限制会错误丢弃，现应命中且入回测)
+            t_sig = 30
+            O[t_sig, 0] = 20.1
+            C[t_sig, 0] = 22.9
+            H[t_sig, 0] = 23.1
+            L[t_sig, 0] = 20.0
+            V[t_sig, 0] = 2.8e6
+            A[t_sig, 0] = 3e9
+            C[t_sig + 1:, 0] = 23.2
+            O[t_sig + 1:, 0] = 23.0
+
+            np.savez_compressed(panel_path, dates=np.array(dates), codes=np.array(codes),
+                                open=O, high=H, low=L, close=C, volume=V, amount=A, raw_close=C)
+
+            # 验证实盘 detect_attack_patterns 与回测共用内核在 t_sig 的判定完全一致
+            df_live = pd.DataFrame({
+                "date": dates[:t_sig + 1], "open": O[:t_sig + 1, 0], "high": H[:t_sig + 1, 0],
+                "low": L[:t_sig + 1, 0], "close": C[:t_sig + 1, 0], "volume": V[:t_sig + 1, 0], "amount": A[:t_sig + 1, 0],
+            })
+            live_pats = ape.detect_attack_patterns(df_live, code="300394")["matched_patterns"]
+            self.assertIn("1-1", live_pats)
+
+            inds = ape._compute_stock_indicator_arrays(O[:, 0], H[:, 0], L[:, 0], C[:, 0], V[:, 0])
+            bt_ev = ape.evaluate_attack_patterns_at(
+                O[:, 0], H[:, 0], L[:, 0], C[:, 0], V[:, 0], t_sig, code="300394",
+                ma5_t=inds["ma5"][t_sig], ma20_t=inds["ma20"][t_sig],
+                bbi_t=inds["bbi"][t_sig], bbi_y=inds["bbi"][t_sig - 1],
+                mfi_t=inds["mfi"][t_sig], mfi_5=inds["mfi"][t_sig - 5],
+                obv_t=inds["obv"][t_sig], obv_ma10=inds["obv_ma10"][t_sig], obv_5=inds["obv"][t_sig - 5],
+                mh0=inds["macd_hist"][t_sig], mh1=inds["macd_hist"][t_sig - 1], mh2=inds["macd_hist"][t_sig - 2],
+            )
+            self.assertEqual(live_pats, bt_ev["matched_patterns"])
+
+            rep = ape.compute_atlas_pit_backtest(panel_path=panel_path, min_samples=1, force=True)
+            self.assertEqual(rep["dual_comparison"]["all"]["1-1"]["chase_next_open"]["n"], 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -204,11 +204,6 @@ class EngineScoringTests(unittest.TestCase):
             self.assertEqual(inc.meta.get("update_mode"), "incremental")
             self.assertEqual(len(inc.codes), 11)
 
-
-if __name__ == "__main__":
-    unittest.main()
-
-
     def test_intraday_bar_cutoff_atomic_save_and_freshness(self):
         import tempfile
         from datetime import datetime as _dt
@@ -221,7 +216,7 @@ if __name__ == "__main__":
             self.assertTrue(os.path.exists(p_path))
             self.assertFalse(os.path.exists(f"{p_path}.tmp.npz"))
 
-            # 1) 验证盘中 10:30 自动剔除当日未收盘 bar, 15:20 保留当日收盘 bar
+            # 1) 验证盘中 10:30 自动剔除当日未收盘 bar, 15:20 保留当日收盘 bar (使用北京时间 now_cn)
             fake_fetcher = MagicMock()
             fake_fetcher._get_symbol_prefix.return_value = "sh600519"
             fake_kline = {"data": {"sh600519": {"day": [
@@ -232,22 +227,23 @@ if __name__ == "__main__":
 
             with patch("factor_engine._get_json", return_value=fake_kline), \
                  patch("factor_engine.fetch_hfq_factors", return_value=fake_factors), \
-                 patch("factor_engine.datetime") as mock_dt:
-                mock_dt.now.return_value = _dt(2026, 12, 3, 10, 30, 0)
+                 patch("factor_engine.now_cn") as mock_now:
+                mock_now.return_value = _dt(2026, 12, 3, 10, 30, 0)
                 rows_intraday = fe.fetch_stock_rows(fake_fetcher, "600519", bars=10)
                 self.assertEqual([r["date"] for r in rows_intraday], ["2026-12-02"])
 
-                mock_dt.now.return_value = _dt(2026, 12, 3, 15, 20, 0)
+                mock_now.return_value = _dt(2026, 12, 3, 15, 20, 0)
                 rows_postclose = fe.fetch_stock_rows(fake_fetcher, "600519", bars=10)
                 self.assertEqual([r["date"] for r in rows_postclose], ["2026-12-02", "2026-12-03"])
 
-            # 2) 验证 panel_is_fresh 在 15:15 后缺今日收盘返回 False
+            # 2) 验证 panel_is_fresh 在 15:15 后缺今日收盘返回 False 及节假日日历自动跳过国庆工作日
             eng = self._engine(panel)
-            eng.panel.meta["built_at"] = "2026-12-02 15:30:00"
-            last_d = str(eng.panel.dates[-1])
-            dt_same_day_post = _dt.strptime(last_d + " 15:20:00", "%Y-%m-%d %H:%M:%S")
-            # 若 last_d 是周六/周日仅作基线; 用真实工作日测试
             eng.panel.frames["close"].index = pd.Index(["2026-12-01"] * (len(eng.panel.dates) - 1) + ["2026-12-02"])
             eng.panel.meta["built_at"] = "2026-12-02 15:20:00"
             self.assertTrue(eng.panel_is_fresh(now=_dt(2026, 12, 3, 10, 30, 0)))
             self.assertFalse(eng.panel_is_fresh(now=_dt(2026, 12, 3, 15, 20, 0)))
+            self.assertEqual(fe.latest_completed_trade_date(_dt(2026, 10, 1, 16, 0, 0)), "2026-09-30")
+
+
+if __name__ == "__main__":
+    unittest.main()

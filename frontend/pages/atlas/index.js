@@ -232,7 +232,12 @@ function renderBacktest(bt) {
         return;
     }
     if (metaEl) {
-        metaEl.textContent = `区间 ${bt.sample_from} ~ ${bt.sample_to} · 触发反弹窗口 ${bt.trigger_days || 0} 天 · 已扣双边 ${bt.cost_pct}% 交易成本（点击右侧展开双口径对照）`;
+        const sigRange = (bt.signal_from && bt.signal_to)
+            ? `信号区间 ${bt.signal_from} ~ ${bt.signal_to}（面板 ${bt.sample_from} ~ ${bt.sample_to}）`
+            : `区间 ${bt.sample_from} ~ ${bt.sample_to}`;
+        const srcTag = bt.panel_source === "seed_120d" ? "120日种子包" : (bt.panel_source === "full" ? "完整面板" : "");
+        const srcTxt = srcTag ? ` · 数据源 ${srcTag}` : "";
+        metaEl.textContent = `${sigRange}${srcTxt} · 触发反弹窗口 ${bt.trigger_days || 0} 天 · 已扣双边 ${bt.cost_pct}% 交易成本（点击右侧展开双口径对照）`;
     }
     const dual = bt.dual_comparison && bt.dual_comparison[currentBtRegime];
     if (dual) {
@@ -242,6 +247,7 @@ function renderBacktest(bt) {
                 return `<td colspan="${isDip ? 7 : 6}" class="bt-insufficient">样本不足（${arm?.n ?? 0} 条）</td>`;
             }
             const fillCol = isDip ? `<td>${arm.fill_rate_pct != null ? `${arm.fill_rate_pct}%` : "--"}</td>` : "";
+            const stopRetTxt = arm.stopped_ret_5d_median != null ? `｜止损后 ${fmtPct(arm.stopped_ret_5d_median)}` : "";
             return `
                 <td>${arm.n}</td>
                 ${fillCol}
@@ -249,7 +255,7 @@ function renderBacktest(bt) {
                 <td class="${pctToneClass(arm.ret_5d_median)}">${fmtPct(arm.ret_5d_median)}</td>
                 <td class="${pctToneClass(arm.ret_10d_median)}">${fmtPct(arm.ret_10d_median)}</td>
                 <td>${arm.pos_rate_5d_pct != null ? `${arm.pos_rate_5d_pct}%` : "--"}</td>
-                <td class="${pctToneClass(arm.max_dd_5d_median)}">${fmtPct(arm.max_dd_5d_median)} <small class="bt-stop-sub">止损 ${arm.stop_trigger_rate_pct ?? "--"}%</small></td>
+                <td class="${pctToneClass(arm.max_dd_5d_median)}">${fmtPct(arm.max_dd_5d_median)} <small class="bt-stop-sub">止损 ${arm.stop_trigger_rate_pct ?? "--"}%${stopRetTxt}</small></td>
             `;
         };
         const dualRows = pats.map(p => {
@@ -270,8 +276,8 @@ function renderBacktest(bt) {
                         <th colspan="7">口径 B：3日内回踩分歧低吸区介入</th>
                     </tr>
                     <tr>
-                        <th>样本</th><th>3日中位</th><th>5日中位</th><th>10日中位</th><th>5日正占比</th><th>5日回撤/止损</th>
-                        <th>成交</th><th>成交率</th><th>3日中位</th><th>5日中位</th><th>10日中位</th><th>5日正占比</th><th>5日回撤/止损</th>
+                        <th>样本</th><th>3日中位</th><th>5日中位(未止损)</th><th>10日中位</th><th>5日正占比</th><th>5日回撤/止损后5日</th>
+                        <th>成交</th><th>成交率</th><th>3日中位</th><th>5日中位(未止损)</th><th>10日中位</th><th>5日正占比</th><th>5日回撤/止损后5日</th>
                     </tr>
                 </thead>
                 <tbody>${dualRows}</tbody>
@@ -322,9 +328,11 @@ export function renderAtlasPage(data, opts = {}) {
 
     const timeEl = document.getElementById("atlasUpdateTime");
     if (timeEl) {
-        timeEl.textContent = data.mode === "history"
+        const srcBadge = data.panel_source === "seed_120d" ? "120日种子包" : (data.panel_source === "full" ? "完整面板" : "");
+        const panelBadge = srcBadge ? ` · ${srcBadge}至 ${data.panel_asof_date || "--"}` : "";
+        timeEl.textContent = (data.mode === "history"
             ? `历史截面 ${data.target_date || "--"}`
-            : `更新于 ${data.updated_at || "--"}`;
+            : `更新于 ${data.updated_at || "--"}`) + panelBadge;
     }
 
     const replayBanner = document.getElementById("atlasReplayBanner");
@@ -376,7 +384,7 @@ export function renderAtlasPage(data, opts = {}) {
     const sumEl = document.getElementById("atlasCountSummary");
     const patCounts = data.summary?.pattern_counts || {};
     if (sumEl) {
-        sumEl.textContent = `当前筛选共 ${list.length} 只中大盘核心标的 · 1-1 首阳 ${patCounts["1-1"] || 0} 只 · 2-2 双阳 ${patCounts["2-2"] || 0} 只 · 反包 ${patCounts.REVERSAL || 0} 只 · 突破 ${patCounts.BREAKOUT || 0} 只`;
+        sumEl.textContent = `当前筛选共 ${list.length} 只中大盘核心标的 · 2-2 双阳 ${patCounts["2-2"] || 0} 只 · 1-1 首阳 ${patCounts["1-1"] || 0} 只 · 反包 ${patCounts.REVERSAL || 0} 只 · 突破 ${patCounts.BREAKOUT || 0} 只 · 潜伏 ${patCounts.ACCUM || 0} 只`;
     }
 
     const cardsEl = document.getElementById("atlasCardsGrid");

@@ -9,6 +9,8 @@ import time
 from datetime import date, datetime, time as dtime
 from typing import Callable, List, Optional, Tuple
 
+from core.cn_calendar import CN_HOLIDAYS, is_cn_trading_day, now_cn, to_cn_naive
+
 logger = logging.getLogger(__name__)
 
 INDEX_SYMBOLS = ("sh000001", "sz399001", "sz399006", "sh000688")
@@ -21,7 +23,7 @@ INTRADAY_WARM_INTERVAL = 60
 OFFHOURS_WARM_INTERVAL = 600
 AUTO_SCAN_LIMIT = 240
 POSTCLOSE_CALIB_RETRY_BACKOFF = 600
-HOLIDAYS = frozenset()
+HOLIDAYS = CN_HOLIDAYS
 NEWS_WARM_INTERVAL = 180
 
 JobEntry = Tuple[str, Callable[[], None]]
@@ -121,14 +123,14 @@ class RefreshScheduler(threading.Thread):
             and self.startup_grace_seconds > 0
             and (time.monotonic() - self._started_at) < self.startup_grace_seconds
         )
-        now = now or datetime.now()
+        now = to_cn_naive(now)
         if not in_startup_grace:
             self._warm_news_if_due()
 
         if now.weekday() >= 5:
             return
         today = now.date()
-        if today.isoformat() in HOLIDAYS and now.time() >= POST_CLOSE_TIME:
+        if today.isoformat() in HOLIDAYS or not is_cn_trading_day(today):
             return
 
         if now.time() >= POST_CLOSE_TIME and not in_startup_grace:
@@ -259,15 +261,16 @@ class RefreshScheduler(threading.Thread):
                 if self.factor is not None:
                     try:
                         # 确保盘后 15:15 之后再执行增量补拉，避免 15:05 上游日K未落全抢跑
-                        if calib_day == date.today():
+                        cur_cn = now_cn()
+                        if calib_day == cur_cn.date():
                             ready_dt = datetime.combine(calib_day, dtime(15, 15))
-                            wait_s = (ready_dt - datetime.now()).total_seconds()
+                            wait_s = (ready_dt - cur_cn).total_seconds()
                             if wait_s > 0:
                                 self._stop.wait(min(wait_s, 900.0))
                         rep = self.factor.rebuild()
                         panel_obj = getattr(self.factor, "panel", None)
                         last_d = str(panel_obj.dates[-1])[:10] if (panel_obj is not None and len(panel_obj.dates) > 0) else ""
-                        if calib_day == date.today() and last_d and last_d < calib_day.isoformat():
+                        if calib_day == now_cn().date() and last_d and last_d < calib_day.isoformat():
                             raise RuntimeError(f"incremental panel lagging: last_date={last_d} < {calib_day.isoformat()}")
                         logger.info("Post-close factor rebuild finished: status=%s, last_date=%s", rep.get("status"), last_d)
                         if self.atlas_picker is not None:

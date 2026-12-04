@@ -16,6 +16,8 @@
 """
 from __future__ import annotations
 
+import hashlib
+import inspect
 import json
 import logging
 import math
@@ -32,6 +34,7 @@ import pandas as pd
 import requests
 from requests.adapters import HTTPAdapter
 
+from core.cn_calendar import now_cn
 from indicator_engine import IndicatorEngine
 from rebound_picks_engine import (
     _full_symbol,
@@ -44,10 +47,11 @@ from rebound_picks_engine import (
 logger = logging.getLogger(__name__)
 
 DEFAULT_PANEL_PATH = os.path.join(os.path.dirname(__file__), "cache", "factor_panel.npz")
+CACHE_SEED_PANEL_PATH = os.path.join(os.path.dirname(__file__), "cache", "atlas_seed_120d.npz")
 SEED_PANEL_PATH = os.path.join(os.path.dirname(__file__), "eval_reports", "atlas_seed_120d.npz")
 BACKTEST_REPORT_PATH = os.path.join(os.path.dirname(__file__), "eval_reports", "atlas_backtest_latest.json")
 HISTORY_SNAPSHOT_DIR = os.path.join(os.path.dirname(__file__), "cache", "atlas_history")
-HISTORY_SNAPSHOT_SCHEMA = "v4.5.0"
+HISTORY_SNAPSHOT_SCHEMA = "v4.6.0"
 DEFAULT_MIN_FLOAT_YI = 100.0
 DEFAULT_MIN_AMOUNT_YI = 8.0
 PREFILTER_MIN_FLOAT_YI = 50.0
@@ -72,12 +76,25 @@ _NAME_CACHE_LOCK = threading.Lock()
 _NAME_CACHE: Dict[str, str] = {}
 
 
+def _board_limit_params(code: str) -> Tuple[bool, float, float, float]:
+    """按股票代码前缀返回 (是否大涨跌幅板, 涨停跳过阈值%, 一字涨停倍率, 一字跌停倍率)"""
+    c = _norm_code(code)
+    if c.startswith(("8", "4", "92")):
+        return True, 29.0, 1.29, 0.71
+    if c.startswith(("30", "68")):
+        return True, 19.2, 1.192, 0.808
+    return False, 9.6, 1.095, 0.905
+
+
 def _resolve_panel_path(panel_path: str) -> Optional[str]:
-    """优先使用完整本地面板; 缺失且为默认路径时回退到随仓分发的 120 日轻量种子包"""
+    """优先使用完整本地面板; 缺失且为默认路径时依次回退到 cache/ 运行时种子包与随仓冷启动种子包"""
     if panel_path and os.path.exists(panel_path):
         return panel_path
-    if (not panel_path or os.path.normpath(panel_path) == os.path.normpath(DEFAULT_PANEL_PATH)) and os.path.exists(SEED_PANEL_PATH):
-        return SEED_PANEL_PATH
+    if not panel_path or os.path.normpath(panel_path) == os.path.normpath(DEFAULT_PANEL_PATH):
+        if os.path.exists(CACHE_SEED_PANEL_PATH):
+            return CACHE_SEED_PANEL_PATH
+        if os.path.exists(SEED_PANEL_PATH):
+            return SEED_PANEL_PATH
     return None
 
 
@@ -116,24 +133,25 @@ def _load_panel_matrix_cached(panel_path: str) -> Optional[Dict[str, Any]]:
         return None
 
     c_df = pd.DataFrame(C)
+    c_ff = c_df.ffill(limit=5)
     v_df = pd.DataFrame(V)
-    ma5 = c_df.rolling(5, min_periods=5).mean().to_numpy()
+    ma5 = c_ff.rolling(5, min_periods=5).mean().to_numpy()
     bbi = (
-        c_df.rolling(3, min_periods=3).mean()
-        + c_df.rolling(6, min_periods=6).mean()
-        + c_df.rolling(12, min_periods=12).mean()
-        + c_df.rolling(24, min_periods=24).mean()
+        c_ff.rolling(3, min_periods=3).mean()
+        + c_ff.rolling(6, min_periods=6).mean()
+        + c_ff.rolling(12, min_periods=12).mean()
+        + c_ff.rolling(24, min_periods=24).mean()
     ).to_numpy() / 4.0
     vol_ma5_prev = v_df.rolling(5, min_periods=5).mean().shift(1).to_numpy()
     vol_ma5_prev2 = v_df.rolling(5, min_periods=5).mean().shift(2).to_numpy()
-    high_20_prev = c_df.rolling(20, min_periods=15).max().shift(1).to_numpy()
-    high40_prev = c_df.rolling(40, min_periods=20).max().shift(1).to_numpy()
-    low15 = c_df.rolling(15, min_periods=10).min().to_numpy()
+    high_20_prev = c_ff.rolling(20, min_periods=15).max().shift(1).to_numpy()
+    high40_prev = c_ff.rolling(40, min_periods=20).max().shift(1).to_numpy()
+    low15 = c_ff.rolling(15, min_periods=10).min().to_numpy()
 
     bundle = {
         "sig": f"{os.path.basename(resolved)}:{mtime:.3f}",
         "resolved_path": resolved,
-        "panel_source": "seed_120d" if os.path.normpath(resolved) == os.path.normpath(SEED_PANEL_PATH) else "full",
+        "panel_source": "seed_120d" if os.path.normpath(resolved) in (os.path.normpath(SEED_PANEL_PATH), os.path.normpath(CACHE_SEED_PANEL_PATH)) else "full",
         "panel_asof_date": dates[-1] if dates else None,
         "dates": dates,
         "codes": codes,
@@ -189,20 +207,16 @@ def _quick_attack_prefilter(bundle: Dict[str, Any], t: int, j: int) -> bool:
             if max(vr1, vr2) >= 0.95:
                 return True
 
-    # 分支 2: ACCUM 深跌吸筹潜伏宽松放行
+    # 分支 2: ACCUM 深跌吸筹潜伏宽松放行 (若任一滚动窗口因停牌产生 NaN 则保守放行交由精判，确保零漏检)
     bbi_t = float(bundle["bbi"][t, j]) if "bbi" in bundle else math.nan
     h40 = float(bundle["high40_prev"][t, j]) if "high40_prev" in bundle else math.nan
     l15 = float(bundle["low15"][t, j]) if "low15" in bundle else math.nan
-    if (
-        math.isfinite(bbi_t) and math.isfinite(h40) and math.isfinite(l15)
-        and bbi_t > 0 and h40 > 0 and l15 > 0
-        and c_t >= bbi_t * 0.99
-        and -1.5 <= pct_t <= 10.5
-        and (1.0 - l15 / h40) >= 0.16
-        and (1.0 - c_t / h40) >= 0.05
-    ):
-        low_shd = (min(o_t, c_t) - l_t) / c_t
-        if pct_t >= 0.5 or c_t > o_t or low_shd >= 0.015:
+    low_shd = (min(o_t, c_t) - l_t) / c_t
+    accum_bar_ok = (-1.5 <= pct_t <= 10.5) and (pct_t >= 0.5 or c_t > o_t or low_shd >= 0.015)
+    if accum_bar_ok:
+        if not (math.isfinite(bbi_t) and math.isfinite(h40) and math.isfinite(l15) and bbi_t > 0 and h40 > 0 and l15 > 0):
+            return True
+        if c_t >= bbi_t * 0.99 and (1.0 - l15 / h40) >= 0.16 and (1.0 - c_t / h40) >= 0.05:
             return True
 
     return False
@@ -357,29 +371,41 @@ def _ensure_indicator_df(df: pd.DataFrame) -> pd.DataFrame:
     return res.get("df") if isinstance(res, dict) and isinstance(res.get("df"), pd.DataFrame) else pd.DataFrame()
 
 
-def detect_attack_patterns(df: pd.DataFrame, code: str = "") -> Dict[str, Any]:
+def evaluate_attack_patterns_at(
+    o: np.ndarray,
+    h: np.ndarray,
+    l: np.ndarray,
+    c: np.ndarray,
+    v: np.ndarray,
+    i: int,
+    code: str = "",
+    *,
+    ma5_t: Optional[float] = None,
+    ma20_t: Optional[float] = None,
+    bbi_t: Optional[float] = None,
+    bbi_y: Optional[float] = None,
+    mfi_t: Optional[float] = None,
+    mfi_5: Optional[float] = None,
+    obv_t: Optional[float] = None,
+    obv_ma10: Optional[float] = None,
+    obv_5: Optional[float] = None,
+    mh0: Optional[float] = None,
+    mh1: Optional[float] = None,
+    mh2: Optional[float] = None,
+) -> Dict[str, Any]:
     """
-    严格因果识别最后 1~2 根日 K 的攻击图谱 (需传入已含技术指标或>=25根OHLCV的DataFrame):
-    - 2-2: 连续2日实体阳线递进且重心抬升
-    - 1-1: 回调蓄势后率先拉出饱满放量破冰中大阳
-    - REVERSAL: 放量实体阳反包昨日阴线开盘价
-    - BREAKOUT: 15日平台收敛后放量突破20日收盘新高
+    严格因果共享图谱判定纯函数 (供实盘 detect_attack_patterns 与点时间回测 compute_atlas_pit_backtest 100% 共用):
+    识别第 i 根日 K 的 2-2 / 1-1 / REVERSAL / BREAKOUT / ACCUM 五大图谱命中集合。
     """
-    ind_df = _ensure_indicator_df(df)
-    if ind_df.empty or len(ind_df) < 25:
-        return {"matched_patterns": [], "primary_pattern": None, "pattern_score": 0.0}
+    if i < 2 or any(
+        not math.isfinite(float(x)) or float(x) <= 0
+        for x in (o[i], h[i], l[i], c[i], c[i - 1], c[i - 2], o[i - 1], h[i - 1], l[i - 1])
+    ):
+        return {"matched_patterns": [], "primary_pattern": None}
 
-    o = pd.to_numeric(ind_df["open"], errors="coerce").to_numpy(dtype=float)
-    h = pd.to_numeric(ind_df["high"], errors="coerce").to_numpy(dtype=float)
-    l = pd.to_numeric(ind_df["low"], errors="coerce").to_numpy(dtype=float)
-    c = pd.to_numeric(ind_df["close"], errors="coerce").to_numpy(dtype=float)
-    v = pd.to_numeric(ind_df["volume"], errors="coerce").to_numpy(dtype=float)
-
-    i = len(ind_df) - 1
-    if any(not math.isfinite(float(x)) or float(x) <= 0 for x in (o[i], h[i], l[i], c[i], c[i - 1], c[i - 2], o[i - 1], h[i - 1], l[i - 1])):
-        return {"matched_patterns": [], "primary_pattern": None, "pattern_score": 0.0}
-
-    is_20cm = _norm_code(code).startswith(("30", "68"))
+    norm = _norm_code(code)
+    is_20cm, _, _, _ = _board_limit_params(norm)
+    is_30cm = norm.startswith(("8", "4", "92"))
     rng_t = float(max(h[i] - l[i], 1e-6))
     rng_y = float(max(h[i - 1] - l[i - 1], 1e-6))
 
@@ -394,14 +420,9 @@ def detect_attack_patterns(df: pd.DataFrame, code: str = "") -> Dict[str, Any]:
     upper_t = float((h[i] - max(o[i], c[i])) / rng_t)
 
     v_prev5 = float(np.nanmean(v[max(0, i - 5):i])) if i >= 1 else 0.0
-    vol_ratio_t = float(v[i] / v_prev5) if v_prev5 > 0 else 1.0
+    vol_ratio_t = float(v[i] / v_prev5) if (math.isfinite(float(v[i])) and v_prev5 > 0) else 1.0
     v_prev5_2d = float(np.nanmean(v[max(0, i - 6):i - 1])) if i >= 2 else v_prev5
     vol_ratio_2d = float(np.nanmean(v[i - 1:i + 1]) / v_prev5_2d) if v_prev5_2d > 0 else 1.0
-
-    ma5_t = _f(ind_df["ma_5"].iloc[i])
-    ma20_t = _f(ind_df["ma_20"].iloc[i])
-    bbi_t = _f(ind_df["bbi"].iloc[i])
-    bbi_y = _f(ind_df["bbi"].iloc[i - 1])
 
     above_ma5 = ma5_t is None or float(c[i]) >= ma5_t * 0.995
     above_bbi = bbi_t is None or float(c[i]) >= bbi_t * 0.995
@@ -409,14 +430,14 @@ def detect_attack_patterns(df: pd.DataFrame, code: str = "") -> Dict[str, Any]:
 
     matched: List[str] = []
 
-    limit_thr = 19.2 if is_20cm else 9.5
+    limit_thr = 29.0 if is_30cm else (19.2 if is_20cm else 9.5)
     upper_y = float((h[i - 1] - max(o[i - 1], c[i - 1])) / rng_y)
     low_shd_y = float((min(o[i - 1], c[i - 1]) - l[i - 1]) / max(c[i - 1], 1e-6))
     is_strong_seal_t = bool(pct_t >= limit_thr and c[i] >= o[i] and upper_t <= 0.05)
     is_strong_seal_y = bool(pct_y >= limit_thr and c[i - 1] >= o[i - 1] and upper_y <= 0.05)
     is_hammer_bull_y = bool(c[i - 1] > o[i - 1] and pct_y >= 2.0 and body_y >= 0.28 and low_shd_y >= 0.02)
 
-    max_ret2 = 38.0 if is_20cm else 24.0
+    max_ret2 = 52.0 if is_30cm else (38.0 if is_20cm else 24.0)
     if (
         ((c[i - 1] > o[i - 1] and pct_y >= 1.5 and body_y >= 0.45) or is_strong_seal_y or (is_hammer_bull_y and (pct_t >= 5.0 or is_strong_seal_t)))
         and ((c[i] > o[i] and pct_t >= 2.0 and body_t >= 0.50 and upper_t <= 0.35) or is_strong_seal_t)
@@ -427,7 +448,7 @@ def detect_attack_patterns(df: pd.DataFrame, code: str = "") -> Dict[str, Any]:
     ):
         matched.append("2-2")
 
-    min_p1 = 4.0 if is_20cm else 3.0
+    min_p1 = 4.5 if is_30cm else (4.0 if is_20cm else 3.0)
     min_vr1 = 0.70 if is_strong_seal_t else 1.25
     if (
         ret5_prev <= 6.5 and pct_y < 4.5
@@ -501,24 +522,9 @@ def detect_attack_patterns(df: pd.DataFrame, code: str = "") -> Dict[str, Any]:
                     build_low = float(l[k])
             ud_ratio = (up_v5 / dn_v5) if dn_v5 > 0 else (9.9 if up_v5 > 0 else 0.0)
             if build_low is not None and ud_ratio >= 1.35 and float(c[i]) >= build_low * 0.995:
-                mfi_ok = False
-                if "mfi" in ind_df.columns:
-                    mfi_t = _f(ind_df["mfi"].iloc[i])
-                    mfi_5 = _f(ind_df["mfi"].iloc[max(0, i - 5)])
-                    mfi_ok = bool(mfi_t is not None and mfi_5 is not None and mfi_t > mfi_5 and 35.0 <= mfi_t <= 80.0)
-                obv_ok = False
-                if "obv" in ind_df.columns:
-                    obv_s = pd.to_numeric(ind_df["obv"], errors="coerce")
-                    obv_t = _f(obv_s.iloc[i])
-                    obv_ma10 = _f(obv_s.rolling(10).mean().iloc[i])
-                    obv_5 = _f(obv_s.iloc[max(0, i - 5)])
-                    obv_ok = bool(obv_t is not None and ((obv_ma10 is not None and obv_t > obv_ma10) or (obv_5 is not None and obv_t > obv_5)))
-                macd_ok = False
-                if "macd_hist" in ind_df.columns and i >= 2:
-                    mh0 = _f(ind_df["macd_hist"].iloc[i])
-                    mh1 = _f(ind_df["macd_hist"].iloc[i - 1])
-                    mh2 = _f(ind_df["macd_hist"].iloc[i - 2])
-                    macd_ok = bool(mh0 is not None and (mh0 > 0 or (mh1 is not None and mh2 is not None and mh0 > mh1 > mh2)))
+                mfi_ok = bool(mfi_t is not None and mfi_5 is not None and mfi_t > mfi_5 and 35.0 <= mfi_t <= 80.0)
+                obv_ok = bool(obv_t is not None and ((obv_ma10 is not None and obv_t > obv_ma10) or (obv_5 is not None and obv_t > obv_5)))
+                macd_ok = bool(mh0 is not None and (mh0 > 0 or (mh1 is not None and mh2 is not None and mh0 > mh1 > mh2)))
                 if int(mfi_ok) + int(obv_ok) + int(macd_ok) >= 2:
                     matched.append("ACCUM")
                     accum_meta = {
@@ -529,6 +535,139 @@ def detect_attack_patterns(df: pd.DataFrame, code: str = "") -> Dict[str, Any]:
                     }
 
     primary = next((p for p in PATTERN_ORDER if p in matched), None)
+    return {
+        "matched_patterns": matched,
+        "primary_pattern": primary,
+        "accum_meta": accum_meta,
+        "pct_t": pct_t,
+        "pct_y": pct_y,
+        "ret2_pct": ret2_pct,
+        "ret5_prev": ret5_prev,
+        "body_t": body_t,
+        "upper_t": upper_t,
+        "vol_ratio_t": vol_ratio_t,
+        "above_ma5": above_ma5,
+        "above_bbi": above_bbi,
+        "cross_bbi": cross_bbi,
+    }
+
+
+_RULES_DIGEST = hashlib.sha256(
+    (f"{ROUND_TRIP_COST}|{MIN_BACKTEST_SAMPLES}|{PATTERN_ORDER}|" + inspect.getsource(evaluate_attack_patterns_at)).encode("utf-8")
+).hexdigest()[:8]
+ATLAS_RULES_REV = f"v4.6.0-{_RULES_DIGEST}"
+HISTORY_SNAPSHOT_SCHEMA = ATLAS_RULES_REV
+
+
+def _compute_stock_indicator_arrays(
+    o: np.ndarray,
+    h: np.ndarray,
+    l: np.ndarray,
+    c: np.ndarray,
+    v: np.ndarray,
+) -> Dict[str, np.ndarray]:
+    """为单只连续非 NaN 股票序列批量计算与 IndicatorEngine 完全同源的指标数组 (供回测与实盘对齐)"""
+    cs = pd.Series(c, dtype=float)
+    hs = pd.Series(h, dtype=float)
+    ls = pd.Series(l, dtype=float)
+    vs = pd.Series(v, dtype=float)
+
+    ma5 = cs.rolling(5).mean().to_numpy(dtype=float)
+    ma20 = cs.rolling(20).mean().to_numpy(dtype=float)
+    bbi = ((cs.rolling(3).mean() + cs.rolling(6).mean() + cs.rolling(12).mean() + cs.rolling(24).mean()) / 4.0).to_numpy(dtype=float)
+
+    ema12 = cs.ewm(span=12, adjust=False).mean()
+    ema26 = cs.ewm(span=26, adjust=False).mean()
+    dif = ema12 - ema26
+    dea = dif.ewm(span=9, adjust=False).mean()
+    macd_hist = ((dif - dea) * 2.0).to_numpy(dtype=float)
+
+    obv_s = (np.sign(cs.diff().fillna(0.0)) * vs).cumsum()
+    obv = obv_s.to_numpy(dtype=float)
+    obv_ma10 = obv_s.rolling(10).mean().to_numpy(dtype=float)
+
+    tp = (hs + ls + cs) / 3.0
+    tp_prev = tp.shift(1)
+    pos_flow = tp.where(tp > tp_prev, 0.0) * vs
+    neg_flow = tp.where(tp < tp_prev, 0.0) * vs
+    pos14 = pos_flow.rolling(14).sum()
+    neg14 = neg_flow.rolling(14).sum()
+    mfi_raw = 100.0 - 100.0 / (1.0 + pos14 / neg14.replace(0.0, np.nan))
+    mfi = mfi_raw.fillna(pd.Series(np.where(pos14.to_numpy() > 0, 100.0, 50.0), index=pos14.index)).to_numpy(dtype=float)
+
+    return {
+        "ma5": ma5,
+        "ma20": ma20,
+        "bbi": bbi,
+        "mfi": mfi,
+        "obv": obv,
+        "obv_ma10": obv_ma10,
+        "macd_hist": macd_hist,
+    }
+
+
+def detect_attack_patterns(df: pd.DataFrame, code: str = "") -> Dict[str, Any]:
+    """
+    严格因果识别最后 1~2 根日 K 的攻击图谱 (需传入已含技术指标或>=25根OHLCV的DataFrame):
+    - 2-2: 连续2日实体阳线递进且重心抬升
+    - 1-1: 回调蓄势后率先拉出饱满放量破冰中大阳
+    - REVERSAL: 放量实体阳反包昨日阴线开盘价
+    - BREAKOUT: 15日平台收敛后放量突破20日收盘新高
+    - ACCUM: 聪明资金深跌建仓潜伏
+    """
+    ind_df = _ensure_indicator_df(df)
+    if ind_df.empty or len(ind_df) < 25:
+        return {"matched_patterns": [], "primary_pattern": None, "pattern_score": 0.0}
+
+    o = pd.to_numeric(ind_df["open"], errors="coerce").to_numpy(dtype=float)
+    h = pd.to_numeric(ind_df["high"], errors="coerce").to_numpy(dtype=float)
+    l = pd.to_numeric(ind_df["low"], errors="coerce").to_numpy(dtype=float)
+    c = pd.to_numeric(ind_df["close"], errors="coerce").to_numpy(dtype=float)
+    v = pd.to_numeric(ind_df["volume"], errors="coerce").to_numpy(dtype=float)
+    i = len(ind_df) - 1
+
+    ma5_t = _f(ind_df["ma_5"].iloc[i])
+    ma20_t = _f(ind_df["ma_20"].iloc[i])
+    bbi_t = _f(ind_df["bbi"].iloc[i])
+    bbi_y = _f(ind_df["bbi"].iloc[i - 1])
+    mfi_t = _f(ind_df["mfi"].iloc[i]) if "mfi" in ind_df.columns else None
+    mfi_5 = _f(ind_df["mfi"].iloc[max(0, i - 5)]) if "mfi" in ind_df.columns else None
+
+    obv_t = obv_ma10 = obv_5 = None
+    if "obv" in ind_df.columns:
+        obv_s = pd.to_numeric(ind_df["obv"], errors="coerce")
+        obv_t = _f(obv_s.iloc[i])
+        obv_ma10 = _f(obv_s.rolling(10).mean().iloc[i])
+        obv_5 = _f(obv_s.iloc[max(0, i - 5)])
+
+    mh0 = mh1 = mh2 = None
+    if "macd_hist" in ind_df.columns and i >= 2:
+        mh0 = _f(ind_df["macd_hist"].iloc[i])
+        mh1 = _f(ind_df["macd_hist"].iloc[i - 1])
+        mh2 = _f(ind_df["macd_hist"].iloc[i - 2])
+
+    ev = evaluate_attack_patterns_at(
+        o, h, l, c, v, i, code=code,
+        ma5_t=ma5_t, ma20_t=ma20_t, bbi_t=bbi_t, bbi_y=bbi_y,
+        mfi_t=mfi_t, mfi_5=mfi_5, obv_t=obv_t, obv_ma10=obv_ma10, obv_5=obv_5,
+        mh0=mh0, mh1=mh1, mh2=mh2,
+    )
+    matched = ev.get("matched_patterns") or []
+    primary = ev.get("primary_pattern")
+    if "pct_t" not in ev:
+        return {"matched_patterns": [], "primary_pattern": None, "pattern_score": 0.0}
+
+    accum_meta = ev["accum_meta"]
+    pct_t = ev["pct_t"]
+    pct_y = ev["pct_y"]
+    ret2_pct = ev["ret2_pct"]
+    ret5_prev = ev["ret5_prev"]
+    body_t = ev["body_t"]
+    upper_t = ev["upper_t"]
+    vol_ratio_t = ev["vol_ratio_t"]
+    above_ma5 = ev["above_ma5"]
+    above_bbi = ev["above_bbi"]
+    cross_bbi = ev["cross_bbi"]
 
     if primary:
         base_pts = {"2-2": 21.0, "1-1": 20.0, "REVERSAL": 18.0, "BREAKOUT": 18.0, "ACCUM": 18.5}[primary]
@@ -980,6 +1119,8 @@ def _apply_sector_resonance_bonus(candidates: List[Dict[str, Any]]) -> None:
         if cnt >= 2 and c.get("matched_patterns"):
             c["score"] = round(min(100.0, float(c.get("score") or 0.0) + 3.0), 1)
             c["pattern_reason"] = f"{c.get('pattern_reason', '')}（同板块 {cnt} 只中军共振）"
+            if isinstance(c.get("score_breakdown"), dict):
+                c["score_breakdown"]["sector_resonance_bonus"] = 3.0
 
 
 def classify_watchlist_zone(
@@ -1073,19 +1214,24 @@ def compute_atlas_pit_backtest(
     panel_path: str = DEFAULT_PANEL_PATH,
     min_samples: int = MIN_BACKTEST_SAMPLES,
     force: bool = False,
+    persist: Optional[bool] = None,
 ) -> Dict[str, Any]:
     """
     基于 cache/factor_panel.npz 严格点时间双口径对照回测 (strictly causal):
-    1) 覆盖 4 种起爆图谱 (1-1 / 2-2 / REVERSAL / BREAKOUT) × 3 种大盘窗口 (all / rebound_window / normal_window)
-    2) 双入场口径对比:
-       - chase_next_open: 起爆次日开盘直追 (剔除一字涨停, 遵守 T+1)
-       - dip_3d_entry: 3日内未破防守线且回踩低吸区成交
-    3) 兼容旧版反弹窗口 1-1 / 2-2 / benchmark 摘要 (strategies)
+    1) 与实盘 detect_attack_patterns 100% 共用 evaluate_attack_patterns_at 规则引擎 (含 20cm/30cm 参数化)
+    2) 覆盖 5 大图谱 (2-2 / 1-1 / REVERSAL / BREAKOUT / ACCUM) × 3 种大盘窗口 (all / rebound_window / normal_window)
+    3) 双入场口径对比 (起爆次日开盘直追 vs 3日内未破防守回踩低吸, 遵守 T+1 与一字涨跌停限制)
+    4) 仅默认完整生产面板 (或显式 persist=True) 时写入 BACKTEST_REPORT_PATH，杜绝合成测试面板污染生产报告
     """
     resolved = _resolve_panel_path(panel_path)
     is_default = (not panel_path or os.path.normpath(panel_path) == os.path.normpath(DEFAULT_PANEL_PATH))
+    resolved_panel_source = (
+        "seed_120d"
+        if resolved and os.path.normpath(resolved) in (os.path.normpath(SEED_PANEL_PATH), os.path.normpath(CACHE_SEED_PANEL_PATH))
+        else "full"
+    )
 
-    # 冷启动优先复用已落盘的体检报告 (<5ms), 避免每次服务重启后重跑 16 秒全量矩阵
+    # 冷启动优先复用已落盘的体检报告 (<5ms), 严格校验规则指纹、最小样本规模与面板匹配度
     if not force and is_default and os.path.exists(BACKTEST_REPORT_PATH):
         try:
             rep_mtime = os.path.getmtime(BACKTEST_REPORT_PATH)
@@ -1093,13 +1239,18 @@ def compute_atlas_pit_backtest(
             if panel_fresh:
                 with open(BACKTEST_REPORT_PATH, "r", encoding="utf-8") as fh:
                     disk_rep = json.load(fh)
+                src_ok = (resolved_panel_source == "seed_120d") or (disk_rep.get("panel_source") == "full")
                 if (
                     isinstance(disk_rep, dict)
                     and disk_rep.get("available")
                     and disk_rep.get("dual_comparison")
                     and "ACCUM" in (disk_rep["dual_comparison"].get("all") or {})
+                    and disk_rep.get("rules_rev") == ATLAS_RULES_REV
+                    and int(disk_rep.get("universe_size") or 0) >= 50
+                    and int(disk_rep.get("sample_days") or 0) >= 60
+                    and src_ok
                 ):
-                    cache_key = (BACKTEST_REPORT_PATH, rep_mtime, min_samples)
+                    cache_key = (BACKTEST_REPORT_PATH, rep_mtime, min_samples, ATLAS_RULES_REV)
                     with _PANEL_CACHE_LOCK:
                         _BACKTEST_CACHE["key"] = cache_key
                         _BACKTEST_CACHE["data"] = disk_rep
@@ -1111,7 +1262,7 @@ def compute_atlas_pit_backtest(
         return {"available": False, "status": "insufficient_data", "message": "未检测到 cache/factor_panel.npz，暂缺长周期点时间历史回测。"}
 
     try:
-        key = (resolved, os.path.getmtime(resolved), min_samples)
+        key = (resolved, os.path.getmtime(resolved), min_samples, ATLAS_RULES_REV)
     except OSError:
         return {"available": False, "status": "insufficient_data", "message": "无法读取 factor_panel.npz 元数据。"}
 
@@ -1123,13 +1274,15 @@ def compute_atlas_pit_backtest(
         with np.load(resolved, allow_pickle=True) as z:
             if "open" not in z.files:
                 return {"available": False, "status": "insufficient_data", "message": "历史面板缺少 open 开盘价矩阵，无法严格评估阳线实体。"}
-            dates = [str(x) for x in z["dates"]]
+            dates = [str(x)[:10] for x in z["dates"]]
             O = np.asarray(z["open"], dtype=float)
             H = np.asarray(z["high"], dtype=float)
             L = np.asarray(z["low"], dtype=float)
             C = np.asarray(z["close"], dtype=float)
             V = np.asarray(z["volume"], dtype=float)
             A = np.asarray(z["amount"], dtype=float)
+            T_chk, N_chk = C.shape
+            codes = [_norm_code(x) for x in z["codes"]] if "codes" in z.files else [f"600{j:03d}" for j in range(N_chk)]
     except Exception as e:
         logger.warning(f"atlas pit load failed: {e}")
         return {"available": False, "status": "insufficient_data", "message": f"读取历史面板失败: {e}"}
@@ -1138,34 +1291,8 @@ def compute_atlas_pit_backtest(
     if T < 45:
         return {"available": False, "status": "insufficient_data", "message": "历史样本天数不足。"}
 
-    c_df = pd.DataFrame(C)
-    v_df = pd.DataFrame(V)
-    ma5 = c_df.rolling(5, min_periods=5).mean().to_numpy()
-    ma20 = c_df.rolling(20, min_periods=20).mean().to_numpy()
-    bbi = (
-        c_df.rolling(3, min_periods=3).mean()
-        + c_df.rolling(6, min_periods=6).mean()
-        + c_df.rolling(12, min_periods=12).mean()
-        + c_df.rolling(24, min_periods=24).mean()
-    ).to_numpy() / 4.0
-    v_ma5_prev = v_df.rolling(5, min_periods=5).mean().shift(1).to_numpy()
-    v_ma5_prev2 = v_df.rolling(5, min_periods=5).mean().shift(2).to_numpy()
-    high_20_prev = c_df.rolling(20, min_periods=15).max().shift(1).to_numpy()
-    high40_prev = c_df.rolling(40, min_periods=20).max().shift(1).to_numpy()
-    low15 = c_df.rolling(15, min_periods=10).min().to_numpy()
-
     ret1 = np.full((T, N), np.nan)
     ret1[1:] = C[1:] / np.where(C[:-1] > 0, C[:-1], np.nan) - 1.0
-    ret5 = np.full((T, N), np.nan)
-    ret5[5:] = C[5:] / np.where(C[:-5] > 0, C[:-5], np.nan) - 1.0
-
-    is_up_vol = (C >= O) | (ret1 >= 0.005)
-    up_v5 = pd.DataFrame(np.where(is_up_vol & np.isfinite(V), V, 0.0)).rolling(5, min_periods=5).sum().to_numpy()
-    dn_v5 = pd.DataFrame(np.where((~is_up_vol) & np.isfinite(V), V, 0.0)).rolling(5, min_periods=5).sum().to_numpy()
-    build_bar = (C > O) & (ret1 >= 0.035) & np.isfinite(v_ma5_prev) & (v_ma5_prev > 0) & (V >= v_ma5_prev * 1.25)
-    has_build_5d = pd.DataFrame(build_bar.astype(float)).rolling(5, min_periods=1).max().to_numpy() > 0
-    obv_mat = np.cumsum(np.where(ret1 > 0, np.where(np.isfinite(V), V, 0.0), np.where(ret1 < 0, -np.where(np.isfinite(V), V, 0.0), 0.0)), axis=0)
-    obv_ma10_mat = pd.DataFrame(obv_mat).rolling(10, min_periods=10).mean().to_numpy()
 
     with np.errstate(invalid="ignore"):
         valid_counts = np.sum(np.isfinite(ret1), axis=1)
@@ -1173,10 +1300,25 @@ def compute_atlas_pit_backtest(
     mkt_cum5 = pd.Series(mkt_ret).rolling(5).sum().shift(1).to_numpy()
     mkt_cum10 = pd.Series(mkt_ret).rolling(10).sum().shift(1).to_numpy()
 
+    is_rebound_day = np.zeros(T, dtype=bool)
+    amt_cut_by_day = np.full(T, np.inf, dtype=float)
+    trigger_days = 0
+    for t in range(26, T - 14):
+        mr_t = mkt_ret[t]
+        if not np.isfinite(mr_t) or not np.isfinite(mkt_cum10[t]):
+            continue
+        reb = bool((mkt_cum10[t] <= -0.025 or (np.isfinite(mkt_cum5[t]) and mkt_cum5[t] <= -0.015)) and mr_t >= 0.004)
+        is_rebound_day[t] = reb
+        if reb:
+            trigger_days += 1
+        amt_row = A[t]
+        valid_amt = amt_row[np.isfinite(amt_row) & (amt_row > 0)]
+        if len(valid_amt) >= 30:
+            amt_cut_by_day[t] = max(5e8, float(np.nanpercentile(valid_amt, 70)))
+
     rows_11: List[Tuple[float, float, float, float]] = []
     rows_22: List[Tuple[float, float, float, float]] = []
     rows_bm: List[Tuple[float, float, float, float]] = []
-    trigger_days = 0
 
     regimes = ("all", "rebound_window", "normal_window")
     patterns = ("1-1", "2-2", "REVERSAL", "BREAKOUT", "ACCUM")
@@ -1190,7 +1332,7 @@ def compute_atlas_pit_backtest(
         rg: {p: 0 for p in patterns} for rg in regimes
     }
 
-    def _sim_trade(entry_idx: int, entry_px: float, j_idx: int, def_px: float) -> Optional[Tuple[float, float, float, float, bool, float]]:
+    def _sim_trade(entry_idx: int, entry_px: float, j_idx: int, def_px: float, locked_dn_mult: float) -> Optional[Tuple[float, float, float, float, bool, float]]:
         if entry_px <= 0 or entry_idx + 10 >= T:
             return None
         c3, c5, c10 = C[entry_idx + 3, j_idx], C[entry_idx + 5, j_idx], C[entry_idx + 10, j_idx]
@@ -1203,55 +1345,69 @@ def compute_atlas_pit_backtest(
         valid_low = low5[np.isfinite(low5)]
         max_dd5 = float(min(0.0, np.min(valid_low) / entry_px - 1.0)) if len(valid_low) > 0 else 0.0
 
-        # T+1 合规止损模拟: 从买入次日 (entry_idx + 1) 起若收盘破防守且非一字跌停, 按当日收盘/次日开盘退出
+        # T+1 合规止损模拟: 从买入次日 (entry_idx + 1) 起若收盘破防守且非一字跌停, 按当日收盘退出
         stopped = False
         stopped_ret5 = r5
         for k in range(entry_idx + 1, entry_idx + 6):
             ck = C[k, j_idx]
             if np.isfinite(ck) and ck < def_px:
                 prev_c = C[k - 1, j_idx]
-                is_locked_dn = np.isfinite(prev_c) and prev_c > 0 and H[k, j_idx] <= L[k, j_idx] and ck <= prev_c * 0.905
+                is_locked_dn = np.isfinite(prev_c) and prev_c > 0 and H[k, j_idx] <= L[k, j_idx] and ck <= prev_c * locked_dn_mult
                 if not is_locked_dn:
                     stopped = True
                     stopped_ret5 = float(ck / entry_px - 1.0 - ROUND_TRIP_COST)
                     break
         return (r3, r5, r10, max_dd5, stopped, stopped_ret5)
 
-    for t in range(26, T - 14):
-        mr_t = mkt_ret[t]
-        if not np.isfinite(mr_t) or not np.isfinite(mkt_cum10[t]):
+    for j in range(N):
+        code = codes[j] if j < len(codes) else f"600{j:03d}"
+        _, limit_skip_pct, locked_up_mult, locked_dn_mult = _board_limit_params(code)
+        valid_mask = (
+            np.isfinite(O[:, j]) & np.isfinite(H[:, j]) & np.isfinite(L[:, j])
+            & np.isfinite(C[:, j]) & np.isfinite(V[:, j])
+            & (C[:, j] > 0) & (O[:, j] > 0) & (H[:, j] > 0) & (L[:, j] > 0)
+        )
+        valid_idx = np.flatnonzero(valid_mask)
+        if len(valid_idx) < 25:
             continue
-        is_rebound = bool((mkt_cum10[t] <= -0.025 or (np.isfinite(mkt_cum5[t]) and mkt_cum5[t] <= -0.015)) and mr_t >= 0.004)
-        if is_rebound:
-            trigger_days += 1
 
-        amt_row = A[t]
-        valid_amt = amt_row[np.isfinite(amt_row) & (amt_row > 0)]
-        if len(valid_amt) < 30:
-            continue
-        amt_cut = max(5e8, float(np.nanpercentile(valid_amt, 70)))
-        target_regimes = ("all", "rebound_window") if is_rebound else ("all", "normal_window")
+        o_arr = O[valid_idx, j]
+        h_arr = H[valid_idx, j]
+        l_arr = L[valid_idx, j]
+        c_arr = C[valid_idx, j]
+        v_arr = V[valid_idx, j]
+        inds = _compute_stock_indicator_arrays(o_arr, h_arr, l_arr, c_arr, v_arr)
+        ma5_arr = inds["ma5"]
+        ma20_arr = inds["ma20"]
+        bbi_arr = inds["bbi"]
+        mfi_arr = inds["mfi"]
+        obv_arr = inds["obv"]
+        obv_ma10_arr = inds["obv_ma10"]
+        mh_arr = inds["macd_hist"]
 
-        for j in range(N):
-            c_t, o_t, h_t, l_t = C[t, j], O[t, j], H[t, j], L[t, j]
-            c_y, o_y, h_y, l_y = C[t - 1, j], O[t - 1, j], H[t - 1, j], L[t - 1, j]
-            c_2 = C[t - 2, j]
-            a_t, v_t, v_y = A[t, j], V[t, j], V[t - 1, j]
-            if not (np.isfinite(c_t) and np.isfinite(o_t) and np.isfinite(c_y) and np.isfinite(c_2) and c_t > 0 and c_y > 0 and c_2 > 0):
+        for pos in range(25, len(valid_idx)):
+            t = int(valid_idx[pos])
+            if t < 26 or t >= T - 14:
                 continue
+            amt_cut = amt_cut_by_day[t]
+            if not np.isfinite(amt_cut):
+                continue
+            a_t = A[t, j]
             if not np.isfinite(a_t) or a_t < amt_cut:
                 continue
             if not (np.isfinite(C[t + 1, j]) and np.isfinite(C[t + 3, j]) and np.isfinite(C[t + 5, j]) and np.isfinite(O[t + 1, j])):
                 continue
 
-            pct_t = float((c_t / c_y - 1.0) * 100.0)
-            if h_t <= l_t or pct_t >= 9.6:
+            c_t, o_t, h_t, l_t = float(c_arr[pos]), float(o_arr[pos]), float(h_arr[pos]), float(l_arr[pos])
+            c_y, l_y = float(c_arr[pos - 1]), float(l_arr[pos - 1])
+            pct_t = (c_t / c_y - 1.0) * 100.0
+            if h_t <= l_t or pct_t >= limit_skip_pct:
                 continue
-            rng_t = h_t - l_t
-            body_t = (c_t - o_t) / rng_t
-            upper_t = (h_t - max(o_t, c_t)) / rng_t
 
-            if is_rebound:
+            is_reb = bool(is_rebound_day[t])
+            target_regimes = ("all", "rebound_window") if is_reb else ("all", "normal_window")
+
+            if is_reb:
                 r1 = float(C[t + 1, j] / c_t - 1.0 - ROUND_TRIP_COST)
                 r3 = float(C[t + 3, j] / c_t - 1.0 - ROUND_TRIP_COST)
                 r5 = float(C[t + 5, j] / c_t - 1.0 - ROUND_TRIP_COST)
@@ -1259,93 +1415,59 @@ def compute_atlas_pit_backtest(
                 stat = (r1, r3, r5, mfe3)
                 rows_bm.append(stat)
 
-            pct_y = float((c_y / c_2 - 1.0) * 100.0)
-            vr_t = v_t / v_ma5_prev[t, j] if np.isfinite(v_ma5_prev[t, j]) and v_ma5_prev[t, j] > 0 else 0.0
-            vr_2d = ((v_t + v_y) * 0.5) / v_ma5_prev2[t, j] if np.isfinite(v_ma5_prev2[t, j]) and v_ma5_prev2[t, j] > 0 else 0.0
-            above_m5 = np.isfinite(ma5[t, j]) and c_t >= ma5[t, j] * 0.995
-            above_bi = np.isfinite(bbi[t, j]) and c_t >= bbi[t, j] * 0.995
+            # 五大图谱最高下限均为 pct_t >= -1.5, 低于此值无需进入形态精算
+            if pct_t < -1.5:
+                continue
 
-            rng_y = max(h_y - l_y, 1e-6)
-            body_y = (c_y - o_y) / rng_y
-            ret2 = (c_t / c_2 - 1.0) * 100.0
+            ma5_t = float(ma5_arr[pos]) if np.isfinite(ma5_arr[pos]) else None
+            ma20_t = float(ma20_arr[pos]) if np.isfinite(ma20_arr[pos]) else None
+            bbi_t = float(bbi_arr[pos]) if np.isfinite(bbi_arr[pos]) else None
+            bbi_y = float(bbi_arr[pos - 1]) if np.isfinite(bbi_arr[pos - 1]) else None
+            mfi_t = float(mfi_arr[pos]) if np.isfinite(mfi_arr[pos]) else None
+            mfi_5 = float(mfi_arr[max(0, pos - 5)]) if np.isfinite(mfi_arr[max(0, pos - 5)]) else None
+            obv_t = float(obv_arr[pos]) if np.isfinite(obv_arr[pos]) else None
+            obv_ma10 = float(obv_ma10_arr[pos]) if np.isfinite(obv_ma10_arr[pos]) else None
+            obv_5 = float(obv_arr[max(0, pos - 5)]) if np.isfinite(obv_arr[max(0, pos - 5)]) else None
+            mh0 = float(mh_arr[pos]) if np.isfinite(mh_arr[pos]) else None
+            mh1 = float(mh_arr[pos - 1]) if np.isfinite(mh_arr[pos - 1]) else None
+            mh2 = float(mh_arr[pos - 2]) if np.isfinite(mh_arr[pos - 2]) else None
 
-            hit_22 = bool(
-                c_y > o_y and pct_y >= 1.5 and body_y >= 0.45
-                and c_t > o_t and pct_t >= 2.0 and body_t >= 0.50 and upper_t <= 0.35
-                and l_t >= l_y * 0.995 and c_t >= h_y * 0.995
-                and 4.5 <= ret2 <= 24.0 and vr_2d >= 1.20 and above_m5
+            ev = evaluate_attack_patterns_at(
+                o_arr, h_arr, l_arr, c_arr, v_arr, pos, code=code,
+                ma5_t=ma5_t, ma20_t=ma20_t, bbi_t=bbi_t, bbi_y=bbi_y,
+                mfi_t=mfi_t, mfi_5=mfi_5, obv_t=obv_t, obv_ma10=obv_ma10, obv_5=obv_5,
+                mh0=mh0, mh1=mh1, mh2=mh2,
             )
-            r5_prev = ret5[t - 1, j] * 100.0 if np.isfinite(ret5[t - 1, j]) else 0.0
-            hit_11 = bool(
-                r5_prev <= 6.5 and pct_y < 4.5
-                and c_t > o_t and pct_t >= 3.0 and body_t >= 0.55 and upper_t <= 0.35
-                and vr_t >= 1.25 and above_m5
-            )
-            hit_rev = bool(
-                c_y < o_y and pct_y <= -1.0
-                and c_t > o_t and pct_t >= 3.0 and c_t >= o_y * 0.998 and body_t >= 0.55
-                and vr_t >= 1.20 and (above_m5 or above_bi)
-            )
-            h20p = high_20_prev[t, j]
-            hit_brk = bool(
-                np.isfinite(h20p) and h20p > 0
-                and c_t > o_t and pct_t >= 2.5 and c_t >= h20p * 0.998
-                and body_t >= 0.50 and vr_t >= 1.25
-            )
-            h40p = high40_prev[t, j]
-            l15_v = low15[t, j]
-            m20_v = ma20[t, j]
-            low_shd_t = (min(o_t, c_t) - l_t) / max(c_t, 1e-6)
-            uv5 = up_v5[t, j]
-            dv5 = dn_v5[t, j]
-            ud_r = (uv5 / dv5) if dv5 > 0 else (9.9 if uv5 > 0 else 0.0)
-            hit_accum = bool(
-                t >= 40
-                and np.isfinite(h40p) and h40p > 0 and np.isfinite(l15_v) and l15_v > 0
-                and (1.0 - l15_v / h40p) >= 0.18
-                and (1.0 - c_t / h40p) >= 0.06
-                and above_bi
-                and (not np.isfinite(m20_v) or c_t <= m20_v * 1.12)
-                and -1.5 <= pct_t <= 9.5
-                and (pct_t >= 0.5 or c_t > o_t or low_shd_t >= 0.018)
-                and bool(has_build_5d[t, j])
-                and ud_r >= 1.35
-                and np.isfinite(obv_ma10_mat[t, j]) and obv_mat[t, j] > obv_ma10_mat[t, j]
-            )
-
-            if is_rebound:
-                if hit_22:
-                    rows_22.append(stat)
-                if hit_11:
-                    rows_11.append(stat)
-
-            matched_pats = []
-            if hit_22:
-                matched_pats.append("2-2")
-            if hit_11:
-                matched_pats.append("1-1")
-            if hit_rev:
-                matched_pats.append("REVERSAL")
-            if hit_brk:
-                matched_pats.append("BREAKOUT")
-            if hit_accum:
-                matched_pats.append("ACCUM")
+            matched_pats = ev.get("matched_patterns") or []
             if not matched_pats:
                 continue
 
-            m5_val = float(ma5[t, j]) if np.isfinite(ma5[t, j]) else c_t * 0.97
-            bbi_val = float(bbi[t, j]) if np.isfinite(bbi[t, j]) else l_t
+            if is_reb:
+                if "2-2" in matched_pats:
+                    rows_22.append(stat)
+                if "1-1" in matched_pats:
+                    rows_11.append(stat)
+
+            m5_val = ma5_t if ma5_t is not None else c_t * 0.97
+            bbi_val = bbi_t if bbi_t is not None else l_t
             half_body = (o_t + c_t) * 0.5
             dip_high = min(c_t * 0.995, max(half_body, m5_val))
             def_px_single = min(l_t, bbi_val) * 0.99
-            def_px_double = min(l_y, l_t) * 0.99
+            def_px_double = min(l_y, l_t, bbi_val) * 0.99 if bbi_t is not None else min(l_y, l_t) * 0.99
+            accum_meta = ev.get("accum_meta")
+            def_px_accum = (
+                min(float(accum_meta["build_low"]), bbi_val) * 0.99
+                if (accum_meta and accum_meta.get("build_low") is not None)
+                else def_px_single
+            )
 
-            # 口径 A: 起爆次日开盘直追 (剔除次日一字涨停买不进)
+            # 口径 A: 起爆次日开盘直追 (剔除次日一字涨停买不进, 按 10/20/30cm 分板识别)
             o_next = O[t + 1, j]
             l_next = L[t + 1, j]
-            is_locked_up = (o_next >= c_t * 1.095 and l_next >= c_t * 1.095)
-            chase_sim_single = None if is_locked_up else _sim_trade(t + 1, float(o_next), j, def_px_single)
-            chase_sim_double = None if is_locked_up else _sim_trade(t + 1, float(o_next), j, def_px_double)
+            is_locked_up = (o_next >= c_t * locked_up_mult and l_next >= c_t * locked_up_mult)
+            chase_sim_single = None if is_locked_up else _sim_trade(t + 1, float(o_next), j, def_px_single, locked_dn_mult)
+            chase_sim_double = None if is_locked_up else _sim_trade(t + 1, float(o_next), j, def_px_double, locked_dn_mult)
+            chase_sim_accum = None if is_locked_up else _sim_trade(t + 1, float(o_next), j, def_px_accum, locked_dn_mult)
 
             # 口径 B: 3日内未破防守线且回踩低吸区介入
             def _find_dip_sim(def_px: float) -> Optional[Tuple[float, float, float, float, bool, float]]:
@@ -1354,23 +1476,23 @@ def compute_atlas_pit_backtest(
                     if not (np.isfinite(od) and np.isfinite(ld) and np.isfinite(cd)):
                         continue
                     if cd < def_px and ld <= def_px:
-                        # 若当天直接跌破防守，则放弃低吸并中止追踪
                         if od < def_px:
                             return None
                     if ld <= dip_high and od >= def_px:
                         fill_px = min(float(od), dip_high)
                         if fill_px >= def_px:
-                            return _sim_trade(d, fill_px, j, def_px)
+                            return _sim_trade(d, fill_px, j, def_px, locked_dn_mult)
                     if cd < def_px:
                         return None
                 return None
 
             dip_sim_single = _find_dip_sim(def_px_single)
             dip_sim_double = _find_dip_sim(def_px_double)
+            dip_sim_accum = _find_dip_sim(def_px_accum)
 
             for p in matched_pats:
-                c_sim = chase_sim_double if p == "2-2" else chase_sim_single
-                d_sim = dip_sim_double if p == "2-2" else dip_sim_single
+                c_sim = chase_sim_double if p == "2-2" else (chase_sim_accum if p == "ACCUM" else chase_sim_single)
+                d_sim = dip_sim_double if p == "2-2" else (dip_sim_accum if p == "ACCUM" else dip_sim_single)
                 for rg in target_regimes:
                     if c_sim is not None:
                         dual_chase[rg][p].append(c_sim)
@@ -1418,20 +1540,31 @@ def compute_atlas_pit_backtest(
                 "dip_3d_entry": _summarize_dual_arm(dual_dip[rg][p], min_samples=min_samples, attempts=dual_dip_attempts[rg][p]),
             }
 
+    sig_from = dates[26] if T > 26 else dates[0]
+    sig_to = dates[T - 15] if T > 40 else dates[-1]
+    sig_days = int(max(0, T - 40))
+
     res = {
         "available": True,
         "status": "ok",
+        "rules_rev": ATLAS_RULES_REV,
+        "panel_source": resolved_panel_source,
         "universe_size": int(N),
         "sample_days": int(T),
+        "signal_days": sig_days,
         "trigger_days": int(trigger_days),
         "sample_from": dates[0],
         "sample_to": dates[-1],
+        "signal_from": sig_from,
+        "signal_to": sig_to,
         "cost_pct": round(ROUND_TRIP_COST * 100.0, 2),
+        "cost_sensitivity_note": "基准按中大盘高流动股双边 0.25% 扣费；若按 0.50%/1.00% 保守成本评估，表内中位收益需相应扣减 0.25%/0.75%。",
         "strategies": strategies,
         "dual_comparison": dual_comparison,
         "caveats": [
-            f"基于 {dates[0]} ~ {dates[-1]} 共 {T} 个交易日 × {N} 只活跃股（成交额前30%且≥5亿模拟中大盘容量），所有收益均扣除 {ROUND_TRIP_COST*100:.2f}% 双边交易成本，严格遵守 A 股 T+1 卖出与一字涨停买不进/跌停卖不出限制。",
-            "「分歧低吸」仅在起爆后 3 日内未先跌破结构防守线且盘中回踩低吸上沿时记录成交；止损比例统计买入次日起 5 日内收盘跌破结构防守线的触发占比。",
+            f"面板总区间 {dates[0]} ~ {dates[-1]}（共 {T} 个交易日 × {N} 只活跃股），有效信号评估区间 {sig_from} ~ {sig_to}（{sig_days} 个交易日，成交额前30%且≥5亿模拟中大盘容量）；所有收益已扣除 {ROUND_TRIP_COST*100:.2f}% 双边交易成本（若按 0.50%/1.00% 保守换手成本评估，表内中位数需再扣 0.25%/0.75%）。",
+            "与实盘 detect_attack_patterns 100% 共用信号规则函数并分板参数化 10%/20%/30% 涨跌停限制；严格遵守 A 股 T+1 卖出与一字涨停买不进/跌停卖不出限制。",
+            "「5日中位(未止损)」统计全部成交样本第5日收盘收益，「止损后5日中位」则纳入了买入次日起5日内收盘跌破结构防守线立即退出的真实路径收益。",
             "历史面板以当期活跃股为样本，存在幸存者偏差，历史正收益占比与中位数仅作策略结构横向对照，不代表未来收益承诺。",
         ],
     }
@@ -1439,14 +1572,18 @@ def compute_atlas_pit_backtest(
         _BACKTEST_CACHE["key"] = key
         _BACKTEST_CACHE["data"] = res
 
-    try:
-        os.makedirs(os.path.dirname(BACKTEST_REPORT_PATH), exist_ok=True)
-        tmp_path = f"{BACKTEST_REPORT_PATH}.tmp"
-        with open(tmp_path, "w", encoding="utf-8") as fh:
-            json.dump(res, fh, ensure_ascii=False, indent=2)
-        os.replace(tmp_path, BACKTEST_REPORT_PATH)
-    except Exception as e:
-        logger.debug("save atlas backtest report failed: %s", e)
+    should_persist = bool(persist) if persist is not None else (
+        is_default and os.path.normpath(resolved) == os.path.normpath(DEFAULT_PANEL_PATH) and N >= 50 and T >= 60
+    )
+    if should_persist:
+        try:
+            os.makedirs(os.path.dirname(BACKTEST_REPORT_PATH), exist_ok=True)
+            tmp_path = f"{BACKTEST_REPORT_PATH}.tmp"
+            with open(tmp_path, "w", encoding="utf-8") as fh:
+                json.dump(res, fh, ensure_ascii=False, indent=2)
+            os.replace(tmp_path, BACKTEST_REPORT_PATH)
+        except Exception as e:
+            logger.debug("save atlas backtest report failed: %s", e)
 
     return res
 
@@ -1503,7 +1640,7 @@ class AtlasPickerEngine:
 
     @staticmethod
     def _is_trading() -> bool:
-        now = datetime.now()
+        now = now_cn()
         if now.weekday() >= 5:
             return False
         t = now.time()
@@ -1747,10 +1884,11 @@ class AtlasPickerEngine:
         bt = compute_atlas_pit_backtest(self.panel_path)
         wl_items, wl_broken = self._build_divergence_watchlist(mode="live", market_ctx=market_ctx)
         bundle_meta = _load_panel_matrix_cached(self.panel_path) or {}
+        now_dt = now_cn()
         return {
             "mode": "live",
-            "target_date": datetime.now().strftime("%Y-%m-%d"),
-            "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "target_date": now_dt.strftime("%Y-%m-%d"),
+            "updated_at": now_dt.strftime("%Y-%m-%d %H:%M:%S"),
             "panel_asof_date": bundle_meta.get("panel_asof_date"),
             "panel_source": bundle_meta.get("panel_source"),
             "index_turn_time": idx_turn,
@@ -1789,7 +1927,7 @@ class AtlasPickerEngine:
             t_eval = valid_idx[-1]
             trig_indices = [t_eval - k for k in (1, 2, 3) if t_eval - k >= 26]
         else:
-            today_str = datetime.now().strftime("%Y-%m-%d")
+            today_str = now_cn().strftime("%Y-%m-%d")
             completed_idx = [idx for idx, d in enumerate(dates) if d < today_str]
             if len(completed_idx) < 35:
                 return [], 0
@@ -1920,6 +2058,11 @@ class AtlasPickerEngine:
                 if price_now is None or price_now <= 0:
                     continue
                 adj = h["adj_trig"]
+                prev_c_live = _f(m.get("prev_close"))
+                trig_close_tmp = h["close_trig_hf"] * adj
+                # 若昨日起爆后今日发生大幅除权分红(昨收与触发日不复权收盘差距 > 12%), 改用实时昨收与后复权收盘推算当日基准比例
+                if h["days_ago"] == 1 and prev_c_live and prev_c_live > 0 and trig_close_tmp > 0 and abs(prev_c_live / trig_close_tmp - 1.0) > 0.12 and h["close_trig_hf"] > 0:
+                    adj = prev_c_live / h["close_trig_hf"]
                 dip_disp = [round(h["dip_zone_hf"][0] * adj, 2), round(h["dip_zone_hf"][1] * adj, 2)]
                 def_disp = round(h["defense_hf"] * adj, 2)
                 trig_close_disp = h["close_trig_hf"] * adj
@@ -2413,7 +2556,7 @@ class AtlasPickerEngine:
             bundle = _load_panel_matrix_cached(self.panel_path)
             if not bundle:
                 return 0
-            today_str = datetime.now().strftime("%Y-%m-%d")
+            today_str = now_cn().strftime("%Y-%m-%d")
             dates = [d for d in (bundle.get("dates") or []) if d < today_str]
             if len(dates) < 35:
                 return 0
@@ -2447,7 +2590,7 @@ if __name__ == "__main__":
     parser.add_argument("--backtest", action="store_true", help="运行图谱双口径历史统计体检并落盘")
     args = parser.parse_args()
     if args.backtest:
-        rep = compute_atlas_pit_backtest()
+        rep = compute_atlas_pit_backtest(force=True, persist=True)
         print(json.dumps({
             "available": rep.get("available"),
             "sample_from": rep.get("sample_from"),
