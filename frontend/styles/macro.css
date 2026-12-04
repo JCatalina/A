@@ -715,3 +715,193 @@ table.rebound-picks-table tbody tr:hover td { background: #f8fafc; }
     color: #ffffff;
 }
 
+/* 🌊 波浪结构图层开关与解析卡 */
+.wave-layer-toggle {
+    border: 1px solid #ddd6fe;
+    background: #f5f3ff;
+    color: #6d28d9;
+    padding: 2px 8px;
+    border-radius: 6px;
+    font-weight: 700;
+}
+.wave-detail-banner {
+    margin-top: 10px;
+    padding: 12px 14px;
+    border-radius: 10px;
+    background: linear-gradient(135deg, #faf5ff 0%, #f8fafc 100%);
+    border: 1px solid #ddd6fe;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+}
+.wave-banner-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+}
+.wave-banner-title-wrap { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.wave-badge {
+    font-size: 11px;
+    font-weight: 800;
+    padding: 2px 8px;
+    border-radius: 999px;
+    background: #7c3aed;
+    color: #ffffff;
+}
+.wave-structure-name { font-size: 13.5px; color: #1e1b4b; }
+.wave-current-pill {
+    font-size: 11.5px;
+    font-weight: 700;
+    padding: 2px 8px;
+    border-radius: 999px;
+    background: #ede9fe;
+    color: #5b21b6;
+}
+.wave-zigzag-meta { font-size: 11px; color: #64748b; font-family: var(--font-mono); }
+.wave-summary-text { margin: 0; font-size: 12.5px; color: #334155; line-height: 1.5; }
+.wave-pivots-chain { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.wave-pivot-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 3px 8px;
+    border-radius: 7px;
+    font-size: 11.5px;
+    font-family: var(--font-mono);
+    background: #ffffff;
+    border: 1px solid #cbd5e1;
+    color: #1e293b;
+}
+.wave-pivot-chip.is-imp { border-color: #93c5fd; background: #eff6ff; }
+.wave-pivot-chip.is-abc { border-color: #c4b5fd; background: #f5f3ff; }
+.wave-pivot-chip.is-live { border-style: dashed; border-color: #a855f7; background: #faf5ff; }
+.wave-pivot-chip small { color: #64748b; font-size: 10px; }
+.wave-arrow { color: #94a3b8; font-size: 11px; font-weight: 700; }
+.wave-abc-strip { display: flex; flex-wrap: wrap; gap: 6px; }
+.wave-abc-pill {
+    font-size: 11.5px;
+    padding: 3px 8px;
+    border-radius: 6px;
+    background: #ffffff;
+    border: 1px solid #e2e8f0;
+    color: #334155;
+}
+.wave-abc-pill.fib { background: #f5f3ff; border-color: #ddd6fe; color: #5b21b6; }
+.wave-levels-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(185px, 1fr));
+    gap: 8px;
+}
+.wave-lvl-item {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    padding: 6px 10px;
+    border-radius: 8px;
+    background: #ffffff;
+    border: 1px solid #e2e8f0;
+    font-size: 11.5px;
+}
+.wave-lvl-item.role-support { border-left: 3px solid #059669; }
+.wave-lvl-item.role-resistance { border-left: 3px solid #dc2626; }
+.wave-lvl-item.role-confirm { border-left: 3px solid #0284c7; }
+.wave-lvl-item.role-reference { border-left: 3px solid #7c3aed; }
+.wl-name { color: #475569; font-weight: 600; }
+.wl-price { font-family: var(--font-mono); color: #0f172a; font-size: 12.5px; }
+.wl-offchart { font-size: 10px; color: #94a3b8; background: #f1f5f9; padding: 1px 4px; border-radius: 4px; }
+.wave-disclaimer-note, .wave-banner-empty { margin: 0; font-size: 11px; color: #64748b; }
+
+/* 🧭 周期底部与突发点火阶梯雷达 */
+.bottom-inline-link.bottom-tone-ignition { background: #fff1f2; border-color: #fda4af; color: #9f1239; }
+.bottom-inline-link.bottom-tone-eve { background: #fffbeb; border-color: #fcd34d; color: #78350f; }
+.bottom-inline-link.bottom-tone-policy { background: #eff6ff; border-color: #93c5fd; color: #1e3a8a; }
+.subview-phase-pill.bottom-tone-ignition { background: #ffe4e6; color: #be123c; }
+.subview-phase-pill.bottom-tone-eve { background: #fef3c7; color: #92400e; }
+.subview-phase-pill.bottom-tone-policy { background: #dbeafe; color: #1d4ed8; }
+.subview-phase-pill.bottom-tone-normal { background: #e2e8f0; color: #475569; }
+
+.bottom-hero-card {
+    border: 1px solid #cbd5e1;
+    border-radius: 14px;
+    padding: 16px 18px;
+    background: #ffffff;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+}
+.bottom-hero-card.bottom-tone-ignition { border-color: #fda4af; background: linear-gradient(135deg, #fff1f2 0%, #ffffff 70%); }
+.bottom-hero-card.bottom-tone-eve { border-color: #fcd34d; background: linear-gradient(135deg, #fffbeb 0%, #ffffff 70%); }
+.bottom-hero-card.bottom-tone-policy { border-color: #93c5fd; background: linear-gradient(135deg, #eff6ff 0%, #ffffff 70%); }
+.bottom-hero-top { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; }
+.bottom-stage-title { margin: 4px 0 0; font-size: 18px; font-weight: 800; color: #0f172a; }
+.bottom-pos-box {
+    display: flex; flex-direction: column; align-items: flex-end;
+    padding: 8px 14px; border-radius: 10px; background: rgba(15, 23, 42, 0.04); border: 1px solid #e2e8f0;
+}
+.bpb-lbl { font-size: 11px; color: #64748b; }
+.bpb-val { font-size: 16px; font-weight: 800; color: #0284c7; font-family: var(--font-mono); }
+.bottom-step-track { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.bottom-step-node {
+    flex: 1 1 160px;
+    padding: 8px 12px;
+    border-radius: 10px;
+    border: 1px solid #e2e8f0;
+    background: #f8fafc;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+}
+.bottom-step-node.is-current { border-color: #0284c7; background: #e0f2fe; box-shadow: inset 0 0 0 1px rgba(2, 132, 199, 0.25); }
+.bottom-step-node.is-passed { border-color: #86efac; background: #f0fdf4; }
+.bsn-title { font-size: 12px; font-weight: 700; color: #1e293b; }
+.bsn-pos { font-size: 12.5px; color: #0369a1; font-family: var(--font-mono); }
+.bsn-arrow { color: #94a3b8; font-weight: 700; }
+.bottom-action-line, .bottom-reason-line { margin: 0; font-size: 13px; color: #1e293b; line-height: 1.5; }
+.bottom-ctx-pills { display: flex; flex-wrap: wrap; gap: 6px; }
+.bcp-chip {
+    font-size: 11.5px; padding: 3px 9px; border-radius: 999px;
+    background: #f1f5f9; border: 1px solid #e2e8f0; color: #334155;
+}
+.bcp-chip.has-anchor { background: #eff6ff; border-color: #93c5fd; color: #1e40af; }
+
+.bottom-dual-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
+.bottom-clues-list { display: flex; flex-direction: column; gap: 8px; }
+.bottom-clue-item {
+    padding: 9px 11px; border-radius: 9px; border: 1px solid #e2e8f0; background: #f8fafc;
+    display: flex; flex-direction: column; gap: 3px;
+}
+.bottom-clue-item.is-hit { background: #f0fdf4; border-color: #86efac; }
+.bottom-clue-item.is-na { opacity: 0.72; }
+.bci-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.bci-name { font-size: 12.5px; font-weight: 700; color: #0f172a; }
+.bci-pill { font-size: 10.5px; font-weight: 700; padding: 1px 7px; border-radius: 999px; }
+.bci-pill.is-hit { background: #16a34a; color: #ffffff; }
+.bci-pill.is-miss { background: #e2e8f0; color: #64748b; }
+.bci-pill.is-na { background: #fef3c7; color: #92400e; }
+.bci-val { font-size: 12px; font-weight: 600; color: #1e293b; font-family: var(--font-mono); }
+.bci-rule { font-size: 11px; color: #64748b; }
+
+.bottom-ladder-table tr.is-active-ladder { background: #eff6ff; }
+.ladder-now-pill {
+    font-size: 10px; padding: 1px 6px; border-radius: 999px;
+    background: #0284c7; color: #ffffff; font-weight: 700; margin-left: 4px;
+}
+.bottom-events-bar { margin-top: 12px; display: flex; flex-direction: column; gap: 8px; }
+.bottom-events-chips { display: flex; flex-wrap: wrap; gap: 6px; }
+.bottom-ev-replay-btn {
+    display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px;
+    border-radius: 8px; border: 1px solid #cbd5e1; background: #ffffff;
+    font-size: 11.5px; cursor: pointer; font-family: inherit; color: #1e293b;
+}
+.bottom-ev-replay-btn:hover { border-color: #0284c7; background: #f0f9ff; }
+.bottom-ev-replay-btn.type-ignition { border-color: #fda4af; background: #fff1f2; }
+.bottom-ev-replay-btn.type-eve { border-color: #fcd34d; background: #fffbeb; }
+
+@media (max-width: 960px) {
+    .bottom-dual-grid { grid-template-columns: 1fr; }
+}
+
+

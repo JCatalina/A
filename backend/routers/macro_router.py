@@ -76,6 +76,20 @@ def get_index_volume_pulse(
         return JSONResponse(status_code=500, content={"status": "error", "message": str(e)})
 
 
+@router.get("/api/index/bottom-signal")
+def get_index_bottom_signal(
+    force: bool = Query(False, description="是否跳过短TTL缓存强制重算周期底部与点火信号"),
+    date: Optional[str] = Query(None, description="可选历史交易日 YYYY-MM-DD（点时间截断回放）"),
+):
+    """周期底部蛛丝马迹与阶梯建仓雷达 (政策底锚定 -> T-1市场底前夜左侧蛛丝马迹 -> T+0突发标志性点火)"""
+    try:
+        data = services.bottom_signal_engine.build(asof_date=date, force=force)
+        return {"status": "success", "data": data}
+    except Exception as e:
+        logger.exception("bottom signal failed")
+        return JSONResponse(status_code=500, content={"status": "error", "message": str(e)})
+
+
 @router.get("/api/us/index/analysis")
 def get_us_index_macro_analysis(
     symbol: USIndexSymbol = Query("usdji", description="美股指数: usdji(道指), usinx(标普500), usixic(纳指综合), usndx(纳指100)"),

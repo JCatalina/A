@@ -40,6 +40,7 @@ prediction_journal = services.prediction_journal
 resonance_engine = services.resonance_engine
 rebound_picks_engine = services.rebound_picks_engine
 volume_pulse_engine = services.volume_pulse_engine
+bottom_signal_engine = services.bottom_signal_engine
 
 
 @asynccontextmanager
@@ -59,6 +60,7 @@ async def lifespan(_app: FastAPI):
         rebound_picks_engine=services.rebound_picks_engine,
         volume_pulse_engine=services.volume_pulse_engine,
         atlas_picker_engine=services.atlas_picker_engine,
+        bottom_signal_engine=services.bottom_signal_engine,
     )
     _scheduler.start()
     yield
@@ -67,7 +69,7 @@ async def lifespan(_app: FastAPI):
 
 app = FastAPI(
     title="A股规则筛选技术指标与多维支撑压力位量化分析系统",
-    version="4.1.0",
+    version="4.7.0",
     lifespan=lifespan,
 )
 

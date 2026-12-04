@@ -9,6 +9,7 @@ import threading
 from typing import Callable, List, Tuple
 
 from atlas_picker_engine import AtlasPickerEngine
+from bottom_signal_engine import BottomSignalEngine
 from data_fetcher import DataFetcher
 from factor_engine import FactorEngine
 from global_style_engine import GlobalStyleEngine
@@ -68,6 +69,16 @@ class ServiceContainer:
             scanner_engine=self.scanner_engine,
             atlas_picker_engine=self.atlas_picker_engine,
         )
+        self.bottom_signal_engine = BottomSignalEngine(
+            index_engine=self.index_engine,
+            ice_engine=self.ice_engine,
+            intraday_engine=self.intraday_engine,
+            volume_pulse_engine=self.volume_pulse_engine,
+            news_engine=self.news_engine,
+            global_style_engine=self.global_style_engine,
+            market_report=self.market_report,
+            data_fetcher=self.data_fetcher,
+        )
 
 
 services = ServiceContainer()
@@ -118,6 +129,7 @@ def start_prewarm_threads(
         ("journal-prewarm", container.prediction_journal.sync_and_verify_all),
         ("rebound-picks-prewarm", container.rebound_picks_engine.build),
         ("atlas-prewarm", container.atlas_picker_engine.build),
+        ("bottom-signal-prewarm", container.bottom_signal_engine.build),
         ("factor-prewarm", _warm_factor),
     ]
 

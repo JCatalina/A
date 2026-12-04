@@ -10,6 +10,7 @@ from typing import Dict, List, Any, Optional
 
 from indicator_engine import IndicatorEngine
 from cluster_engine import ClusterEngine
+from wave_engine import WaveEngine
 from core.http_client import throttled_request
 
 logger = logging.getLogger(__name__)
@@ -661,6 +662,13 @@ class IndexEngine:
         if not selected_kline_data:
             selected_kline_data = all_kline_data["240"]
 
+        # 5b. 各周期艾略特波浪结构与 ABC 点位测算 (纯基于对应图表 K 线窗口，供前端按需开关展示)
+        all_wave_data = {
+            k: WaveEngine.analyze_waves(rows, price_decimals=2, scale_hint=k)
+            for k, rows in all_kline_data.items()
+        }
+        selected_wave_data = all_wave_data.get(scale) or all_wave_data["240"]
+
         # 6. 多周期方向摘要 (供前端 MRDI 决策矩阵直接使用，避免前端按错误结构解析 periods 数组)
         df_daily_ind = ind_daily.get("df", df_daily)
         g_30m = float(period_30m["direction_score"])
@@ -694,6 +702,8 @@ class IndexEngine:
             "clustered_levels": clustered_levels,
             "kline_data": selected_kline_data,
             "all_kline_data": all_kline_data,
+            "wave_data": selected_wave_data,
+            "all_wave_data": all_wave_data,
             "scale": scale
         }
         return res

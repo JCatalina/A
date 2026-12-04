@@ -39,6 +39,7 @@ export const store = {
     resonanceData: null,
     reboundPicksData: null,
     volumePulseData: null,
+    bottomSignalData: null,
     intradayData: null,
     atlasData: null,
     lastNonStockOrigin: null,   // { tabKey, label, macroSubView, scrollY }
@@ -49,6 +50,7 @@ export function getWorkspaceLabel(tabKey, macroSubView = "single") {
     if (tabKey === "index") {
         if (macroSubView === "resonance") return "六指数共振";
         if (macroSubView === "volume_pulse") return "分时量价脉搏";
+        if (macroSubView === "bottom") return "周期底部雷达";
         return "大盘研判";
     }
     const map = {

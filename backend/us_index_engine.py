@@ -7,6 +7,7 @@ import pandas as pd
 
 from cluster_engine import ClusterEngine
 from indicator_engine import IndicatorEngine
+from wave_engine import WaveEngine
 from index_engine import (
     IDX_COLOR_CYAN,
     IDX_COLOR_GOLD,
@@ -471,6 +472,12 @@ class USIndexEngine(IndexEngine):
         }
         selected_kline_data = all_kline_data.get(scale) or all_kline_data["day"]
 
+        all_wave_data = {
+            k: WaveEngine.analyze_waves(rows, price_decimals=2, scale_hint=k)
+            for k, rows in all_kline_data.items()
+        }
+        selected_wave_data = all_wave_data.get(scale) or all_wave_data["day"]
+
         df_daily_ind = ind_daily.get("df", df_daily)
         timeframes = {
             # 美股为交易所口径真实月K, 无需像 A 股那样由周K重采样近似
@@ -501,6 +508,8 @@ class USIndexEngine(IndexEngine):
             "clustered_levels": clustered_levels,
             "kline_data": selected_kline_data,
             "all_kline_data": all_kline_data,
+            "wave_data": selected_wave_data,
+            "all_wave_data": all_wave_data,
             "scale": scale,
         }
 

@@ -5,6 +5,7 @@ import { escapeHtml, formatCodeBadge } from "../../core/format.js";
 import { createRequestGuard } from "../../core/api.js";
 import { getOrInitChart, resizeCharts } from "../../core/charts.js";
 import { fetchStockAnalysisCached, buildStockKlineMarkings } from "../../core/stock_analysis_cache.js";
+import { buildWaveChartOverlays, renderWaveBannerHtml } from "../../core/wave_chart.js";
 import {
     isCnTradingHoursNow,
     fetchIntradayT,
@@ -42,6 +43,7 @@ const layers = {
     boll: true,
     bbi: true,
     atlas: true,
+    wave: false,
     chips: true,
 };
 
@@ -87,11 +89,15 @@ function syncPeriodUi(period) {
     const chipsDom = document.getElementById("chipsChart");
     const envBar = document.getElementById("intradayTEnvBar");
     const sigCard = document.getElementById("intradayTSignalsCard");
+    const waveBanner = document.getElementById("stockWaveBanner");
     if (layersGroup) layersGroup.style.display = isT ? "none" : "flex";
     if (subGroup) subGroup.style.display = isT ? "none" : "flex";
     if (chipsDom) chipsDom.style.display = (isT || !layers.chips) ? "none" : "block";
     if (envBar) envBar.style.display = isT ? "block" : "none";
     if (sigCard) sigCard.style.display = isT ? "block" : "none";
+    if (waveBanner) {
+        if (isT || !layers.wave) waveBanner.style.display = "none";
+    }
 }
 
 export async function loadStockAnalysis(code, period = store.currentPeriod, autoScroll = true, opts = {}) {
@@ -223,6 +229,19 @@ export function renderKlineAndSubchart(data) {
         store.currentPeriod,
         layers
     );
+    const waveBannerEl = document.getElementById("stockWaveBanner");
+    let waveOverlays = { series: [], markLines: [], markPoints: [] };
+    if (layers.wave && store.currentPeriod !== "intraday_t") {
+        waveOverlays = buildWaveChartOverlays(data.wave_data, dates);
+        markLines.push(...waveOverlays.markLines);
+        markPoints.push(...waveOverlays.markPoints);
+        if (waveBannerEl) {
+            waveBannerEl.innerHTML = renderWaveBannerHtml(data.wave_data);
+            waveBannerEl.style.display = "block";
+        }
+    } else if (waveBannerEl) {
+        waveBannerEl.style.display = "none";
+    }
 
     let subSeries = [];
     const subYAxis = {
@@ -359,6 +378,7 @@ export function renderKlineAndSubchart(data) {
                 { name: "布林上轨", type: "line", data: bollUpper, smooth: true, showSymbol: false, lineStyle: { color: "rgba(100, 116, 139, 0.5)", width: 1.2, type: "dashed" } },
                 { name: "布林下轨", type: "line", data: bollLower, smooth: true, showSymbol: false, lineStyle: { color: "rgba(100, 116, 139, 0.5)", width: 1.2, type: "dashed" } },
             ] : []),
+            ...(layers.wave ? waveOverlays.series : []),
             ...subSeries,
         ],
     };
@@ -768,6 +788,10 @@ function bindStockEvents() {
     });
     document.getElementById("layerAtlas")?.addEventListener("change", (e) => {
         layers.atlas = e.target.checked;
+        if (store.currentStockData) renderKlineAndSubchart(store.currentStockData);
+    });
+    document.getElementById("layerWave")?.addEventListener("change", (e) => {
+        layers.wave = !!e.target.checked;
         if (store.currentStockData) renderKlineAndSubchart(store.currentStockData);
     });
     document.getElementById("stockBackOriginBtn")?.addEventListener("click", () => {

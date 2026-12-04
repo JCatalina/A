@@ -6,6 +6,7 @@ import { escapeHtml, formatCodeBadge } from "./format.js";
 import { getOrInitChart, disposeChart } from "./charts.js";
 import { createRequestGuard } from "./api.js";
 import { fetchStockAnalysisCached, buildStockKlineMarkings } from "./stock_analysis_cache.js";
+import { buildWaveChartOverlays, renderWaveBannerHtml } from "./wave_chart.js";
 import { isCnTradingHoursNow, fetchIntradayT, renderIntradayTChart } from "./intraday_t_chart.js";
 import { store, on, navigateToStock } from "./store.js";
 import { toggleWatchlistStock, isInWatchlist, onWatchlistChange, toggleWatchlistDrawer } from "./watchlist.js";
@@ -14,6 +15,7 @@ const drawerGuard = createRequestGuard();
 let drawerOpen = false;
 let drawerCode = "";
 let drawerPeriod = "daily";
+let drawerWave = false;
 let drawerData = null;
 let drawerBound = false;
 
@@ -61,6 +63,7 @@ function ensureQuickDrawerDom() {
                     <button type="button" class="sqd-ptab active" data-sqd-period="daily">日K线</button>
                     <button type="button" class="sqd-ptab" data-sqd-period="weekly">周K线</button>
                     <button type="button" class="sqd-ptab" data-sqd-period="intraday_t">⚡ 分时做T</button>
+                    <button type="button" class="sqd-ptab sqd-wave-btn" id="sqdWaveToggleBtn" title="点击展开或收起波浪ABC结构与点位">🌊 波浪ABC</button>
                 </div>
                 <div class="sqd-legend-tip">
                     <span class="sqd-lg s">🟢 支撑带</span>
@@ -73,6 +76,7 @@ function ensureQuickDrawerDom() {
                 <div class="sqd-loading" id="sqdLoading" style="display:none;">正在同步 K 线与多维结构位...</div>
                 <div class="sqd-chart" id="sqdKlineChart"></div>
             </div>
+            <div class="wave-detail-banner sqd-wave-banner" id="sqdWaveBanner" style="display:none;"></div>
             <div class="sqd-summary-grid" id="sqdSummaryGrid"></div>
             <div class="sqd-plan-box" id="sqdPlanBox"></div>
         `;
@@ -106,6 +110,19 @@ function renderQuickChart(data) {
         drawerPeriod,
         { support: true, resistance: true, atlas: true }
     );
+    const waveBanner = document.getElementById("sqdWaveBanner");
+    let waveOverlays = { series: [], markLines: [], markPoints: [] };
+    if (drawerWave && drawerPeriod !== "intraday_t") {
+        waveOverlays = buildWaveChartOverlays(data.wave_data, dates, { compact: true });
+        markLines.push(...waveOverlays.markLines);
+        markPoints.push(...waveOverlays.markPoints);
+        if (waveBanner) {
+            waveBanner.innerHTML = renderWaveBannerHtml(data.wave_data, { compact: true });
+            waveBanner.style.display = "block";
+        }
+    } else if (waveBanner) {
+        waveBanner.style.display = "none";
+    }
 
     const option = {
         backgroundColor: "transparent",
@@ -146,6 +163,7 @@ function renderQuickChart(data) {
             { name: "MA20", type: "line", data: ma20, smooth: true, showSymbol: false, lineStyle: { color: "#d97706", width: 1.4 } },
             { name: "MA60", type: "line", data: ma60, smooth: true, showSymbol: false, lineStyle: { color: "#7c3aed", width: 1.3 } },
             { name: "BBI", type: "line", data: bbiLine, smooth: true, showSymbol: false, lineStyle: { color: "#ec4899", width: 1.8 } },
+            ...(drawerWave ? waveOverlays.series : []),
             {
                 name: "成交量",
                 type: "bar",
@@ -247,6 +265,8 @@ function renderQuickBody(data) {
 }
 
 function renderQuickIntradayT(tData, dailyData) {
+    const waveBanner = document.getElementById("sqdWaveBanner");
+    if (waveBanner) waveBanner.style.display = "none";
     if (dailyData) {
         renderQuickBody({ ...dailyData, _skipChart: true });
     }
@@ -344,9 +364,14 @@ export function openStockQuickDrawer(code, opts = {}) {
     drawerOpen = true;
     store.stockQuickCode = cleanCode;
 
-    document.querySelectorAll("#sqdPeriodGroup .sqd-ptab").forEach(btn => {
+    document.querySelectorAll("#sqdPeriodGroup .sqd-ptab[data-sqd-period]").forEach(btn => {
         btn.classList.toggle("active", btn.dataset.sqdPeriod === drawerPeriod);
     });
+    const waveToggleBtn = document.getElementById("sqdWaveToggleBtn");
+    if (waveToggleBtn) {
+        waveToggleBtn.classList.toggle("active", drawerWave);
+        waveToggleBtn.style.display = drawerPeriod === "intraday_t" ? "none" : "inline-flex";
+    }
 
     const mask = document.getElementById("stockQuickMask");
     const drawer = document.getElementById("stockQuickDrawer");
@@ -396,12 +421,21 @@ export function initStockQuickDrawer() {
             if (target) navigateToStock(target);
         });
         document.getElementById("sqdPeriodGroup")?.addEventListener("click", (e) => {
+            const waveBtn = e.target.closest?.("#sqdWaveToggleBtn");
+            if (waveBtn) {
+                drawerWave = !drawerWave;
+                waveBtn.classList.toggle("active", drawerWave);
+                if (drawerData && drawerPeriod !== "intraday_t") renderQuickChart(drawerData);
+                return;
+            }
             const btn = e.target.closest?.("[data-sqd-period]");
             if (!btn) return;
             const nextP = btn.dataset.sqdPeriod || "daily";
             if (nextP === drawerPeriod) return;
             drawerPeriod = nextP;
-            document.querySelectorAll("#sqdPeriodGroup .sqd-ptab").forEach(b => b.classList.toggle("active", b === btn));
+            document.querySelectorAll("#sqdPeriodGroup .sqd-ptab[data-sqd-period]").forEach(b => b.classList.toggle("active", b === btn));
+            const wb = document.getElementById("sqdWaveToggleBtn");
+            if (wb) wb.style.display = drawerPeriod === "intraday_t" ? "none" : "inline-flex";
             loadQuickDrawerData();
         });
         document.getElementById("sqdWatchlistBtn")?.addEventListener("click", async () => {

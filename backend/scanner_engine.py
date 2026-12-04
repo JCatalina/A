@@ -8,6 +8,7 @@ from data_fetcher import DataFetcher
 from indicator_engine import IndicatorEngine
 from cluster_engine import ClusterEngine
 from prediction_engine import PredictionEngine
+from wave_engine import WaveEngine
 
 logger = logging.getLogger(__name__)
 
@@ -173,6 +174,8 @@ class ScannerEngine:
                     "mfi": round(float(r.get("mfi", 50)), 1) if pd.notna(r.get("mfi")) else 50
                 })
 
+            wave_data = WaveEngine.analyze_waves(kline_chart_data, price_decimals=2, scale_hint=period)
+
             return {
                 "code": code,
                 "name": name,
@@ -191,7 +194,8 @@ class ScannerEngine:
                 "prediction": prediction,
                 "factor_model": factor_model,
                 "data_quality": data_quality,
-                "kline_chart_data": kline_chart_data
+                "kline_chart_data": kline_chart_data,
+                "wave_data": wave_data,
             }
         except Exception as e:
             logger.error(f"Error analyzing stock {code}: {e}", exc_info=True)

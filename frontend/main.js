@@ -56,6 +56,7 @@ export function parseHashRoute(hashStr = "") {
     }
     if (raw === "macro/resonance") return attach("index", { subView: "resonance" });
     if (raw === "macro/pulse") return attach("index", { subView: "volume_pulse" });
+    if (raw === "macro/bottom") return attach("index", { subView: "bottom" });
     if (raw === "us") return attach("us");
     if (raw === "mrdi") return attach("mrdi");
     if (raw === "news") return attach("news");
@@ -78,6 +79,7 @@ export function buildHashRoute(tabKey, opts = {}) {
         const sv = opts.subView ?? store.macroSubView;
         if (sv === "resonance") base = "#/macro/resonance";
         else if (sv === "volume_pulse") base = "#/macro/pulse";
+        else if (sv === "bottom") base = "#/macro/bottom";
     } else if (tabKey === "stock") {
         const c = opts.code || store.currentStockCode;
         base = c ? `#/stock/${encodeURIComponent(c)}` : "#/stock";

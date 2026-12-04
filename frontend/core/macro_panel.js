@@ -4,6 +4,7 @@
 import { escapeHtml } from "./format.js";
 import { store } from "./store.js";
 import { getOrInitChart } from "./charts.js";
+import { buildWaveChartOverlays, renderWaveBannerHtml } from "./wave_chart.js";
 
 /**
  * 载入大盘指数多周期深度研判数据
@@ -212,7 +213,7 @@ export function renderMacroKlineChart(klineData, levels, panel) {
 
     chartInst.clear();
 
-    const activeLayers = panel.layers || { levels: true, boll: true, bbi: true };
+    const activeLayers = panel.layers || { levels: true, boll: true, bbi: true, wave: false };
     if (!panel.layers) panel.layers = activeLayers;
     const activeSub = panel.subchart || "MACD";
     if (!panel.subchart) panel.subchart = activeSub;
@@ -344,6 +345,22 @@ export function renderMacroKlineChart(klineData, levels, panel) {
         ];
     }
 
+    const markPoints = [];
+    const waveBannerEl = panel.ids?.waveBanner ? document.getElementById(panel.ids.waveBanner) : null;
+    let waveOverlays = { series: [], markLines: [], markPoints: [] };
+    if (activeLayers.wave) {
+        const waveData = panel.data?.all_wave_data?.[panel.scale] || panel.data?.wave_data;
+        waveOverlays = buildWaveChartOverlays(waveData, dates);
+        markLines.push(...waveOverlays.markLines);
+        markPoints.push(...waveOverlays.markPoints);
+        if (waveBannerEl) {
+            waveBannerEl.innerHTML = renderWaveBannerHtml(waveData);
+            waveBannerEl.style.display = "block";
+        }
+    } else if (waveBannerEl) {
+        waveBannerEl.style.display = "none";
+    }
+
     const mainSeries = [
         {
             name: panel.seriesName,
@@ -358,6 +375,9 @@ export function renderMacroKlineChart(klineData, levels, panel) {
             markLine: markLines.length > 0 ? {
                 symbol: ["none", "none"],
                 data: markLines
+            } : undefined,
+            markPoint: markPoints.length > 0 ? {
+                data: markPoints
             } : undefined
         },
         { name: "MA5", type: "line", data: ma5, smooth: true, showSymbol: false, lineStyle: { color: "#2563eb", width: 1.5 } },
@@ -372,6 +392,9 @@ export function renderMacroKlineChart(klineData, levels, panel) {
             { name: "布林上轨", type: "line", data: bollUpper, smooth: true, showSymbol: false, lineStyle: { color: "rgba(100, 116, 139, 0.5)", width: 1.2, type: "dashed" } },
             { name: "布林下轨", type: "line", data: bollLower, smooth: true, showSymbol: false, lineStyle: { color: "rgba(100, 116, 139, 0.5)", width: 1.2, type: "dashed" } }
         );
+    }
+    if (activeLayers.wave && waveOverlays.series.length > 0) {
+        mainSeries.push(...waveOverlays.series);
     }
 
     const option = {
@@ -408,7 +431,7 @@ export function renderMacroKlineChart(klineData, levels, panel) {
                                 <span style="font-family:var(--font-mono); font-weight:600; color:#0f172a;">${h.toFixed(2)} / ${l.toFixed(2)}</span>
                             </div>
                         `;
-                    } else if (p.seriesType === "line" && p.value !== undefined && p.value !== null) {
+                    } else if (p.seriesType === "line" && p.value !== undefined && p.value !== null && !String(p.seriesName || "").startsWith("🌊 ")) {
                         resHtml += `
                             <div style="display:flex; justify-content:space-between; gap:16px; margin:1px 0; font-size:11px;">
                                 <span style="color:${p.color}; font-weight:600;">● ${p.seriesName}:</span>
@@ -515,7 +538,7 @@ export function bindMacroScaleButtons(panel, toolbarSel) {
     };
 
     if (chartBox) {
-        panel.layers = panel.layers || { levels: true, boll: true, bbi: true };
+        panel.layers = panel.layers || { levels: true, boll: true, bbi: true, wave: false };
         panel.subchart = panel.subchart || "MACD";
         chartBox.querySelectorAll(".m-layer-group input[data-mlayer]").forEach(chk => {
             chk.addEventListener("change", (e) => {

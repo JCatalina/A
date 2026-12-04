@@ -13,6 +13,10 @@ export const macroTemplate = `
                     🫀 五指数分时量价脉搏
                     <span class="subview-phase-pill" id="subTabVolumePulseBadge">待加载</span>
                 </button>
+                <button type="button" class="macro-subview-btn" id="subTabBottomSignal" data-macro-subview="bottom">
+                    🧭 周期底部与点火雷达
+                    <span class="subview-phase-pill" id="subTabBottomBadge">待加载</span>
+                </button>
             </div>
 
             <div id="macroSingleView" class="macro-single-view">
@@ -86,6 +90,7 @@ export const macroTemplate = `
                             <strong class="highlight-gold" id="opPosText">30% ~ 50%</strong>
                         </div>
                         <div class="resonance-inline-link" id="macroResonanceLink" style="display: none;"></div>
+                        <div class="resonance-inline-link bottom-inline-link" id="macroBottomSignalLink" style="display: none;"></div>
                     </div>
 
                     <!-- 结论四维度解析条目 (卡片矩阵) -->
@@ -163,6 +168,7 @@ export const macroTemplate = `
                             <label class="layer-checkbox"><input type="checkbox" data-mlayer="levels" checked> <span>支撑/压力带</span></label>
                             <label class="layer-checkbox"><input type="checkbox" data-mlayer="boll" checked> <span>布林通道</span></label>
                             <label class="layer-checkbox"><input type="checkbox" data-mlayer="bbi" checked> <span>BBI多空线</span></label>
+                            <label class="layer-checkbox wave-layer-toggle"><input type="checkbox" data-mlayer="wave"> <span>🌊 波浪ABC结构</span></label>
                         </div>
                         <div class="m-subchart-btns">
                             <span class="m-sub-lbl">副图:</span>
@@ -177,6 +183,7 @@ export const macroTemplate = `
                     </div>
                     <div class="macro-kline-container" id="macroKlineChart"
                         style="width: 100%; height: 480px; min-height: 480px;"></div>
+                    <div class="wave-detail-banner" id="macroWaveBanner" style="display: none;"></div>
                 </div>
             </div>
 
@@ -317,6 +324,65 @@ export const macroTemplate = `
                         口径说明：对每个 5 分钟时间槽（09:35~15:00 共 48 槽）独立计算最近 6 个完整交易日同槽位成交量中位数，剔除日内天然“开盘高、盘中低、尾盘高”的 U 型量能干扰；盘中未收盘最后 1 根按已走秒数等比推算（不足 60 秒样本过短不放大）。
                     </p>
                 </section>
+            </div>
+
+            <!-- 子视图 4: 周期底部蛛丝马迹与突发点火阶梯建仓雷达 -->
+            <div id="macroBottomView" class="resonance-view bottom-signal-view" style="display: none;">
+                <div class="resonance-head-bar">
+                    <div>
+                        <h2 class="resonance-title">🧭 政策底 → 市场底前夜(T-1) → 突发标志性点火(T+0) 阶梯雷达</h2>
+                        <p class="resonance-sub">跨周政策底记忆锚 · 地量窒息/底背离/止跌星线/旗手抗跌 6大前夜蛛丝马迹 · 去U爆量与普涨冲量当日右侧加仓</p>
+                    </div>
+                    <div class="resonance-head-right">
+                        <span class="resonance-time" id="bottomUpdateTime">同步中…</span>
+                        <button type="button" class="report-refresh-btn" id="bottomRefreshBtn">↻ 刷新底部信号</button>
+                    </div>
+                </div>
+
+                <div id="bottomHeroBox">
+                    <div class="screener-loading">正在评估跨周政策底锚、左侧蛛丝马迹与右侧点火信号…</div>
+                </div>
+
+                <div class="bottom-dual-grid">
+                    <section class="resonance-panel-card">
+                        <div class="resonance-panel-head">
+                            <div>
+                                <h3>🕯️ 提前 1 天发现 · 市场底前夜 6 大左侧蛛丝马迹</h3>
+                                <span class="resonance-panel-sub">低位地量窒息 + 底背离/C浪到位 + 止跌星线 + 旗手先抗跌（命中≥3项进入 T-1 试仓区）</span>
+                            </div>
+                            <span class="subview-phase-pill" id="bottomLeftCountBadge">0 / 6</span>
+                        </div>
+                        <div class="bottom-clues-list" id="bottomLeftCluesGrid"></div>
+                    </section>
+
+                    <section class="resonance-panel-card">
+                        <div class="resonance-panel-head">
+                            <div>
+                                <h3>🔥 当天果断出击 · 突发标志性反转 5 大点火信号</h3>
+                                <span class="resonance-panel-sub">低位大阳吞没/破底翻 + 去U爆量 + 全A普涨宽度 + 旗手/共振催化（当日右侧加仓至 50%~70%）</span>
+                            </div>
+                            <span class="subview-phase-pill" id="bottomIgnitionCountBadge">0 / 5</span>
+                        </div>
+                        <div class="bottom-clues-list" id="bottomIgnitionGrid"></div>
+                    </section>
+                </div>
+
+                <section class="resonance-panel-card">
+                    <div class="resonance-panel-head">
+                        <h3>🪜 周期底部四阶梯建仓作战表</h3>
+                        <span class="resonance-panel-sub">解决「等周线转强踏空第一波」与「盲目重仓接飞刀」的双重矛盾</span>
+                    </div>
+                    <div class="report-table-wrap" id="bottomLadderTable"></div>
+                </section>
+
+                <section class="resonance-panel-card">
+                    <div class="resonance-panel-head">
+                        <h3>🧪 点时间（Point-in-Time）历史底部信号回溯检验</h3>
+                        <span class="resonance-panel-sub">严格因果滚动计算（剔除未到期样本 · 同类信号冷却12日）· 点击日期按钮可全站历史回放验证</span>
+                    </div>
+                    <div id="bottomBacktestBox"></div>
+                </section>
+                <p class="resonance-disclaimer" id="bottomDisclaimer"></p>
             </div>
 
         </main>

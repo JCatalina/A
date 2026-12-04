@@ -180,6 +180,9 @@
 }
 .sqd-lg.bbi { color: #db2777; font-weight: 700; }
 .sqd-lg.def { color: #c2410c; font-weight: 700; }
+.sqd-wave-btn { border-color: #ddd6fe; background: #f5f3ff; color: #6d28d9; }
+.sqd-wave-btn.active { background: #7c3aed; border-color: #7c3aed; color: #ffffff; }
+.sqd-wave-banner { margin: 6px 14px 4px; padding: 9px 11px; }
 
 .sqd-chart-wrap {
     position: relative;

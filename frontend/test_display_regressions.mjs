@@ -79,6 +79,7 @@ const element = (id) => {
 
 let capturedGaugeOption = null;
 let capturedKlineOption = null;
+let capturedMacroKlineOption = null;
 const chartInstances = new Map();
 
 globalThis.document = {
@@ -119,6 +120,7 @@ globalThis.echarts = {
             setOption(opt) {
                 if (dom?.id === "probGaugeChart") capturedGaugeOption = opt;
                 if (dom?.id === "klineChart") capturedKlineOption = opt;
+                if (dom?.id === "macroKlineChart") capturedMacroKlineOption = opt;
             },
             resize() {},
             clear() {},
@@ -189,8 +191,8 @@ async function main() {
     assert.ok(allCss.includes("@media (max-width: 768px)"));
 
     const shellHtml = fs.readFileSync(path.join(__dirname, "index.html"), "utf8");
-    assert.ok(shellHtml.includes('/static/styles/main.css?v=4.4.0'));
-    assert.ok(shellHtml.includes('type="module" src="/static/main.js?v=4.4.0"'));
+    assert.ok(shellHtml.includes('/static/styles/main.css?v=4.7.0'));
+    assert.ok(shellHtml.includes('type="module" src="/static/main.js?v=4.7.0"'));
     assert.ok(shellHtml.includes('id="tabAtlasView"'));
     assert.ok(shellHtml.includes('id="globalDateBar"'));
     assert.ok(shellHtml.includes('id="globalDateBtn"'));
@@ -223,6 +225,8 @@ async function main() {
     assert.deepEqual(mainMod.parseHashRoute("#/macro"), { tab: "index", opts: { subView: "single" } });
     assert.deepEqual(mainMod.parseHashRoute("#/macro/resonance"), { tab: "index", opts: { subView: "resonance" } });
     assert.deepEqual(mainMod.parseHashRoute("#/macro/pulse"), { tab: "index", opts: { subView: "volume_pulse" } });
+    assert.deepEqual(mainMod.parseHashRoute("#/macro/bottom"), { tab: "index", opts: { subView: "bottom" } });
+    assert.equal(mainMod.buildHashRoute("index", { subView: "bottom" }), "#/macro/bottom");
     assert.deepEqual(mainMod.parseHashRoute("#/stock/300750"), { tab: "stock", opts: { code: "300750" } });
     assert.deepEqual(mainMod.parseHashRoute("#/intraday"), { tab: "intraday", opts: {} });
     assert.deepEqual(mainMod.parseHashRoute("#/guide"), { tab: "guide", opts: {} });
@@ -1048,6 +1052,100 @@ async function main() {
     });
     assert.match(envHtml, /适宜双向做 T/);
     assert.doesNotMatch(envHtml, /高胜率|多头期望/);
+
+    // -----------------------------------------------------------------------
+    // 12. 艾略特波浪 ABC 按需图层（默认关闭 + 点击开启）与周期底部阶梯雷达回归
+    // -----------------------------------------------------------------------
+    assert.ok(allMarkup.includes('data-mlayer="wave"'));
+    assert.ok(allMarkup.includes('id="layerWave"'));
+    assert.ok(allMarkup.includes('id="macroWaveBanner"'));
+    assert.ok(allMarkup.includes('id="usMacroWaveBanner"'));
+    assert.ok(allMarkup.includes('id="stockWaveBanner"'));
+    assert.ok(allMarkup.includes('id="subTabBottomSignal"'));
+    assert.ok(allMarkup.includes('id="macroBottomView"'));
+    // 默认未勾选，禁止在 markup 中出现 checked 的波浪复选框
+    assert.doesNotMatch(allMarkup, /data-mlayer="wave"\s+checked/);
+    assert.doesNotMatch(allMarkup, /id="layerWave"\s+checked/);
+
+    const waveChartMod = await import("./core/wave_chart.js");
+    const sampleWave = {
+        available: true,
+        structure_type: "correction_abc_down",
+        structure_label: "调整浪 A-B-C 结构",
+        current_wave: "C浪在途演化 (C≈0.85×A)",
+        zigzag_pct: 3.5,
+        pivots: [
+            { index: 0, date: "2026-11-01", price: 3400, kind: "H", label: "0", wave_group: "abc", confirmed: true },
+            { index: 1, date: "2026-11-10", price: 3150, kind: "L", label: "A", wave_group: "abc", confirmed: true },
+            { index: 2, date: "2026-11-20", price: 3300, kind: "H", label: "B", wave_group: "abc", confirmed: true },
+            { index: 3, date: "2026-12-02", price: 3088, kind: "L", label: "C?", wave_group: "abc", confirmed: false },
+        ],
+        abc_summary: {
+            direction: "down",
+            a_start: 3400, a_end: 3150, b_end: 3300, c_current: 3088,
+            b_retrace_ratio: 0.6, c_vs_a_ratio: 0.848, c_0618_target: 3145.5, c_1000_target: 3050.0,
+        },
+        key_levels: [
+            { name: "C=1.000×A 等长核心位", price: 3050.0, role: "support", desc: "等长位", show_on_chart: true },
+            { name: "B浪颈线反转确认位", price: 3300.0, role: "confirm", desc: "颈线", show_on_chart: true },
+        ],
+        summary: "A浪下探3150，B浪反弹至3300，当前C浪在途演化。",
+        disclaimer: "客观几何测算，仅供参考。",
+    };
+    const sampleDates = ["2026-11-01", "2026-11-10", "2026-11-20", "2026-12-02"];
+    const sampleK = sampleDates.map((d, idx) => ({
+        date: d, open: 3200 - idx * 20, close: 3190 - idx * 20, low: 3080, high: 3410,
+        volume: 100000, ma5: 3200, ma20: 3250, ma60: 3300, bbi: 3220, boll_upper: 3420, boll_lower: 3060,
+        macd_dif: -10, macd_dea: -8, macd_hist: -4,
+    }));
+
+    // 默认关闭波浪层：不生成波浪折线且 banner 隐藏
+    macroMod.CN_MACRO_PANEL.layers = { levels: true, boll: true, bbi: true, wave: false };
+    macroMod.CN_MACRO_PANEL.data = { wave_data: sampleWave, all_wave_data: { "240": sampleWave } };
+    macroMod.renderMacroKlineChart(sampleK, { supports: [], resistances: [] }, macroMod.CN_MACRO_PANEL);
+    assert.equal(element("macroWaveBanner").style.display, "none");
+    assert.equal(capturedMacroKlineOption.series.some((s) => String(s.name || "").includes("调整浪")), false);
+
+    // 点击开启波浪层：立即叠加 ABC 折线、拐点标注与点位解析卡
+    macroMod.CN_MACRO_PANEL.layers.wave = true;
+    macroMod.renderMacroKlineChart(sampleK, { supports: [], resistances: [] }, macroMod.CN_MACRO_PANEL);
+    assert.equal(element("macroWaveBanner").style.display, "block");
+    assert.match(element("macroWaveBanner").innerHTML, /调整浪 A-B-C 结构/);
+    assert.match(element("macroWaveBanner").innerHTML, /3050\.00/);
+    assert.equal(capturedMacroKlineOption.series.some((s) => String(s.name || "").includes("调整浪")), true);
+    const waveOv = waveChartMod.buildWaveChartOverlays(sampleWave, sampleDates);
+    assert.equal(waveOv.markPoints.length, 4);
+    assert.equal(waveOv.markLines.length, 2);
+
+    // 周期底部与点火雷达渲染断言
+    macroMod.renderBottomSignalPanel({
+        available: true,
+        is_replay: false,
+        asof_date: "2026-12-04",
+        close: 3089.0,
+        change_pct: 0.12,
+        stage: "MARKET_BOTTOM_EVE",
+        stage_label: "🕯️ 市场底前夜 · T-1 左侧提前建仓",
+        stage_short: "🕯️ 市场底前夜",
+        stage_tone: "eve",
+        target_pos: "25% ~ 40%",
+        action: "分批打入底仓",
+        stage_reason: "地量窒息与旗手抗跌命中",
+        context: { dd60_pct: -9.1, dd120_pct: -10.5, pos_250_pct: 18.0, wave_desc: "C浪到位" },
+        policy_anchor: { date: "2026-11-20", title: "重磅宽松政策落地" },
+        left_clues: [{ key: "liquidity_dryup", name: "极致地量窒息", hit: true, status: "hit", value: "38%", rule: "缩量" }],
+        left_hit_count: 3,
+        left_avail_count: 6,
+        ignition_signals: [{ key: "volume_surge", name: "同刻爆量突围", hit: false, value: "0.85x", rule: ">=1.40x" }],
+        ignition_hit_count: 0,
+        ladder_plan: [{ step: "阶段 2 · 市场底前夜", active: true, trigger: "命中3项", pos: "25%~40%", targets: "宽基+旗手", discipline: "分批低吸" }],
+        backtest: { status: "ok", eve: { status: "insufficient_data", n: 2, reason: "样本不足" }, ignition: { status: "insufficient_data", n: 1, reason: "样本不足" }, recent_events: [] },
+        disclaimer: "客观规则归类，不构成收益承诺。",
+    });
+    assert.match(element("bottomHeroBox").innerHTML, /市场底前夜/);
+    assert.match(element("bottomLeftCluesGrid").innerHTML, /极致地量窒息/);
+    assert.match(element("macroBottomSignalLink").innerHTML, /25% ~ 40%/);
+    assert.doesNotMatch(element("bottomHeroBox").innerHTML + element("macroWaveBanner").innerHTML, /undefined|NaN|高胜率|多头期望/);
 
     console.log("PASS: ESM architecture, hash router, active-tab poller, modular CSS, score/ICE/factor/screener/news/intraday/journal/guide/resonance/rebound-picks/volume-pulse/atlas display regressions");
     process.exit(0);

@@ -26,6 +26,12 @@ import {
     resizeVolumePulseChart,
     bindVolumePulseEvents,
 } from "./volume_pulse_view.js";
+import {
+    loadBottomSignalData,
+    renderBottomSignalPanel,
+    renderMacroBottomLink,
+    bindBottomSignalEvents,
+} from "./bottom_signal_view.js";
 
 const macroCache = {};
 let macroPollPending = false;
@@ -62,6 +68,7 @@ export const CN_MACRO_PANEL = {
         supports: "macroSupportItems", resistances: "macroResistanceItems",
         periodsGrid: "periodsQuadGrid",
         chartDom: "macroKlineChart",
+        waveBanner: "macroWaveBanner",
     },
 };
 
@@ -78,22 +85,27 @@ export function selectMacroIndex(symbol) {
 export function switchMacroSubView(view, opts = {}) {
     if (view === "resonance") store.macroSubView = "resonance";
     else if (view === "volume_pulse") store.macroSubView = "volume_pulse";
+    else if (view === "bottom") store.macroSubView = "bottom";
     else store.macroSubView = "single";
 
     const singleEl = document.getElementById("macroSingleView");
     const resEl = document.getElementById("macroResonanceView");
     const pulseEl = document.getElementById("macroPulseView");
+    const bottomEl = document.getElementById("macroBottomView");
     const btnSingle = document.getElementById("subTabSingleMacro");
     const btnRes = document.getElementById("subTabResonance");
     const btnPulse = document.getElementById("subTabVolumePulse");
+    const btnBottom = document.getElementById("subTabBottomSignal");
 
     if (singleEl) singleEl.style.display = store.macroSubView === "single" ? "block" : "none";
     if (resEl) resEl.style.display = store.macroSubView === "resonance" ? "flex" : "none";
     if (pulseEl) pulseEl.style.display = store.macroSubView === "volume_pulse" ? "flex" : "none";
+    if (bottomEl) bottomEl.style.display = store.macroSubView === "bottom" ? "flex" : "none";
 
     btnSingle?.classList?.toggle?.("active", store.macroSubView === "single");
     btnRes?.classList?.toggle?.("active", store.macroSubView === "resonance");
     btnPulse?.classList?.toggle?.("active", store.macroSubView === "volume_pulse");
+    btnBottom?.classList?.toggle?.("active", store.macroSubView === "bottom");
 
     if (store.macroSubView === "single") {
         setTimeout(() => resizeCharts(["macroKlineChart"]), 60);
@@ -102,6 +114,13 @@ export function switchMacroSubView(view, opts = {}) {
         else renderResonancePanel(store.resonanceData);
         if (!store.reboundPicksData) loadReboundPicks();
         else renderReboundPicks(store.reboundPicksData);
+    } else if (store.macroSubView === "bottom") {
+        const bDate = store.bottomSignalData?.is_replay ? store.bottomSignalData.asof_date : null;
+        if (store.bottomSignalData && (bDate || null) === (store.selectedDate || null)) {
+            renderBottomSignalPanel(store.bottomSignalData);
+        } else {
+            loadBottomSignalData({ date: store.selectedDate });
+        }
     } else {
         const pulseDate = store.volumePulseData?.is_replay ? store.volumePulseData.trade_date : null;
         if (store.volumePulseData && (pulseDate || null) === (store.selectedDate || null)) {
@@ -143,8 +162,16 @@ function bindMacroEvents() {
         }
     });
 
+    document.getElementById("macroBottomSignalLink")?.addEventListener("click", (e) => {
+        if (e.target.closest("[data-open-bottom]")) {
+            switchMacroSubView("bottom");
+            if (typeof window !== "undefined") window.scrollTo({ top: 0, behavior: "smooth" });
+        }
+    });
+
     bindReboundPicksEvents();
     bindVolumePulseEvents();
+    bindBottomSignalEvents();
 }
 
 export function mount(rootEl) {
@@ -163,6 +190,7 @@ export function mount(rootEl) {
         loadResonanceData({ silent: true });
         loadReboundPicks({ silent: true });
         loadVolumePulseData({ silent: true });
+        loadBottomSignalData({ silent: true });
     }, 200);
 
     registerWorkspace("index", () => {
@@ -171,6 +199,7 @@ export function mount(rootEl) {
         loadResonanceData({ silent: true });
         loadReboundPicks({ silent: true });
         loadVolumePulseData({ silent: true });
+        loadBottomSignalData({ silent: true });
     }, 60000, "index:macro60s");
 
     registerWorkspace("index", () => {
@@ -208,6 +237,7 @@ export function onDateChange(date) {
     loadMacroIndexAnalysis(store.currentMacroSymbol, { panel: CN_MACRO_PANEL, date });
     loadIceRebound(store.currentMacroSymbol, { date });
     loadVolumePulseData({ date });
+    loadBottomSignalData({ date });
 }
 
 export function onLeave() {}
@@ -230,5 +260,8 @@ export {
     loadVolumePulseData,
     renderVolumePulsePanel,
     renderPulseDualChart,
+    loadBottomSignalData,
+    renderBottomSignalPanel,
+    renderMacroBottomLink,
 };
 

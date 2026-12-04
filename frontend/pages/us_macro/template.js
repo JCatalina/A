@@ -124,6 +124,7 @@ export const usMacroTemplate = `
                         <label class="layer-checkbox"><input type="checkbox" data-mlayer="levels" checked> <span>支撑/压力带</span></label>
                         <label class="layer-checkbox"><input type="checkbox" data-mlayer="boll" checked> <span>布林通道</span></label>
                         <label class="layer-checkbox"><input type="checkbox" data-mlayer="bbi" checked> <span>BBI多空线</span></label>
+                        <label class="layer-checkbox wave-layer-toggle"><input type="checkbox" data-mlayer="wave"> <span>🌊 波浪ABC结构</span></label>
                     </div>
                     <div class="m-subchart-btns">
                         <span class="m-sub-lbl">副图:</span>
@@ -138,6 +139,7 @@ export const usMacroTemplate = `
                 </div>
                 <div class="macro-kline-container" id="usMacroKlineChart"
                     style="width: 100%; height: 480px; min-height: 480px;"></div>
+                <div class="wave-detail-banner" id="usMacroWaveBanner" style="display: none;"></div>
             </div>
 
         </main>

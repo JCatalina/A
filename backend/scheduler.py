@@ -35,7 +35,8 @@ class RefreshScheduler(threading.Thread):
     def __init__(self, data_fetcher, scanner_engine, index_engine, ice_engine,
                  factor_engine=None, news_engine=None, market_report=None, intraday_engine=None,
                  prediction_journal=None, resonance_engine=None, rebound_picks_engine=None,
-                 volume_pulse_engine=None, atlas_picker_engine=None, startup_grace_seconds: float = 90.0):
+                 volume_pulse_engine=None, atlas_picker_engine=None, startup_grace_seconds: float = 90.0,
+                 bottom_signal_engine=None):
         super().__init__(daemon=True, name="refresh-scheduler")
         self.fetcher = data_fetcher
         self.scanner = scanner_engine
@@ -50,6 +51,7 @@ class RefreshScheduler(threading.Thread):
         self.rebound_picks = rebound_picks_engine
         self.volume_pulse = volume_pulse_engine
         self.atlas_picker = atlas_picker_engine
+        self.bottom_signal = bottom_signal_engine
         self.startup_grace_seconds = max(0.0, float(startup_grace_seconds))
         self._started_at = time.monotonic()
         self._last_intraday_ts = 0.0
@@ -90,6 +92,9 @@ class RefreshScheduler(threading.Thread):
         if self.volume_pulse is not None:
             self.register_intraday_job("volume_pulse_build", lambda: self.volume_pulse.build())
             self.register_offhours_job("volume_pulse_build", lambda: self.volume_pulse.build())
+        if self.bottom_signal is not None:
+            self.register_intraday_job("bottom_signal_build", lambda: self.bottom_signal.build())
+            self.register_offhours_job("bottom_signal_build", lambda: self.bottom_signal.build())
 
     def register_intraday_job(self, name: str, fn: Callable[[], None]) -> None:
         self._intraday_jobs.append((name, fn))

@@ -59,6 +59,8 @@ export const stockTemplate = `
                             <span>BBI多空线</span></label>
                         <label class="layer-checkbox" id="layerAtlasWrap" style="display: none;"><input type="checkbox" id="layerAtlas" checked>
                             <span>🧭 图谱低吸/防守带</span></label>
+                        <label class="layer-checkbox wave-layer-toggle"><input type="checkbox" id="layerWave">
+                            <span>🌊 波浪ABC结构</span></label>
                         <label class="layer-checkbox"><input type="checkbox" id="layerChips" checked>
                             <span>右侧筹码直方图</span></label>
                     </div>
@@ -83,6 +85,7 @@ export const stockTemplate = `
                     <!-- 筹码分布横向侧挂图 -->
                     <div class="chips-viewport" id="chipsChart"></div>
                 </div>
+                <div class="wave-detail-banner" id="stockWaveBanner" style="display: none;"></div>
 
                 <!-- 分时做T因果信号流水（仅 ⚡ 分时做T 模式显示） -->
                 <div class="intraday-t-signals-card" id="intradayTSignalsCard" style="display: none;"></div>

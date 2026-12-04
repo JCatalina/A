@@ -46,6 +46,7 @@ export const US_MACRO_PANEL = {
         supports: "usMacroSupportItems", resistances: "usMacroResistanceItems",
         periodsGrid: "usPeriodsQuadGrid",
         chartDom: "usMacroKlineChart",
+        waveBanner: "usMacroWaveBanner",
     },
 };
 
