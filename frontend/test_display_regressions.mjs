@@ -1032,6 +1032,23 @@ async function main() {
     assert.equal(drawerMod.isStockQuickDrawerOpen(), false);
     assert.equal(element("stockQuickDrawer").style.display, "none");
 
+    // -----------------------------------------------------------------------
+    // 11. 个股「⚡ 分时做T」切换、诊断条与抽屉渲染契约
+    // -----------------------------------------------------------------------
+    assert.ok(allMarkup.includes('data-period="intraday_t"'));
+    assert.ok(allMarkup.includes('id="intradayTEnvBar"'));
+    assert.ok(allMarkup.includes('id="intradayTSignalsCard"'));
+    const tChartMod = await import("./core/intraday_t_chart.js");
+    const envHtml = tChartMod.renderIntradayTEnvHtml({
+        available: true,
+        granularity: "1m",
+        is_replay: false,
+        benchmark: { name: "创业板指", sync_label: "同步共振", rs_diff_pct: 1.45 },
+        environment: { label: "🟢 适宜双向做 T", tone: "ok", desc: "测试描述", amplitude_pct: 3.8, bias_thr_pct: 1.8, current_bias_pct: -1.5, above_vwap_pct: 52.0 },
+    });
+    assert.match(envHtml, /适宜双向做 T/);
+    assert.doesNotMatch(envHtml, /高胜率|多头期望/);
+
     console.log("PASS: ESM architecture, hash router, active-tab poller, modular CSS, score/ICE/factor/screener/news/intraday/journal/guide/resonance/rebound-picks/volume-pulse/atlas display regressions");
     process.exit(0);
 }

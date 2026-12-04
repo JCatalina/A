@@ -45,6 +45,17 @@ def get_stock_analysis(
     return {"status": "success", "data": result}
 
 
+@router.get("/api/stock/intraday-t")
+def get_stock_intraday_t(
+    code: str = Query(..., description="股票代码，如 300394 或 600519"),
+    date: Optional[str] = Query(None, description="可选历史交易日 YYYY-MM-DD（支持近5日1m与近22日5m历史分时）"),
+    force: bool = Query(False, description="跳过短缓存强制刷新"),
+):
+    """获取指定股票的分时做T(T+0)买卖点、VWAP乖离通道与大盘联动诊断"""
+    data = services.intraday_t_engine.analyze(code, target_date=date, force=force)
+    return {"status": "success", "data": data}
+
+
 @router.post("/api/screener/run")
 def trigger_screener(
     background_tasks: BackgroundTasks,

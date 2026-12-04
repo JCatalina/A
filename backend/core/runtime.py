@@ -15,6 +15,7 @@ from global_style_engine import GlobalStyleEngine
 from ice_engine import IceEngine
 from index_engine import IndexEngine
 from intraday_engine import IntradaySentimentEngine
+from intraday_t_engine import IntradayTEngine
 from market_report import MarketReportEngine
 from news_engine import news_engine
 from prediction_journal import PredictionJournalEngine
@@ -62,6 +63,11 @@ class ServiceContainer:
             data_fetcher=self.data_fetcher,
         )
         self.watchlist_engine = WatchlistEngine()
+        self.intraday_t_engine = IntradayTEngine(
+            data_fetcher=self.data_fetcher,
+            scanner_engine=self.scanner_engine,
+            atlas_picker_engine=self.atlas_picker_engine,
+        )
 
 
 services = ServiceContainer()

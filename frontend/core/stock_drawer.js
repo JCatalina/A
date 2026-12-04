@@ -6,6 +6,7 @@ import { escapeHtml, formatCodeBadge } from "./format.js";
 import { getOrInitChart, disposeChart } from "./charts.js";
 import { createRequestGuard } from "./api.js";
 import { fetchStockAnalysisCached, buildStockKlineMarkings } from "./stock_analysis_cache.js";
+import { isCnTradingHoursNow, fetchIntradayT, renderIntradayTChart } from "./intraday_t_chart.js";
 import { store, on, navigateToStock } from "./store.js";
 import { toggleWatchlistStock, isInWatchlist, onWatchlistChange, toggleWatchlistDrawer } from "./watchlist.js";
 
@@ -59,6 +60,7 @@ function ensureQuickDrawerDom() {
                 <div class="sqd-period-group" id="sqdPeriodGroup">
                     <button type="button" class="sqd-ptab active" data-sqd-period="daily">日K线</button>
                     <button type="button" class="sqd-ptab" data-sqd-period="weekly">周K线</button>
+                    <button type="button" class="sqd-ptab" data-sqd-period="intraday_t">⚡ 分时做T</button>
                 </div>
                 <div class="sqd-legend-tip">
                     <span class="sqd-lg s">🟢 支撑带</span>
@@ -239,7 +241,60 @@ function renderQuickBody(data) {
     }
 
     syncQuickWatchlistBtn();
-    setTimeout(() => renderQuickChart(data), 30);
+    if (!data._skipChart) {
+        setTimeout(() => renderQuickChart(data), 30);
+    }
+}
+
+function renderQuickIntradayT(tData, dailyData) {
+    if (dailyData) {
+        renderQuickBody({ ...dailyData, _skipChart: true });
+    }
+    const sumGrid = document.getElementById("sqdSummaryGrid");
+    const planBox = document.getElementById("sqdPlanBox");
+    const env = tData?.environment || {};
+    const bm = tData?.benchmark || {};
+    if (tData?.available) {
+        if (sumGrid) {
+            const bias = Number(env.current_bias_pct ?? 0);
+            const rs = Number(bm.rs_diff_pct ?? 0);
+            sumGrid.innerHTML = `
+                <div class="sqd-stat-card">
+                    <span class="sqd-st-lbl">⚡ 做T环境闸门</span>
+                    <strong class="sqd-st-val">${escapeHtml(env.label || "--")}</strong>
+                </div>
+                <div class="sqd-stat-card">
+                    <span class="sqd-st-lbl">🧭 ${escapeHtml(bm.name || "大盘")}联动</span>
+                    <strong class="sqd-st-val">${escapeHtml(bm.sync_label || "--")} (${rs >= 0 ? "+" : ""}${rs.toFixed(2)}%)</strong>
+                </div>
+                <div class="sqd-stat-card">
+                    <span class="sqd-st-lbl">⚖️ 均价线乖离</span>
+                    <strong class="sqd-st-val ${bias >= 0 ? "up-r" : "up-s"}">${bias >= 0 ? "+" : ""}${bias.toFixed(2)}% (±${env.bias_thr_pct ?? "--"}%)</strong>
+                </div>
+                <div class="sqd-stat-card">
+                    <span class="sqd-st-lbl">📊 日内振幅 / 触发</span>
+                    <strong class="sqd-st-val">${env.amplitude_pct ?? "--"}% / ${(tData.signals || []).length}点</strong>
+                </div>
+            `;
+        }
+        if (planBox) {
+            const lastSig = (tData.signals || []).slice(-1)[0];
+            const tip = lastSig
+                ? `最近信号 [${lastSig.time}] ${lastSig.label} @ ${Number(lastSig.price).toFixed(2)}：${lastSig.reason}`
+                : (env.desc || "当前暂未触发达到阈值与右侧拐头的做T信号。");
+            planBox.innerHTML = `
+                <div class="sqd-plan-title">${escapeHtml(env.label || "分时做T作战诊断")}</div>
+                <p class="sqd-plan-desc">${escapeHtml(tip)}</p>
+            `;
+        }
+    } else if (planBox) {
+        planBox.innerHTML = `<div class="sqd-plan-title">分时做T提示</div><p class="sqd-plan-desc">${escapeHtml(tData?.message || "暂无可用分时数据。")}</p>`;
+    }
+    const el = document.getElementById("sqdKlineChart");
+    if (el) {
+        const chart = getOrInitChart(el);
+        if (chart) setTimeout(() => renderIntradayTChart(chart, tData, { compact: true }), 30);
+    }
 }
 
 async function loadQuickDrawerData() {
@@ -249,6 +304,18 @@ async function loadQuickDrawerData() {
     const loadingEl = document.getElementById("sqdLoading");
     if (loadingEl) loadingEl.style.display = "flex";
     try {
+        if (drawerPeriod === "intraday_t") {
+            const [tData, dailyData] = await Promise.all([
+                fetchIntradayT(drawerCode, dateStr).catch(e => ({ available: false, message: e?.message || "分时加载失败" })),
+                (drawerData && drawerData.code === drawerCode && (drawerData.asof_date || null) === (dateStr || null))
+                    ? Promise.resolve(drawerData)
+                    : fetchStockAnalysisCached(drawerCode, "daily", dateStr).catch(() => null),
+            ]);
+            if (!drawerGuard.isLatest(reqId) || !drawerOpen) return;
+            if (dailyData) drawerData = dailyData;
+            renderQuickIntradayT(tData, dailyData);
+            return;
+        }
         const data = await fetchStockAnalysisCached(drawerCode, drawerPeriod, dateStr);
         if (!drawerGuard.isLatest(reqId) || !drawerOpen) return;
         drawerData = data;
@@ -273,7 +340,7 @@ export function openStockQuickDrawer(code, opts = {}) {
     toggleWatchlistDrawer(false);
 
     drawerCode = cleanCode;
-    drawerPeriod = opts.period || "daily";
+    drawerPeriod = opts.period || ((!store.selectedDate && isCnTradingHoursNow()) ? "intraday_t" : "daily");
     drawerOpen = true;
     store.stockQuickCode = cleanCode;
 

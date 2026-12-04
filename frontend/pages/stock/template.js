@@ -46,8 +46,9 @@ export const stockTemplate = `
                     <div class="period-toggle-group">
                         <button class="tab-btn active" data-period="daily">日K线 (短线波段)</button>
                         <button class="tab-btn" data-period="weekly">周K线 (中线大势)</button>
+                        <button class="tab-btn" data-period="intraday_t">⚡ 分时做T</button>
                     </div>
-                    <div class="indicator-layers-group">
+                    <div class="indicator-layers-group" id="stockKlineLayersGroup">
                         <label class="layer-checkbox"><input type="checkbox" id="layerSupport" checked> <span>🟢
                                 强支撑带(S1-S3)</span></label>
                         <label class="layer-checkbox"><input type="checkbox" id="layerResistance" checked> <span>🔴
@@ -61,7 +62,7 @@ export const stockTemplate = `
                         <label class="layer-checkbox"><input type="checkbox" id="layerChips" checked>
                             <span>右侧筹码直方图</span></label>
                     </div>
-                    <div class="subchart-toggle-group">
+                    <div class="subchart-toggle-group" id="stockSubchartGroup">
                         <span class="sub-label">副图:</span>
                         <button class="sub-btn active" data-sub="MACD">MACD背离</button>
                         <button class="sub-btn" data-sub="KDJ">KDJ动量</button>
@@ -73,12 +74,18 @@ export const stockTemplate = `
                     </div>
                 </div>
 
+                <!-- 分时做T环境诊断条（仅 ⚡ 分时做T 模式显示） -->
+                <div class="intraday-t-env-bar" id="intradayTEnvBar" style="display: none;"></div>
+
                 <!-- K线与筹码分布图表容器 -->
                 <div class="charts-master-container">
                     <div class="kline-viewport" id="klineChart"></div>
                     <!-- 筹码分布横向侧挂图 -->
                     <div class="chips-viewport" id="chipsChart"></div>
                 </div>
+
+                <!-- 分时做T因果信号流水（仅 ⚡ 分时做T 模式显示） -->
+                <div class="intraday-t-signals-card" id="intradayTSignalsCard" style="display: none;"></div>
 
                 <!-- 关键支撑/压力带共振明细表 -->
                 <div class="levels-detail-card">

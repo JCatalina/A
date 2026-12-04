@@ -5,6 +5,13 @@ import { escapeHtml, formatCodeBadge } from "../../core/format.js";
 import { createRequestGuard } from "../../core/api.js";
 import { getOrInitChart, resizeCharts } from "../../core/charts.js";
 import { fetchStockAnalysisCached, buildStockKlineMarkings } from "../../core/stock_analysis_cache.js";
+import {
+    isCnTradingHoursNow,
+    fetchIntradayT,
+    renderIntradayTChart,
+    renderIntradayTEnvHtml,
+    renderIntradayTSignalsHtml,
+} from "../../core/intraday_t_chart.js";
 import { store, on, navigateToMacroSubView, returnToOriginWorkspace } from "../../core/store.js";
 import { registerWorkspace } from "../../core/poller.js";
 import { toggleWatchlistStock, isInWatchlist, onWatchlistChange } from "../../core/watchlist.js";
@@ -27,6 +34,7 @@ const stockGuard = createRequestGuard();
 let screenerPollPending = false;
 let screenerLastSig = null;
 let mountedEl = null;
+let userPickedPeriod = false;
 
 const layers = {
     support: true,
@@ -69,12 +77,61 @@ function getStockCharts() {
     };
 }
 
+function syncPeriodUi(period) {
+    const isT = period === "intraday_t";
+    document.querySelectorAll(".period-toggle-group .tab-btn").forEach(b => {
+        b.classList.toggle("active", b.dataset.period === period);
+    });
+    const layersGroup = document.getElementById("stockKlineLayersGroup");
+    const subGroup = document.getElementById("stockSubchartGroup");
+    const chipsDom = document.getElementById("chipsChart");
+    const envBar = document.getElementById("intradayTEnvBar");
+    const sigCard = document.getElementById("intradayTSignalsCard");
+    if (layersGroup) layersGroup.style.display = isT ? "none" : "flex";
+    if (subGroup) subGroup.style.display = isT ? "none" : "flex";
+    if (chipsDom) chipsDom.style.display = (isT || !layers.chips) ? "none" : "block";
+    if (envBar) envBar.style.display = isT ? "block" : "none";
+    if (sigCard) sigCard.style.display = isT ? "block" : "none";
+}
+
 export async function loadStockAnalysis(code, period = store.currentPeriod, autoScroll = true, opts = {}) {
     const requestId = stockGuard.next();
     const dateStr = opts && opts.date !== undefined ? opts.date : store.selectedDate;
     try {
         store.currentStockCode = code;
         store.currentPeriod = period;
+        syncPeriodUi(period);
+
+        if (period === "intraday_t") {
+            const [tData, dailyData] = await Promise.all([
+                fetchIntradayT(code, dateStr, { force: !!opts.force }).catch(err => ({ available: false, message: err?.message || "分时数据加载失败" })),
+                (store.currentStockData && store.currentStockData.code === code && (store.currentStockData.asof_date || null) === (dateStr || null))
+                    ? Promise.resolve(store.currentStockData)
+                    : fetchStockAnalysisCached(code, "daily", dateStr).catch(() => null),
+            ]);
+            if (!stockGuard.isLatest(requestId)) return;
+            if ((store.selectedDate || null) !== (dateStr || null)) return;
+
+            if (dailyData) {
+                store.currentStockData = dailyData;
+                renderStockSummary(dailyData);
+                renderPredictionAndPlan(dailyData);
+                renderLevelsMatrix(dailyData.clustered_levels);
+            }
+            const envBar = document.getElementById("intradayTEnvBar");
+            const sigCard = document.getElementById("intradayTSignalsCard");
+            if (envBar) envBar.innerHTML = renderIntradayTEnvHtml(tData);
+            if (sigCard) sigCard.innerHTML = renderIntradayTSignalsHtml(tData);
+            const { klineChartInst } = getStockCharts();
+            if (klineChartInst) {
+                klineChartInst.resize();
+                renderIntradayTChart(klineChartInst, tData, { compact: false });
+            }
+            if (autoScroll && typeof window !== "undefined") {
+                window.scrollTo({ top: 0, behavior: "smooth" });
+            }
+            return;
+        }
 
         const data = await fetchStockAnalysisCached(code, period, dateStr, { force: !!opts.force });
         if (!stockGuard.isLatest(requestId)) return;
@@ -677,10 +734,10 @@ export function renderScreenerEnvLink(d) {
 function bindStockEvents() {
     document.querySelectorAll(".period-toggle-group .tab-btn").forEach(btn => {
         btn.addEventListener("click", (e) => {
-            document.querySelectorAll(".period-toggle-group .tab-btn").forEach(b => b.classList.remove("active"));
-            e.target.classList.add("active");
-            store.currentPeriod = e.target.dataset.period;
-            loadStockAnalysis(store.currentStockCode, store.currentPeriod, false);
+            userPickedPeriod = true;
+            const nextP = e.target.dataset.period || "daily";
+            store.currentPeriod = nextP;
+            loadStockAnalysis(store.currentStockCode, nextP, false);
         });
     });
 
@@ -792,7 +849,10 @@ export function mount(rootEl) {
 
     registerWorkspace("stock", () => {
         loadScreenerResults(store.currentScreenerStrategy, { silent: true });
-    }, 60000, "stock:screener");
+        if (store.currentPeriod === "intraday_t" && !store.selectedDate && isCnTradingHoursNow()) {
+            loadStockAnalysis(store.currentStockCode, "intraday_t", false, { force: true });
+        }
+    }, 25000, "stock:screener");
 
     return mountedEl;
 }
@@ -803,10 +863,21 @@ export function onEnter(opts = {}) {
     const loadedDate = store.currentStockData?.is_replay ? store.currentStockData.asof_date : null;
     const dateMismatch = (targetDate || null) !== (loadedDate || null);
 
+    // 盘中实时时段首次进入默认直接展示 ⚡ 分时做T；历史回放或非盘中默认日K
+    if (!userPickedPeriod) {
+        if (!targetDate && isCnTradingHoursNow()) {
+            store.currentPeriod = "intraday_t";
+        } else if (store.currentPeriod === "intraday_t" && targetDate) {
+            store.currentPeriod = "daily";
+        }
+    }
+
     if (opts.code && opts.code !== store.currentStockCode) {
         loadStockAnalysis(opts.code, store.currentPeriod, true, { date: targetDate });
-    } else if (!store.currentStockData || dateMismatch) {
+    } else if (!store.currentStockData || dateMismatch || store.currentPeriod === "intraday_t") {
         loadStockAnalysis(store.currentStockCode, store.currentPeriod, false, { date: targetDate });
+    } else {
+        syncPeriodUi(store.currentPeriod);
     }
     if (store.resonanceData) renderScreenerEnvLink(store.resonanceData);
     setTimeout(() => {
