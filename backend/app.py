@@ -7,12 +7,14 @@ import logging
 import os
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 
+from core.auth import SESSION_COOKIE_NAME, verify_session_token
 from core.runtime import FRONTEND_DIR, services, start_prewarm_threads
+from routers.auth_router import router as auth_router
 from routers.intraday_router import router as intraday_router
 from routers.macro_router import router as macro_router
 from routers.news_router import router as news_router
@@ -78,6 +80,7 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+app.include_router(auth_router)
 app.include_router(macro_router)
 app.include_router(stock_router)
 app.include_router(news_router)
@@ -85,8 +88,37 @@ app.include_router(report_router)
 app.include_router(intraday_router)
 app.include_router(watchlist_router)
 
+_PUBLIC_PATHS = {"/login", "/api/auth/login", "/api/auth/logout", "/api/auth/status", "/favicon.ico"}
+
+
+@app.middleware("http")
+async def auth_gate_middleware(request: Request, call_next):
+    path = request.url.path
+    if request.method == "OPTIONS" or path in _PUBLIC_PATHS:
+        return await call_next(request)
+    token = request.cookies.get(SESSION_COOKIE_NAME)
+    if verify_session_token(token):
+        return await call_next(request)
+    if path.startswith(("/api/", "/static/", "/docs", "/redoc", "/openapi.json")):
+        return JSONResponse(status_code=401, content={"status": "error", "message": "Unauthorized"})
+    return RedirectResponse(url="/login", status_code=302)
+
+
 if os.path.exists(FRONTEND_DIR):
     app.mount("/static", StaticFiles(directory=FRONTEND_DIR), name="static")
+
+    @app.get("/login")
+    def serve_login(request: Request):
+        if verify_session_token(request.cookies.get(SESSION_COOKIE_NAME)):
+            return RedirectResponse(url="/", status_code=302)
+        return FileResponse(
+            os.path.join(FRONTEND_DIR, "login.html"),
+            headers={
+                "Cache-Control": "no-cache, no-store, must-revalidate",
+                "Pragma": "no-cache",
+                "Expires": "0",
+            },
+        )
 
     @app.get("/")
     def serve_index():

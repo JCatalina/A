@@ -337,6 +337,15 @@ export function mountHeader() {
 
     document.getElementById("runScanBtn")?.addEventListener("click", triggerMarketScan);
 
+    document.getElementById("globalLogoutBtn")?.addEventListener("click", async () => {
+        try {
+            await fetch("/api/auth/logout", { method: "POST", credentials: "same-origin" });
+        } catch (_) {}
+        if (typeof window !== "undefined" && window.location) {
+            window.location.replace("/login");
+        }
+    });
+
     const dateBar = document.getElementById("globalDateBar");
     const dateBtn = document.getElementById("globalDateBtn");
     const prevDayBtn = document.getElementById("globalPrevDayBtn");
