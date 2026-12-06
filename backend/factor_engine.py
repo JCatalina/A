@@ -357,20 +357,37 @@ def update_panel_incremental(
         gap_days = max(1, (datetime.now() - datetime.strptime(last_d, "%Y-%m-%d")).days)
     except ValueError:
         gap_days = 10
-    inc_bars = min(80, max(15, gap_days + 12))
+    # 拉取足够覆盖停更缺口的增量窗口；单股若无重叠日或后复权漂移会在下方自动全量重拉，杜绝时间空洞
+    inc_bars = min(bars, min(120, max(15, gap_days + 15)))
 
     old_codes = set(existing.codes)
     old_dates = [str(d)[:10] for d in existing.dates]
-    cutoff_new = last_d
+    old_date_idx = {d: i for i, d in enumerate(old_dates)}
 
     def _fetch_one(code: str) -> List[Dict[str, Any]]:
         if code not in old_codes:
             return fetch_stock_rows(fetcher, code, bars)
         recent = fetch_stock_rows(fetcher, code, inc_bars)
-        old_rows: List[Dict[str, Any]] = []
-        # 提取旧面板中严格早于增量窗口的数据行
-        recent_min_d = recent[0]["date"] if recent else "9999-12-31"
+        if not recent:
+            return []
+        recent_min_d = recent[0]["date"]
         c_s = existing.frames["close"][code]
+        # 校验增量窗口与旧面板是否存在重叠日且后复权价格连续一致；若无重叠或复权因子变动则单股全量重拉
+        overlap_ok = False
+        for r in recent[:5]:
+            od_i = old_date_idx.get(r["date"])
+            if od_i is not None:
+                old_cv = float(c_s.iloc[od_i])
+                new_cv = float(r["close"])
+                if np.isfinite(old_cv) and old_cv > 0 and abs(new_cv - old_cv) / old_cv <= 1e-3:
+                    overlap_ok = True
+                    break
+                else:
+                    return fetch_stock_rows(fetcher, code, bars)
+        if not overlap_ok and recent_min_d > last_d:
+            return fetch_stock_rows(fetcher, code, bars)
+
+        old_rows: List[Dict[str, Any]] = []
         o_s = existing.frames["open"][code]
         h_s = existing.frames["high"][code]
         l_s = existing.frames["low"][code]
@@ -378,7 +395,7 @@ def update_panel_incremental(
         a_s = existing.frames["amount"][code]
         rc_s = existing.frames["raw_close"][code]
         for idx_d, d_str in enumerate(old_dates):
-            if d_str >= recent_min_d and recent:
+            if d_str >= recent_min_d:
                 break
             cv = float(c_s.iloc[idx_d])
             if not np.isfinite(cv) or cv <= 0:
@@ -393,7 +410,7 @@ def update_panel_incremental(
                 "amount": float(a_s.iloc[idx_d]),
                 "raw_close": float(rc_s.iloc[idx_d]),
             })
-        merged = old_rows + [r for r in (recent or []) if r.get("date")]
+        merged = old_rows + [r for r in recent if r.get("date")]
         return merged[-bars:]
 
     records: Dict[str, List[Dict[str, Any]]] = {}
@@ -415,7 +432,7 @@ def update_panel_incremental(
         "adjustment": "hfq (后复权: 腾讯不复权价 × 新浪累计因子)",
         "universe_rule": "hs_a sorted by current amount desc, ex ST/退/BSE",
         "update_mode": "incremental",
-        "prev_last_date": cutoff_new,
+        "prev_last_date": last_d,
     }
     return Panel.from_records(records, meta)
 
@@ -870,9 +887,21 @@ class FactorEngine:
             comp_pct = float(row["composite_pct"])
             in_universe = True
         else:
-            raw = self._raw_from_df(df_daily) if df_daily is not None else None
+            # 池外标的：若外部传入的 df_daily 非后复权口径，优先通过 fetch_stock_rows 拉取与池内完全一致的
+            # 后复权 (hfq) 且截断至 self._asof 收盘日的完整序列，彻底消除 qfq/hfq 与盘中半根K线截面错位
+            use_df = df_daily
+            is_hfq = bool(df_daily is not None and str(df_daily.attrs.get("adjustment", "")).startswith("hfq"))
+            if not is_hfq and self.fetcher is not None:
+                try:
+                    hfq_rows = fetch_stock_rows(self.fetcher, code, bars=330, cutoff_date=self._asof)
+                    if hfq_rows and len(hfq_rows) >= 253:
+                        use_df = pd.DataFrame(hfq_rows)
+                        use_df.attrs["adjustment"] = "hfq"
+                except Exception as e:
+                    logger.debug(f"factor out-of-universe hfq fetch fallback {code}: {e}")
+            raw = self._raw_from_df(use_df, cutoff_date=self._asof) if use_df is not None else None
             if raw is None:
-                return {"available": False, "reason": "not in universe and no kline supplied",
+                return {"available": False, "reason": "not in universe and no valid non-suspended kline supplied",
                         "model_version": MODEL_VERSION}
             ranks = {}
             for k in FACTOR_NAMES:
@@ -903,12 +932,27 @@ class FactorEngine:
                                "样本外 Rank-IC 量级 0.0x, 只能作为横截面筛选的弱证据, 不是方向判断"),
         }
 
-    def _raw_from_df(self, df: pd.DataFrame) -> Optional[Dict[str, float]]:
-        if df is None or df.empty or len(df) < 253:
+    def _raw_from_df(self, df: pd.DataFrame, cutoff_date: Optional[str] = None) -> Optional[Dict[str, float]]:
+        if df is None or df.empty:
             return None
-        rows = df[["date", "open", "close", "high", "low", "volume"]].copy()
-        rows["amount"] = rows["volume"] * (rows["open"] + rows["close"]) / 2.0
-        rows["raw_close"] = rows["close"]
+        work = df.copy()
+        work["date"] = work["date"].astype(str).str[:10]
+        if cutoff_date:
+            work = work[work["date"] <= str(cutoff_date)[:10]].reset_index(drop=True)
+        if len(work) < 253:
+            return None
+        # 停牌零量防御：最新交易日无成交量则不输出横截面因子分
+        last_vol = pd.to_numeric(work["volume"].iloc[-1], errors="coerce")
+        if not np.isfinite(last_vol) or float(last_vol) <= 0:
+            return None
+        rows = work[["date", "open", "close", "high", "low", "volume"]].copy()
+        if "amount" in work.columns and pd.to_numeric(work["amount"], errors="coerce").gt(0).any():
+            rows["amount"] = pd.to_numeric(work["amount"], errors="coerce").fillna(
+                rows["volume"] * (rows["open"] + rows["close"]) / 2.0
+            )
+        else:
+            rows["amount"] = rows["volume"] * (rows["open"] + rows["close"]) / 2.0
+        rows["raw_close"] = work["raw_close"] if "raw_close" in work.columns else rows["close"]
         mini = Panel.from_records({"_x": rows.to_dict("records")})
         raw = compute_factors(mini)
         return {k: float(raw[k]["_x"].iloc[-1]) for k in FACTOR_NAMES}

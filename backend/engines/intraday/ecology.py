@@ -80,32 +80,38 @@ def parse_zdfenbu(fenbu_list: List[Dict[str, Any]]) -> Dict[str, Any]:
 
 
 def summarize_limit_pools(
-    zt_tc: int,
+    zt_tc: Optional[int],
     zt_pool: List[Dict[str, Any]],
-    zb_tc: int,
+    zb_tc: Optional[int],
     zb_pool: List[Dict[str, Any]],
-    dt_tc: int,
+    dt_tc: Optional[int],
     dt_pool: List[Dict[str, Any]],
-    yzt_tc: int,
+    yzt_tc: Optional[int],
     yzt_pool: List[Dict[str, Any]],
-    qs_tc: int = 0,
+    qs_tc: Optional[int] = 0,
     qs_pool: Optional[List[Dict[str, Any]]] = None,
     detail: bool = True,
 ) -> Dict[str, Any]:
-    """汇总单日涨跌停/炸板/昨涨停/强势股池统计"""
+    """汇总单日涨跌停/炸板/昨涨停/强势股池统计（区分单池接口失败 None 与真实 0 家）"""
     zt_pool = zt_pool or []
     zb_pool = zb_pool or []
     dt_pool = dt_pool or []
     yzt_pool = yzt_pool or []
     qs_pool = qs_pool or []
 
-    zt_n = int(zt_tc or len(zt_pool))
-    zb_n = int(zb_tc or len(zb_pool))
-    dt_n = int(dt_tc or len(dt_pool))
-    y_n = int(yzt_tc or len(yzt_pool))
-    qs_n = int(qs_tc or len(qs_pool))
+    zt_ok = zt_tc is not None or bool(zt_pool)
+    zb_ok = zb_tc is not None or bool(zb_pool)
+    dt_ok = dt_tc is not None or bool(dt_pool)
+    y_ok = yzt_tc is not None or bool(yzt_pool)
+    qs_ok = qs_tc is not None or bool(qs_pool)
 
-    if not (zt_n or zb_n or dt_n or y_n):
+    zt_n: Optional[int] = int(zt_tc or len(zt_pool)) if zt_ok else None
+    zb_n: Optional[int] = int(zb_tc or len(zb_pool)) if zb_ok else None
+    dt_n: Optional[int] = int(dt_tc or len(dt_pool)) if dt_ok else None
+    y_n: Optional[int] = int(yzt_tc or len(yzt_pool)) if y_ok else None
+    qs_n: Optional[int] = int(qs_tc or len(qs_pool)) if qs_ok else None
+
+    if not any(v for v in (zt_n, zb_n, dt_n, y_n)):
         return {"available": False}
 
     ladder: Dict[int, List[Dict[str, Any]]] = {}
@@ -154,25 +160,37 @@ def summarize_limit_pools(
     big_loss_cnt = sum(1 for v in yz_all if v <= -5.0)
     nuke_cnt = sum(1 for v in yz_all if v <= -7.0)
 
-    seal_rate = _r(zt_n / (zt_n + zb_n) * 100, 1) if (zt_n + zb_n) > 0 else None
-    promotion_rate = _r(cont / y_n * 100, 2) if y_n > 0 else None
+    seal_rate = (
+        _r(zt_n / (zt_n + zb_n) * 100, 1)
+        if (zt_n is not None and zb_n is not None and (zt_n + zb_n) > 0)
+        else None
+    )
+    promotion_rate = (
+        _r(cont / y_n * 100, 2)
+        if (zt_n is not None and y_n is not None and y_n > 0)
+        else None
+    )
     new_high_cnt = sum(1 for s in qs_pool if int(s.get("nh") or 0) == 1)
 
     ind_counts = Counter(s.get("hybk") for s in zt_pool if s.get("hybk"))
     industries = [{"name": n, "count": c} for n, c in ind_counts.most_common(12)]
-    top3_share = _r(sum(c for _, c in ind_counts.most_common(3)) / max(zt_n, 1) * 100, 1) if zt_n > 0 else None
+    top3_share = (
+        _r(sum(c for _, c in ind_counts.most_common(3)) / max(zt_n, 1) * 100, 1)
+        if (zt_n is not None and zt_n > 0)
+        else None
+    )
 
     out: Dict[str, Any] = {
         "available": True,
         "limit_up": zt_n,
-        "limit_up_20cm": zt_20cm,
+        "limit_up_20cm": zt_20cm if zt_n is not None else None,
         "limit_down": dt_n,
         "broken": zb_n,
         "seal_rate": seal_rate,
-        "max_board": max_board,
+        "max_board": max_board if zt_n is not None else None,
         "max_board_stocks": [{"code": x["code"], "name": x["name"], "industry": x["industry"]} for x in max_board_stocks],
-        "continuous": cont,
-        "first_board": len(ladder.get(1, [])),
+        "continuous": cont if zt_n is not None else None,
+        "first_board": len(ladder.get(1, [])) if zt_n is not None else None,
         "prev_limit_up": y_n,
         "promotion_rate": promotion_rate,
         "prev_zt_avg_pct": _r(statistics.mean(yz_all), 2) if yz_all else None,
@@ -180,16 +198,16 @@ def summarize_limit_pools(
         "prev_zt_up_ratio": _r(sum(1 for v in yz_all if v > 0) / len(yz_all) * 100, 1) if yz_all else None,
         "prev_lianban_avg_pct": _r(statistics.mean(yz_lb), 2) if yz_lb else None,
         "prev_first_board_avg_pct": _r(statistics.mean(yz_first), 2) if yz_first else None,
-        "big_loss_count": big_loss_cnt,
+        "big_loss_count": big_loss_cnt if y_n is not None else None,
         "big_loss_rate": _r(big_loss_cnt / len(yz_all) * 100, 1) if yz_all else None,
-        "nuke_count": nuke_cnt,
-        "early_seal": sum(1 for s in zt_pool if 0 < int(s.get("fbt") or 0) <= 100000),
-        "auction_seal": sum(1 for s in zt_pool if 0 < int(s.get("fbt") or 0) <= 92500),
-        "seal_fund_yi": _r(sum((_f(s.get("fund")) or 0) for s in zt_pool) / 1e8, 2),
-        "dt_fund_yi": _r(sum(abs(_f(s.get("fund")) or 0) for s in dt_pool) / 1e8, 2),
-        "zt_dt_ratio": _r(zt_n / max(dt_n, 1), 2),
+        "nuke_count": nuke_cnt if y_n is not None else None,
+        "early_seal": sum(1 for s in zt_pool if 0 < int(s.get("fbt") or 0) <= 100000) if zt_n is not None else None,
+        "auction_seal": sum(1 for s in zt_pool if 0 < int(s.get("fbt") or 0) <= 92500) if zt_n is not None else None,
+        "seal_fund_yi": _r(sum((_f(s.get("fund")) or 0) for s in zt_pool) / 1e8, 2) if zt_n is not None else None,
+        "dt_fund_yi": _r(sum(abs(_f(s.get("fund")) or 0) for s in dt_pool) / 1e8, 2) if dt_n is not None else None,
+        "zt_dt_ratio": _r(zt_n / max(dt_n, 1), 2) if (zt_n is not None and dt_n is not None) else None,
         "strong_count": qs_n,
-        "new_high_count": new_high_cnt,
+        "new_high_count": new_high_cnt if qs_n is not None else None,
         "top3_theme_share_pct": top3_share,
         "industries": industries,
     }

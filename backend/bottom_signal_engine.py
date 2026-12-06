@@ -103,9 +103,14 @@ def _is_policy_anchor_news(item: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     """判断一条新闻是否属于中国资本市场/宏观重磅政策托底信号。"""
     if not isinstance(item, dict):
         return None
-    region = str(item.get("region") or "").lower()
-    if region == "foreign":
-        return None
+    regions = item.get("regions")
+    if isinstance(regions, (list, tuple)) and regions:
+        if "cn" not in [str(r).lower() for r in regions] and "china" not in [str(r).lower() for r in regions]:
+            return None
+    else:
+        region = str(item.get("region") or "").lower()
+        if region == "foreign":
+            return None
     title = str(item.get("title") or "").strip()
     summary = str(item.get("summary") or "").strip()
     text = f"{title} {summary[:120]}"
@@ -113,10 +118,14 @@ def _is_policy_anchor_news(item: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         return None
     if _POLICY_NEGATIVE_RE.search(title):
         return None
-    interp = item.get("interp") if isinstance(item.get("interp"), dict) else {}
+    # 兼容 NewsEngine 真实字段 interpretation 与历史测试字段 interp
+    interp = item.get("interpretation") if isinstance(item.get("interpretation"), dict) else (
+        item.get("interp") if isinstance(item.get("interp"), dict) else {}
+    )
     imp = int(interp.get("importance") or item.get("importance") or 0)
     a_dir = str(interp.get("a_share_dir") or "")
-    if a_dir in ("偏空", "利空"):
+    stance = str(interp.get("stance") or "").lower()
+    if a_dir in ("偏空", "利空") or stance in ("risk_off", "bearish", "hawkish"):
         return None
     if imp < 45 and not re.search(r"(政治局|国常会|汇金|降准|降息|平准|互换便利|再贷款|国九条)", title):
         return None
@@ -215,12 +224,22 @@ def _compute_single_day_features(
     prev5_v = float(np.mean(v_arr[-6:-1])) if len(v_arr) >= 6 else float(np.mean(v_arr[:-1] if len(v_arr) > 1 else v_arr))
     vol_ratio_day = float(v_arr[-1] / prev5_v) if prev5_v > 0 else 1.0
 
-    # Wilder RSI14 & MACD DIF (仅近120根做因果计算以保性能)
+    # Wilder RSI14 (直接按标准 ewm(alpha=1/14) 因果计算，不依赖不存在的 rsi_14 列) & MACD DIF
     tail_df = sub_sh.iloc[-120:].copy()
     ind_sh = IndicatorEngine.calculate_all_indicators(tail_df)
     df_ind = ind_sh.get("df", tail_df)
-    rsi14 = float(df_ind["rsi_14"].iloc[-1]) if "rsi_14" in df_ind.columns and pd.notna(df_ind["rsi_14"].iloc[-1]) else 50.0
-    rsi14_prev = float(df_ind["rsi_14"].iloc[-2]) if len(df_ind) >= 2 and "rsi_14" in df_ind.columns and pd.notna(df_ind["rsi_14"].iloc[-2]) else rsi14
+    c_ser = pd.Series(tail_df["close"].astype(float).values)
+    delta_c = c_ser.diff()
+    gain_c = delta_c.clip(lower=0.0)
+    loss_c = (-delta_c).clip(lower=0.0)
+    avg_g14 = gain_c.ewm(alpha=1.0 / 14.0, adjust=False, min_periods=14).mean()
+    avg_l14 = loss_c.ewm(alpha=1.0 / 14.0, adjust=False, min_periods=14).mean()
+    rs14 = avg_g14 / avg_l14.replace(0.0, np.nan)
+    rsi14_ser = 100.0 - (100.0 / (1.0 + rs14))
+    rsi14_ser = rsi14_ser.where(~((avg_g14 == 0.0) & (avg_l14 == 0.0)), 50.0)
+    rsi14_ser = rsi14_ser.where(~((avg_l14 == 0.0) & (avg_g14 > 0.0)), 100.0)
+    rsi14 = float(rsi14_ser.iloc[-1]) if pd.notna(rsi14_ser.iloc[-1]) else 50.0
+    rsi14_prev = float(rsi14_ser.iloc[-2]) if len(rsi14_ser) >= 2 and pd.notna(rsi14_ser.iloc[-2]) else rsi14
     dif_series = df_ind["macd_dif"].astype(float).values if "macd_dif" in df_ind.columns else np.zeros(len(df_ind))
     dif_now = float(dif_series[-1]) if len(dif_series) else 0.0
 
@@ -273,10 +292,17 @@ def _compute_single_day_features(
     # ------------------------------------------------------------------
     # 6 大「T-1 市场底前夜 · 左侧蛛丝马迹」判定
     # ------------------------------------------------------------------
-    # 1) 极致地量窒息
+    # 1) 极致地量窒息 (严格防御跨源 amount 250 倍量纲差：估算源或量级突变时统一用同单位 volume 口径)
     amt_window = amt_arr[max(0, len(amt_arr) - 60):]
     amt_peak60 = float(np.max(amt_window)) if len(amt_window) else 0.0
-    amt_ratio_peak = (float(amt_arr[-1]) / amt_peak60) if amt_peak60 > 0 else 1.0
+    amt_med_hist = float(np.median(amt_window[:-1])) if len(amt_window) >= 5 else amt_peak60
+    amt_scale_mismatch = bool(sub_sh.attrs.get("amount_is_estimated")) or (
+        amt_med_hist > 0 and amt_arr[-1] > 0 and (amt_med_hist / amt_arr[-1] > 20.0 or amt_arr[-1] / amt_med_hist > 20.0)
+    )
+    vol_window60 = v_arr[max(0, len(v_arr) - 60):]
+    vol_peak60 = float(np.max(vol_window60)) if len(vol_window60) else 0.0
+    vol_ratio_peak = (float(v_arr[-1]) / vol_peak60) if vol_peak60 > 0 else 1.0
+    amt_ratio_peak = vol_ratio_peak if amt_scale_mismatch else ((float(amt_arr[-1]) / amt_peak60) if amt_peak60 > 0 else 1.0)
     vol3_ma60_ratio = (float(np.mean(v_arr[-3:])) / ma60_v) if ma60_v > 0 else 1.0
     hit_dryup = in_bottom_zone and (amt_ratio_peak <= 0.45 or vol3_ma60_ratio <= 0.72)
 
@@ -345,7 +371,9 @@ def _compute_single_day_features(
             rzye_last, zdf5_last = margin_map[d_last]
             rzye_prev, zdf5_prev = margin_map[d_prev]
             decel = zdf5_last - zdf5_prev
-            margin_status = "hit" if (in_bottom_zone and zdf5_last <= 0.5 and decel >= -0.05) else "miss"
+            # 仅在去杠杆明确减速（流出收窄 decel > +0.05%）或温和回升转正时判定企稳，避免加速流出/缺报0.0误触发
+            margin_ok = (zdf5_last < 0.0 and decel > 0.05) or (0.0 <= zdf5_last <= 1.0 and decel >= 0.0 and (abs(zdf5_last) > 1e-6 or abs(zdf5_prev) > 1e-6))
+            margin_status = "hit" if (in_bottom_zone and margin_ok) else "miss"
             hit_margin = (margin_status == "hit")
             margin_detail = f"T-1({d_last}) 5日融资变动 {zdf5_last:+.2f}% (较前日 {decel:+.2f}%)"
 
@@ -510,24 +538,29 @@ def _compute_single_day_features(
     # 四阶段状态机合成 (允许低位大阳当日直接触发越级点火!)
     # ------------------------------------------------------------------
     has_recent_low_context = in_bottom_zone or (dd60_pct <= -4.5 and has_policy_anchor)
-    # 判断是否刚发生"大阳后第1~2天缩量回踩承接" (点火延续窗口)
+    # 判断是否刚发生"真阳线大阳后第1~2天缩量回踩承接" (点火延续窗口，严禁把高开长阴当点火阳线)
     prev_was_ignition = False
     if len(c_arr) >= 3 and in_bottom_zone:
         for back in (1, 2):
             if len(c_arr) - 1 - back >= 1:
-                b_ret = (c_arr[-1 - back] / c_arr[-2 - back] - 1.0) * 100.0
+                b_open = float(o_arr[-1 - back])
+                b_close = float(c_arr[-1 - back])
+                b_ret = (b_close / float(c_arr[-2 - back]) - 1.0) * 100.0
                 b_prev_v = float(np.mean(v_arr[max(0, len(v_arr) - 6 - back):len(v_arr) - 1 - back]))
                 b_vr = v_arr[-1 - back] / b_prev_v if b_prev_v > 0 else 1.0
-                if b_ret >= 1.5 and b_vr >= 1.35:
-                    half_lvl = (o_arr[-1 - back] + c_arr[-1 - back]) * 0.5
+                # 必须为真阳线 (收盘显著高于开盘) 且放量大涨
+                is_true_yang = b_close > b_open and ((b_close - b_open) / max(b_open, 1e-6) >= 0.008)
+                if is_true_yang and b_ret >= 1.5 and b_vr >= 1.35:
+                    half_lvl = (b_open + b_close) * 0.5
                     if close_now >= half_lvl:
                         prev_was_ignition = True
                         break
 
-    if has_recent_low_context and hit_landmark_yang and (hit_vol_surge or hit_breadth or hit_leader or ignition_hit_count >= 3):
+    not_big_bear_today = (ret_now > -1.2) and not (close_now < open_now and (open_now - close_now) / max(open_now, 1e-6) >= 0.015 and vol_ratio_day >= 1.2)
+    if has_recent_low_context and hit_landmark_yang and (hit_vol_surge or hit_breadth or hit_leader):
         stage = "IGNITION_CONFIRM"
         stage_reason = f"低位区间突发标志性点火（点火信号命中 {ignition_hit_count}/5 项），无需等周线金叉，当日右侧执行建仓/加仓。"
-    elif prev_was_ignition and ret_now > -1.2:
+    elif prev_was_ignition and not_big_bear_today:
         stage = "IGNITION_CONFIRM"
         stage_reason = "前1~2日标志性点火阳线后回踩未破阳线半分位，处于点火后低吸加仓窗口。"
     elif in_bottom_zone and left_hit_count >= 3 and ret_now > -1.8:
@@ -630,14 +663,19 @@ def run_point_in_time_backtest(
 
     for i in range(65, max_mature + 1):
         w60_hi = float(np.max(highs[max(0, i - 59):i + 1]))
+        w120_hi = float(np.max(highs[max(0, i - 119):i + 1]))
         dd60 = (closes[i] / w60_hi - 1.0) * 100.0 if w60_hi > 0 else 0.0
-        # 只在60日回撤>=5%的区域评估底部特征
-        if dd60 > -5.0:
+        dd120 = (closes[i] / w120_hi - 1.0) * 100.0 if w120_hi > 0 else 0.0
+        recent15_l = float(np.min(lows[max(0, i - 14):i + 1]))
+        max_dd15 = (recent15_l / w60_hi - 1.0) * 100.0 if w60_hi > 0 else 0.0
+        w250 = closes[max(0, i - 249):i + 1]
+        pos_250 = float(np.sum(w250 <= closes[i]) / len(w250) * 100.0) if len(w250) >= 20 else 50.0
+        # 与 _compute_single_day_features 的低位环境 4 个或条件严格对齐，严禁漏掉底部大阳点火与慢熊底
+        if not (dd60 <= -4.5 or dd120 <= -9.0 or pos_250 <= 38.0 or max_dd15 <= -6.5):
             continue
         prev_v = float(np.mean(vols[max(0, i - 5):i]))
         vr = vols[i] / prev_v if prev_v > 0 else 1.0
         ret = (closes[i] / closes[i - 1] - 1.0) * 100.0 if closes[i - 1] > 0 else 0.0
-        # 粗筛：要么缩量可能命中前夜，要么放量阳线可能命中点火
         if vr < 1.25 and ret < -1.8:
             continue
 
@@ -744,6 +782,7 @@ class BottomSignalEngine:
         global_style_engine=None,
         market_report=None,
         data_fetcher=None,
+        resonance_engine=None,
         anchor_path: str = POLICY_ANCHOR_PATH,
     ) -> None:
         self.index_engine = index_engine
@@ -754,10 +793,11 @@ class BottomSignalEngine:
         self.global_style_engine = global_style_engine
         self.market_report = market_report
         self.data_fetcher = data_fetcher
+        self.resonance_engine = resonance_engine
         self.anchor_path = anchor_path
         self._lock = threading.RLock()
         self._cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
-        self._bt_cache: Optional[Tuple[float, Dict[str, Any]]] = None
+        self._bt_cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
 
     # ------------------------------------------------------------------
     # 持久化政策底记忆锚
@@ -789,8 +829,13 @@ class BottomSignalEngine:
             added = 0
             if self.news_engine is not None:
                 try:
-                    snap = self.news_engine.get_snapshot()
-                    items = snap.get("items") or []
+                    items: List[Dict[str, Any]] = []
+                    if hasattr(self.news_engine, "list_news"):
+                        resp = self.news_engine.list_news(limit=200) or {}
+                        items = resp.get("data") or resp.get("items") or []
+                    elif hasattr(self.news_engine, "get_snapshot"):
+                        snap = self.news_engine.get_snapshot() or {}
+                        items = snap.get("items") or snap.get("data") or []
                     for it in items:
                         parsed = _is_policy_anchor_news(it)
                         if not parsed:
@@ -801,7 +846,7 @@ class BottomSignalEngine:
                             existing.append(parsed)
                             added += 1
                 except Exception as e:
-                    logger.debug(f"Sync policy anchors from news failed: {e}")
+                    logger.warning(f"Sync policy anchors from news failed: {e}")
 
             cutoff = (now_cn() - timedelta(days=120)).strftime("%Y-%m-%d")
             kept = [a for a in existing if str(a.get("date") or "") >= cutoff]
@@ -828,43 +873,52 @@ class BottomSignalEngine:
                 df = pd.DataFrame()
         if df is None or df.empty:
             return pd.DataFrame()
+        df_attrs = dict(df.attrs)
         df = df.copy()
         df["date"] = df["date"].astype(str).str[:10]
         df = df.sort_values("date").drop_duplicates("date", keep="last").reset_index(drop=True)
-        # 实时模式合并最新快照 (确保盘中突发大阳当天即可捕获!)
+        df.attrs.update(df_attrs)
+        # 实时模式合并最新快照 (确保盘中突发大阳当天即可捕获，且防止跨源 amount 量纲混算)
         if not asof and self.index_engine is not None:
             try:
                 rt = self.index_engine.fetch_index_realtime(symbol)
                 if rt and _sf(rt.get("close")) and float(rt["close"]) > 0:
                     rt_d = str(rt.get("date") or "")[:10]
                     last_d = str(df["date"].iloc[-1])[:10]
-                    if rt_d and rt_d > last_d and float(rt.get("volume") or 0) > 0:
+                    is_est = bool(df.attrs.get("amount_is_estimated"))
+                    rt_open = float(rt.get("open") or rt["close"])
+                    rt_close = float(rt["close"])
+                    rt_vol = float(rt.get("volume") or 0)
+                    rt_amt = (rt_vol * ((rt_open + rt_close) * 0.5)) if is_est else float(rt.get("amount") or 0)
+                    if rt_d and rt_d > last_d and rt_vol > 0:
                         row = {
                             "date": rt_d,
-                            "open": float(rt.get("open") or rt["close"]),
-                            "close": float(rt["close"]),
-                            "high": float(rt.get("high") or rt["close"]),
-                            "low": float(rt.get("low") or rt["close"]),
-                            "volume": float(rt.get("volume") or 0),
-                            "amount": float(rt.get("amount") or 0),
+                            "open": rt_open,
+                            "close": rt_close,
+                            "high": float(rt.get("high") or rt_close),
+                            "low": float(rt.get("low") or rt_close),
+                            "volume": rt_vol,
+                            "amount": rt_amt,
                         }
                         df = pd.concat([df, pd.DataFrame([row])], ignore_index=True)
+                        df.attrs.update(df_attrs)
                     elif rt_d and rt_d == last_d:
                         i = df.index[-1]
-                        df.loc[i, "close"] = float(rt["close"])
+                        df.loc[i, "close"] = rt_close
                         if _sf(rt.get("high")) and float(rt["high"]) > 0:
                             df.loc[i, "high"] = max(float(df.loc[i, "high"]), float(rt["high"]))
                         if _sf(rt.get("low")) and float(rt["low"]) > 0:
                             df.loc[i, "low"] = min(float(df.loc[i, "low"]), float(rt["low"]))
-                        if _sf(rt.get("volume")) and float(rt["volume"]) > 0:
-                            df.loc[i, "volume"] = float(rt["volume"])
-                        if _sf(rt.get("amount")) and float(rt["amount"]) > 0:
-                            df.loc[i, "amount"] = float(rt["amount"])
+                        if rt_vol > 0:
+                            df.loc[i, "volume"] = rt_vol
+                        if rt_amt > 0:
+                            df.loc[i, "amount"] = rt_amt
             except Exception as e:
-                logger.debug(f"Bottom signal merge realtime {symbol} failed: {e}")
+                logger.warning(f"Bottom signal merge realtime {symbol} failed: {e}")
 
         if asof:
             df = df[df["date"] <= asof].reset_index(drop=True)
+            df.attrs.update(df_attrs)
         return df
 
     def _fetch_broker_df(self, asof: Optional[str]) -> Optional[pd.DataFrame]:
@@ -890,43 +944,64 @@ class BottomSignalEngine:
             return out
         try:
             df_m = self.ice_engine.fetch_margin_history(2500)
-            if df_m is not None and not df_m.empty:
-                for _, row in df_m.iterrows():
-                    d = str(row.get("date") or "")[:10]
-                    rz = _sf(row.get("rzye"))
-                    z5 = _sf(row.get("rzye_5d_pct"))
+            if df_m is not None and not df_m.empty and "rzye" in df_m.columns:
+                df_clean = df_m.copy()
+                df_clean["date"] = df_clean["date"].astype(str).str[:10]
+                df_clean["rzye"] = pd.to_numeric(df_clean["rzye"], errors="coerce")
+                df_clean = df_clean[df_clean["rzye"] > 0].sort_values("date").drop_duplicates("date", keep="last").reset_index(drop=True)
+                # 由真实 rzye 余额自算 5 日变化率，避免接口缺失 ZDF5D 静默填 0.0 造成假企稳
+                df_clean["calc_zdf5"] = df_clean["rzye"].pct_change(5) * 100.0
+                for _, row in df_clean.iterrows():
+                    d = str(row["date"])[:10]
+                    rz = _sf(row["rzye"])
+                    z5 = _sf(row["calc_zdf5"])
                     if d and rz is not None and z5 is not None:
                         out[d] = (rz, z5)
         except Exception as e:
-            logger.debug(f"Bottom signal margin load failed: {e}")
+            logger.warning(f"Bottom signal margin load failed: {e}")
         return out
 
     def _collect_extra_live(self, asof: Optional[str]) -> Dict[str, Any]:
         extra: Dict[str, Any] = {}
         if not asof:
-            # 1) 外围/港股暖风
+            # 1) 外围/港股暖风 (对齐 GlobalStyleEngine 真实字段 global_indices)
             if self.global_style_engine is not None:
                 try:
                     gs = self.global_style_engine.get_snapshot() or {}
-                    outer = gs.get("outer") or []
-                    warm = sum(1 for item in outer if (_sf(item.get("change_pct")) or 0.0) > 0.15)
-                    desc = " · ".join(
-                        f"{x.get('name', '')} {(_sf(x.get('change_pct')) or 0.0):+.2f}%"
-                        for x in outer[:3]
-                    )
-                    extra["cross_market"] = {"warm_count": warm, "summary": desc or "外围行情已同步"}
-                except Exception:
-                    pass
-            # 2) 去U型分时量比
+                    outer = gs.get("global_indices") or gs.get("outer") or []
+                    if outer:
+                        warm = sum(1 for item in outer if (_sf(item.get("change_pct")) or 0.0) > 0.15)
+                        desc = " · ".join(
+                            f"{x.get('name', '')} {(_sf(x.get('change_pct')) or 0.0):+.2f}%"
+                            for x in outer[:3]
+                        )
+                        extra["cross_market"] = {"warm_count": warm, "summary": desc}
+                except Exception as e:
+                    logger.warning(f"Bottom signal global style failed: {e}")
+            # 2) 去U型分时量比 (对齐 VolumePulseEngine.build() 的 dict 结构 indices[sym].summary)
             if self.volume_pulse_engine is not None:
                 try:
                     vp = self.volume_pulse_engine.build() or {}
-                    items = vp.get("indices") or []
-                    vrs = [_sf(x.get("overall_vol_ratio")) for x in items if _sf(x.get("overall_vol_ratio")) is not None]
+                    raw_indices = vp.get("indices")
+                    items = list(raw_indices.values()) if isinstance(raw_indices, dict) else (raw_indices or [])
+                    vrs = []
+                    for x in items:
+                        if not isinstance(x, dict):
+                            continue
+                        summ = x.get("summary") if isinstance(x.get("summary"), dict) else {}
+                        vr = _sf(summ.get("up_avg_ratio"))
+                        if vr is None:
+                            vr = _sf(x.get("overall_vol_ratio"))
+                        if vr is None:
+                            bar_vrs = [_sf(b.get("vol_ratio")) for b in (x.get("bars") or []) if isinstance(b, dict) and _sf(b.get("vol_ratio")) is not None]
+                            if bar_vrs:
+                                vr = float(np.mean(bar_vrs))
+                        if vr is not None:
+                            vrs.append(vr)
                     if vrs:
                         extra["pulse_avg_vol_ratio"] = round(float(np.mean(vrs)), 2)
-                except Exception:
-                    pass
+                except Exception as e:
+                    logger.warning(f"Bottom signal volume pulse failed: {e}")
             # 3) 全A涨跌宽度
             if self.ice_engine is not None:
                 try:
@@ -939,26 +1014,38 @@ class BottomSignalEngine:
                         extra["up_ratio_pct"] = round(up / tot * 100.0, 1)
                         extra["limit_down"] = sent.get("limit_down")
                         extra["breadth_source"] = "全A实时涨跌家数"
-                except Exception:
-                    pass
-            # 4) 六指数小周期共振
-            if hasattr(self, "_res_phase_hint"):
-                pass
+                except Exception as e:
+                    logger.warning(f"Bottom signal live sentiment failed: {e}")
+            # 4) 六指数小周期共振 (对齐 ResonanceEngine.build()["summary"]["phase"])
+            if self.resonance_engine is not None:
+                try:
+                    rd = self.resonance_engine.build() or {}
+                    extra["resonance_phase"] = (rd.get("summary") or {}).get("phase") or rd.get("phase")
+                except Exception as e:
+                    logger.warning(f"Bottom signal resonance failed: {e}")
         else:
-            # 回放日若存在存档涨跌家数，读出来提升宽度精确度
+            # 回放日若存在存档涨跌家数，调用 market_report.breadth(asof) (兼容 load_snapshot)
             if self.market_report is not None:
                 try:
-                    snap = self.market_report.load_snapshot(asof)
-                    if snap and _sf(snap.get("up_count")) is not None:
-                        up = float(snap["up_count"])
-                        dn = float(snap.get("down_count") or 0)
-                        fl = float(snap.get("flat_count") or 0)
-                        tot = up + dn + fl
-                        if tot > 100:
-                            extra["up_ratio_pct"] = round(up / tot * 100.0, 1)
+                    snap = None
+                    if hasattr(self.market_report, "breadth"):
+                        snap = self.market_report.breadth(asof)
+                    elif hasattr(self.market_report, "load_snapshot"):
+                        snap = self.market_report.load_snapshot(asof)
+                    if isinstance(snap, dict):
+                        up_ratio = _sf(snap.get("up_ratio"))
+                        if up_ratio is not None:
+                            extra["up_ratio_pct"] = round(up_ratio, 1)
                             extra["breadth_source"] = f"盘后存档({asof})"
-                except Exception:
-                    pass
+                        else:
+                            up = _sf(snap.get("up") if snap.get("up") is not None else snap.get("up_count"))
+                            dn = _sf(snap.get("down") if snap.get("down") is not None else snap.get("down_count")) or 0.0
+                            fl = _sf(snap.get("flat") if snap.get("flat") is not None else snap.get("flat_count")) or 0.0
+                            if up is not None and (up + dn + fl) > 100:
+                                extra["up_ratio_pct"] = round(up / (up + dn + fl) * 100.0, 1)
+                                extra["breadth_source"] = f"盘后存档({asof})"
+                except Exception as e:
+                    logger.warning(f"Bottom signal archive breadth failed: {e}")
         return extra
 
     @staticmethod
@@ -1040,34 +1127,35 @@ class BottomSignalEngine:
             policy_anchors=policy_anchors,
         )
 
-        # 历史回测 (全局 30 分钟缓存一次, 忽略 asof 以全量历史样本呈现)
-        bt_res: Dict[str, Any]
+        # 历史回测严格遵守 Point-in-Time：回放模式下仅统计 <= asof 的历史样本，严禁剧透未来底部
+        bt_key = asof or "live"
+        bt_res: Optional[Dict[str, Any]] = None
         with self._lock:
-            if not force and self._bt_cache and (now_ts - self._bt_cache[0]) < self.BACKTEST_CACHE_TTL:
-                bt_res = self._bt_cache[1]
-            else:
-                bt_res = None
+            bt_ent = self._bt_cache.get(bt_key)
+            if not force and bt_ent and (now_ts - bt_ent[0]) < self.BACKTEST_CACHE_TTL:
+                bt_res = bt_ent[1]
         if bt_res is None:
-            df_sh_full = self._fetch_daily_df("sh000001", None)
-            df_cyb_full = self._fetch_daily_df("sz399006", None)
-            df_kc_full = self._fetch_daily_df("sh000688", None)
-            df_sz_full = self._fetch_daily_df("sz399001", None)
             bt_res = run_point_in_time_backtest(
-                df_sh_full,
-                df_cyb=df_cyb_full,
-                df_kc=df_kc_full,
-                df_sz=df_sz_full,
+                df_sh,
+                df_cyb=df_cyb,
+                df_kc=df_kc,
+                df_sz=df_sz,
                 margin_map=margin_map,
             )
             with self._lock:
-                self._bt_cache = (time.time(), bt_res)
+                self._bt_cache[bt_key] = (time.time(), bt_res)
+
+        visible_anchors = (
+            [a for a in policy_anchors if str(a.get("date") or "")[:10] <= asof]
+            if asof else policy_anchors
+        )
 
         result = {
             "available": True,
             "is_replay": bool(asof),
             "generated_at": now_cn().strftime("%Y-%m-%d %H:%M:%S"),
             **eval_res,
-            "policy_anchors_history": policy_anchors[:10],
+            "policy_anchors_history": visible_anchors[:10],
             "ladder_plan": self._build_ladder_plan(eval_res["stage"]),
             "backtest": bt_res,
             "disclaimer": (

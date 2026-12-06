@@ -27,19 +27,40 @@ export function calcEMA(data, period) {
 }
 
 export function calcRSI(closes, period) {
+    // 标准 Wilder 递推平滑 (alpha = 1 / period)，与后端 IndicatorEngine 及通达信/同花顺口径一致
     const result = [];
+    if (!Array.isArray(closes) || closes.length === 0) return result;
+    let avgGain = 0;
+    let avgLoss = 0;
     for (let i = 0; i < closes.length; i++) {
-        if (i < period) { result.push(50); continue; }
-        let gains = 0, losses = 0;
-        for (let j = i - period + 1; j <= i; j++) {
-            const diff = closes[j] - closes[j - 1];
-            if (diff > 0) gains += diff;
-            else losses -= diff;
+        if (i === 0) {
+            result.push(50);
+            continue;
         }
-        const avgGain = gains / period;
-        const avgLoss = losses / period;
-        const rs = avgLoss === 0 ? 100 : avgGain / avgLoss;
-        result.push(100 - 100 / (1 + rs));
+        const diff = closes[i] - closes[i - 1];
+        const gain = diff > 0 ? diff : 0;
+        const loss = diff < 0 ? -diff : 0;
+        if (i < period) {
+            avgGain += gain;
+            avgLoss += loss;
+            result.push(50);
+            continue;
+        }
+        if (i === period) {
+            avgGain = (avgGain + gain) / period;
+            avgLoss = (avgLoss + loss) / period;
+        } else {
+            avgGain = (avgGain * (period - 1) + gain) / period;
+            avgLoss = (avgLoss * (period - 1) + loss) / period;
+        }
+        if (avgGain === 0 && avgLoss === 0) {
+            result.push(50);
+        } else if (avgLoss === 0) {
+            result.push(100);
+        } else {
+            const rs = avgGain / avgLoss;
+            result.push(100 - 100 / (1 + rs));
+        }
     }
     return result;
 }

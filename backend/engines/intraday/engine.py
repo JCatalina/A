@@ -290,7 +290,7 @@ class IntradaySentimentEngine:
         }
 
     # ---------- 2. 涨停/炸板/跌停/昨涨停/强势股池 今日 vs 昨日 ----------
-    def _fetch_pool(self, kind: str, d: str, sort: str, is_hist: bool) -> Tuple[int, List[Dict[str, Any]]]:
+    def _fetch_pool(self, kind: str, d: str, sort: str, is_hist: bool) -> Tuple[Optional[int], List[Dict[str, Any]]]:
         ttl = 3600 if is_hist else 20
         def _load():
             js = self._get_json(
@@ -302,7 +302,7 @@ class IntradaySentimentEngine:
                 return None
             return (int(data.get("tc") or 0), data.get("pool") or [])
         res = self._cached(f"pool:{kind}:{d}", ttl, _load)
-        return res if res is not None else (0, [])
+        return res if res is not None else (None, [])
 
     def _normalize_report_ladder(self, raw_ladder: Any) -> List[Dict[str, Any]]:
         out: List[Dict[str, Any]] = []
@@ -1022,7 +1022,12 @@ class IntradaySentimentEngine:
             )
 
             score_today = compute_sentiment_score(lim_today, breadth, turnover, capital_flow, themes, is_prev=False)
-            score_prev = compute_sentiment_score(lim_prev, breadth, turnover, capital_flow, themes, is_prev=True)
+            # 昨日对照分优先读取昨日收盘完整归档的 6 维同口径得分，无归档再降级重算
+            prev_full_arc = self._disk_load(self._disk_path(f"full_{prev}.json")) if prev else None
+            if isinstance(prev_full_arc, dict) and (prev_full_arc.get("sentiment") or {}).get("available"):
+                score_prev = prev_full_arc["sentiment"]
+            else:
+                score_prev = compute_sentiment_score(lim_prev, breadth, turnover, capital_flow, themes, is_prev=True)
 
             timeline = self.load_timeline(today)
             prev_timeline = self.load_timeline(prev) if prev else []
@@ -1143,7 +1148,12 @@ class IntradaySentimentEngine:
             )
 
             score_today = compute_sentiment_score(lim_today, breadth, turnover, capital_flow, themes, is_prev=False)
-            score_prev = compute_sentiment_score(lim_prev, breadth, turnover, capital_flow, themes, is_prev=True)
+            # 昨日对照分优先读取昨日收盘完整归档的 6 维同口径得分，无归档再降级重算
+            prev_full_arc = self._disk_load(self._disk_path(f"full_{prev}.json")) if prev else None
+            if isinstance(prev_full_arc, dict) and (prev_full_arc.get("sentiment") or {}).get("available"):
+                score_prev = prev_full_arc["sentiment"]
+            else:
+                score_prev = compute_sentiment_score(lim_prev, breadth, turnover, capital_flow, themes, is_prev=True)
 
             timeline = self.load_timeline(target_date)
             prev_timeline = self.load_timeline(prev) if prev else []

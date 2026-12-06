@@ -30,6 +30,8 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import requests
 
+from core.cn_calendar import is_cn_trading_day, now_cn
+
 logger = logging.getLogger(__name__)
 
 REPORT_DIR = os.path.join(os.path.dirname(__file__), "cache", "reports")
@@ -341,22 +343,24 @@ class MarketReportEngine:
 
     # ---------- 交易日 ----------
     def resolve_dates(self, now: Optional[datetime] = None) -> Dict[str, Any]:
-        now = now or datetime.now()
+        now = now or now_cn().replace(tzinfo=None)
         dates = [r["date"] for r in self.index_kline("sh000001", 300)]
         today = now.strftime("%Y-%m-%d")
         if not dates:
             raise RuntimeError("无法获取交易日历 (上证日K为空)")
         after_close = now.time() >= CLOSE_READY
         if dates[-1] == today and not after_close:
-            base = dates[-2]
+            base = dates[-2] if len(dates) >= 2 else dates[-1]
         else:
             base = dates[-1]
-        is_weekday = now.weekday() < 5
-        if is_weekday and now.time() < dtime(9, 30) and today > base:
+        is_trading = is_cn_trading_day(now.date())
+        if is_trading and now.time() < dtime(9, 30) and today > base:
             focus, focus_word = today, "今日"
         else:
             d = now.date() + timedelta(days=1)
-            while d.weekday() >= 5:
+            for _ in range(30):
+                if is_cn_trading_day(d):
+                    break
                 d += timedelta(days=1)
             focus, focus_word = d.isoformat(), "下一交易日"
         prev = [x for x in dates if x < base]
@@ -364,7 +368,7 @@ class MarketReportEngine:
                 "today": today, "now": now.strftime("%Y-%m-%d %H:%M:%S"), "trading_dates": dates}
 
     def _is_final(self, d: str) -> bool:
-        now = datetime.now()
+        now = now_cn().replace(tzinfo=None)
         return d < now.strftime("%Y-%m-%d") or now.time() >= POOL_FINAL
 
     # ---------- 涨跌停池 ----------
@@ -411,8 +415,8 @@ class MarketReportEngine:
                 "prev_zt_avg_pct": _r(statistics.mean(yz)) if yz else None,
                 "prev_zt_up_ratio": _r(sum(1 for v in yz if v > 0) / len(yz) * 100, 1) if yz else None,
                 "prev_lianban_avg_pct": _r(statistics.mean(yz_lb)) if yz_lb else None,
-                "auction_seal": sum(1 for s in zt if int(s.get("fbt") or 0) <= 92500),
-                "early_seal": sum(1 for s in zt if int(s.get("fbt") or 0) <= 100000),
+                "auction_seal": sum(1 for s in zt if 0 < int(s.get("fbt") or 0) <= 92500),
+                "early_seal": sum(1 for s in zt if 0 < int(s.get("fbt") or 0) <= 100000),
                 "seal_fund_yi": _r(sum((_f(s.get("fund")) or 0) for s in zt) / 1e8),
             }
             if detail:
@@ -569,6 +573,8 @@ class MarketReportEngine:
                 r = by[d]
                 if r.get("sh") is not None or r.get("sz") is not None:
                     r["north"] = _r((r.get("sh") or 0) + (r.get("sz") or 0))
+                    if r.get("sh") is None or r.get("sz") is None:
+                        r["north_partial"] = True
                 if r.get("south_sh") is not None or r.get("south_sz") is not None:
                     r["south"] = _r((r.get("south_sh") or 0) + (r.get("south_sz") or 0))
                 if r.get("south_sh_net") is not None or r.get("south_sz_net") is not None:
@@ -652,7 +658,7 @@ class MarketReportEngine:
             return rows or None
         return self._cached("sina_industries_fallback", 300, _load) or []
 
-    def sw_industries(self, d: str, live_date: Optional[str]) -> List[Dict[str, Any]]:
+    def sw_industries(self, d: str, live_date: Optional[str], allow_live_fallback: bool = True) -> List[Dict[str, Any]]:
         boards = self.sw_boards()
         rows = []
         if boards:
@@ -682,7 +688,7 @@ class MarketReportEngine:
                     row.update({"up": b.get("live_up"), "down": b.get("live_down"),
                                 "leader": b.get("live_leader"), "leader_pct": b.get("live_leader_pct")})
                 rows.append(row)
-        if not rows:
+        if not rows and allow_live_fallback:
             rows = self._sina_industries_fallback()
         rows.sort(key=lambda r: -(r["pct"] or 0))
         for i, r in enumerate(sorted(rows, key=lambda r: -(r["pct5"] if r.get("pct5") is not None else (r["pct"] or -999)))):
@@ -743,14 +749,17 @@ class MarketReportEngine:
                 if pe and pe > 0 and len(td) == 8:
                     rows.append((f"{td[:4]}-{td[4:6]}-{td[6:]}", pe))
             if rows:
+                rows.sort(key=lambda r: r[0])
                 self._disk_save(name, {"stamp": stamp, "rows": rows})
             elif cached:
-                return [tuple(x) for x in cached["rows"]]
+                rows = [tuple(x) for x in cached["rows"]]
+                rows.sort(key=lambda r: r[0])
+                return rows
             return rows
 
         def _one(item):
             code, name = item
-            rows = [r for r in _series(code) if r[0] <= d]
+            rows = sorted([r for r in _series(code) if r[0] <= d], key=lambda r: r[0])
             if len(rows) < 60:
                 return {"code": code, "name": name, "available": False}
             cur_d, cur = rows[-1]
@@ -763,11 +772,15 @@ class MarketReportEngine:
             p5, _ = _pctile(5)
             p3, _ = _pctile(3)
             vals = [v for _, v in rows]
+            years_span = _r(n10 / 244, 1)
             zone = "低估" if p10 < 20 else ("偏低" if p10 < 40 else ("适中" if p10 < 60 else ("偏高" if p10 < 80 else "高估")))
-            return {"code": code, "name": name, "available": True, "date": cur_d, "pe": cur, "pct10y": p10, "pct5y": p5,
-                    "pct3y": p3, "median": _r(statistics.median(vals)), "min": min(vals), "max": max(vals),
-                    "years": _r(n10 / 244, 1), "zone": zone,
-                    "series": [[dd, v] for dd, v in rows[::5]] + ([[cur_d, cur]] if rows[::5][-1][0] != cur_d else [])}
+            out = {"code": code, "name": name, "available": True, "date": cur_d, "pe": cur, "pct10y": p10, "pct5y": p5,
+                   "pct3y": p3, "median": _r(statistics.median(vals)), "min": min(vals), "max": max(vals),
+                   "years": years_span, "zone": zone,
+                   "series": [[dd, v] for dd, v in rows[::5]] + ([[cur_d, cur]] if rows[::5][-1][0] != cur_d else [])}
+            if years_span is not None and years_span < 8.0:
+                out["pct10y_note"] = f"有效样本仅约 {years_span} 年（不足10年），分位基于现有全历史计算"
+            return out
         with ThreadPoolExecutor(4) as ex:
             return list(ex.map(_one, VALUATION_SET))
 
@@ -801,7 +814,12 @@ class MarketReportEngine:
             return {"available": False}
         dates = [r["date"] for r in sh]
         close = [r["close"] for r in sh]
-        turnover = [r["amount"] + (sz.get(r["date"], {}).get("amount") or 0) for r in sh]
+        turnover: List[Optional[float]] = [
+            (r["amount"] + sz[r["date"]]["amount"])
+            if (r["date"] in sz and (r.get("amount") or 0) > 0 and (sz[r["date"]].get("amount") or 0) > 0)
+            else None
+            for r in sh
+        ]
         rets = [0.0] + [close[i] / close[i - 1] - 1 for i in range(1, len(close))]
         mg = {r["date"]: r["total_yi"] for r in margin}
         mg_dates = sorted(mg)
@@ -811,13 +829,21 @@ class MarketReportEngine:
         def raw_at(i: int) -> Dict[str, Optional[float]]:
             out: Dict[str, Optional[float]] = {}
             if i >= 124:
-                out["momentum"] = close[i] / statistics.mean(close[i - 124:i + 1]) - 1
+                m125 = statistics.mean(close[i - 124:i + 1])
+                if m125 > 0:
+                    out["momentum"] = close[i] / m125 - 1
             if i >= 20:
                 out["volatility"] = -statistics.pstdev(rets[i - 19:i + 1])
             if i >= 60:
-                out["volume"] = statistics.mean(turnover[i - 4:i + 1]) / statistics.mean(turnover[i - 59:i + 1])
-            prior = [x for x in mg_dates if x <= dates[i]]
-            if len(prior) >= 6:
+                w5 = [x for x in turnover[i - 4:i + 1] if x is not None]
+                w60 = [x for x in turnover[i - 59:i + 1] if x is not None]
+                if len(w5) >= 3 and len(w60) >= 30:
+                    m60 = statistics.mean(w60)
+                    if m60 > 0:
+                        out["volume"] = statistics.mean(w5) / m60
+            # 两融为交易所次日(T+1)披露，点时间严格滞后一天(x < dates[i])避免前视泄漏
+            prior = [x for x in mg_dates if x < dates[i]]
+            if len(prior) >= 6 and mg[prior[-6]] > 0:
                 out["leverage"] = mg[prior[-1]] / mg[prior[-6]] - 1
             if i >= 20 and dates[i] in cyb and dates[i - 20] in cyb and dates[i] in sz50 and dates[i - 20] in sz50:
                 out["appetite"] = (cyb[dates[i]] / cyb[dates[i - 20]]) - (sz50[dates[i]] / sz50[dates[i - 20]])
@@ -917,27 +943,30 @@ class MarketReportEngine:
 
     def _build_review(self, d: str, cal: Dict[str, Any]) -> Dict[str, Any]:
         t0 = time.time()
+        is_replay = d < cal["base"]
         dates = [x for x in cal["trading_dates"] if x <= d]
         prev = dates[-2] if len(dates) >= 2 else None
         live_date = None
-        try:
-            live_date = self._live_trade_date()
-        except Exception:
-            pass
+        if not is_replay:
+            try:
+                live_date = self._live_trade_date()
+            except Exception:
+                pass
         with ThreadPoolExecutor(8) as ex:
             f_idx = {k: ex.submit(self.index_kline, k, 600 if k in ("sh000001", "sz399001", "sz399006", "sh000016") else 80)
                      for k, _, _ in INDEXES}
             f_lim = ex.submit(self.limit_summary, d, True)
             f_lim_hist = ex.submit(self.limit_history, dates, 60)
             f_flow = ex.submit(self.connect_flows, 60)
-            f_margin = ex.submit(self.margin, 120)
-            f_sw = ex.submit(self.sw_industries, d, live_date)
+            f_margin = ex.submit(self.margin, 280)
+            f_sw = ex.submit(self.sw_industries, d, live_date, not is_replay)
             f_val = ex.submit(self.valuation, d)
             f_breadth = ex.submit(self.breadth, d)
-            f_global = ex.submit(self.global_quotes)
+            f_global = None if is_replay else ex.submit(self.global_quotes)
             idx = {k: self._upto(f.result(), d) for k, f in f_idx.items()}
             lim, lim_hist, flows, margin = f_lim.result(), f_lim_hist.result(), f_flow.result(), f_margin.result()
-            sw, val, breadth, glb = f_sw.result(), f_val.result(), f_breadth.result(), f_global.result()
+            sw, val, breadth = f_sw.result(), f_val.result(), f_breadth.result()
+            glb = f_global.result() if f_global is not None else []
 
         indices = []
         for k, name, _ in INDEXES:
@@ -978,14 +1007,20 @@ class MarketReportEngine:
 
         flow_rows = [r for r in flows if r["date"] <= d]
         flow_today = flow_rows[-1] if flow_rows and flow_rows[-1]["date"] == d else None
-        north_vals = [r["north"] for r in flow_rows[-21:-1] if r.get("north")]
+        hist_flows = flow_rows[:-1] if flow_today else flow_rows
+        north_vals = [r["north"] for r in hist_flows[-20:] if r.get("north")]
+        # 北向成交额为双边口径(买入+卖出)，沪深两市成交额 tv 为单边口径，占比按双边折单边(÷2)换算
+        north_share = (
+            _r((flow_today or {}).get("north", 0) / (2.0 * tv) * 100, 2)
+            if flow_today and flow_today.get("north") and tv and tv > 0 else None
+        )
         north = {"today": flow_today, "series": flow_rows[-60:],
                  "ma20": _r(statistics.mean(north_vals)) if north_vals else None,
                  "vs_ma20_pct": _pct((flow_today or {}).get("north"), statistics.mean(north_vals)) if north_vals and flow_today else None,
-                 "share_of_turnover": _r((flow_today or {}).get("north", 0) / tv * 100, 2) if flow_today and tv else None,
+                 "share_of_turnover": north_share,
                  "etf_yi": None,
                  "etf_note": "北向ETF成交额暂无稳定公开日频接口，本报表不展示该字段以免编造。",
-                 "note": "北向资金自 2024-08-19 起停止披露日频净买入，这里展示成交额（活跃度）与领涨股，南向仍披露净买入。"}
+                 "note": "北向资金自 2024-08-19 起停止披露日频净买入，这里展示双边成交额与领涨股（占两市成交比已按 ÷2 折算单边口径），南向仍披露净买入。"}
 
         mg_rows = [r for r in margin if r["date"] <= d]
         mg_last = mg_rows[-1] if mg_rows else None
@@ -1033,7 +1068,9 @@ class MarketReportEngine:
             "indices": indices, "turnover": turnover, "style": style,
             "breadth": breadth, "limits": lim, "limit_history": lim_hist[-20:],
             "north": north, "sw": sw_out, "valuation": val, "fear_greed": fg, "margin": margin_out,
-            "avg_price": avg_price, "global": glb, "news": self.news_highlights(),
+            "avg_price": avg_price, "global": glb,
+            "news": {"global": [], "policy": []} if is_replay else self.news_highlights(),
+            "is_replay": is_replay,
         }
         rep["headline"] = self._review_headline(rep, val_main)
         rep["elapsed_sec"] = round(time.time() - t0, 1)
@@ -1148,7 +1185,9 @@ class MarketReportEngine:
                 focus_day = after[0]
             else:
                 d_obj = datetime.strptime(target_date, "%Y-%m-%d").date() + timedelta(days=1)
-                while d_obj.weekday() >= 5:
+                for _ in range(30):
+                    if is_cn_trading_day(d_obj):
+                        break
                     d_obj += timedelta(days=1)
                 focus_day = d_obj.isoformat()
             replay_cal = {

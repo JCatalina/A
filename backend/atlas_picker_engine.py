@@ -339,9 +339,10 @@ def detect_market_rebound_window(
     res_label = "历史日线回放（无盘中分时共振）" if cutoff else "待同步"
     if not cutoff and resonance_engine is not None:
         try:
-            rd = resonance_engine.build()
-            res_phase = rd.get("phase") or "none"
-            res_label = rd.get("phase_label") or res_label
+            rd = resonance_engine.build() or {}
+            rd_sum = rd.get("summary") if isinstance(rd.get("summary"), dict) else {}
+            res_phase = rd_sum.get("phase") or rd.get("phase") or "none"
+            res_label = rd_sum.get("phase_label") or rd.get("phase_label") or res_label
         except Exception as e:
             logger.warning(f"atlas resonance lookup failed: {e}")
 
@@ -1302,6 +1303,15 @@ def compute_atlas_pit_backtest(
 
     is_rebound_day = np.zeros(T, dtype=bool)
     amt_cut_by_day = np.full(T, np.inf, dtype=float)
+    # 统一修正科创板(688/689)成交额百倍放大异常，避免拉高全市场 70 分位门槛并误纳小成交科创票
+    A_adj = A.copy()
+    for j_k in range(N):
+        c_k = codes[j_k] if j_k < len(codes) else ""
+        if c_k.startswith(("688", "689")):
+            over_mask = np.isfinite(A_adj[:, j_k]) & (A_adj[:, j_k] > 1e10)
+            if np.any(over_mask):
+                A_adj[over_mask, j_k] = A_adj[over_mask, j_k] / 100.0
+
     trigger_days = 0
     for t in range(26, T - 14):
         mr_t = mkt_ret[t]
@@ -1311,7 +1321,7 @@ def compute_atlas_pit_backtest(
         is_rebound_day[t] = reb
         if reb:
             trigger_days += 1
-        amt_row = A[t]
+        amt_row = A_adj[t]
         valid_amt = amt_row[np.isfinite(amt_row) & (amt_row > 0)]
         if len(valid_amt) >= 30:
             amt_cut_by_day[t] = max(5e8, float(np.nanpercentile(valid_amt, 70)))
@@ -1345,16 +1355,38 @@ def compute_atlas_pit_backtest(
         valid_low = low5[np.isfinite(low5)]
         max_dd5 = float(min(0.0, np.min(valid_low) / entry_px - 1.0)) if len(valid_low) > 0 else 0.0
 
-        # T+1 合规止损模拟: 从买入次日 (entry_idx + 1) 起若收盘破防守且非一字跌停, 按当日收盘退出
+        # T+1 合规止损模拟: 从买入次日 (entry_idx + 1) 起若收盘破防守，非一字跌停且有成交则当日退出；
+        # 若连续一字跌停/停牌不可卖，置 pending_stop 并向后顺延至首个可卖出交易日收盘退出，避免按跌停价假装成交
         stopped = False
+        pending_stop = False
         stopped_ret5 = r5
         for k in range(entry_idx + 1, entry_idx + 6):
             ck = C[k, j_idx]
-            if np.isfinite(ck) and ck < def_px:
+            vk = V[k, j_idx]
+            if not np.isfinite(ck):
+                continue
+            if ck < def_px:
+                pending_stop = True
+            if pending_stop:
+                prev_c = C[k - 1, j_idx]
+                is_locked_dn = (
+                    (not np.isfinite(vk) or vk <= 0)
+                    or (np.isfinite(prev_c) and prev_c > 0 and H[k, j_idx] <= L[k, j_idx] and ck <= prev_c * locked_dn_mult)
+                )
+                if not is_locked_dn:
+                    stopped = True
+                    stopped_ret5 = float(ck / entry_px - 1.0 - ROUND_TRIP_COST)
+                    break
+        if pending_stop and not stopped:
+            stopped = True
+            for k in range(entry_idx + 6, min(T, entry_idx + 20)):
+                ck = C[k, j_idx]
+                vk = V[k, j_idx]
+                if not np.isfinite(ck) or not np.isfinite(vk) or vk <= 0:
+                    continue
                 prev_c = C[k - 1, j_idx]
                 is_locked_dn = np.isfinite(prev_c) and prev_c > 0 and H[k, j_idx] <= L[k, j_idx] and ck <= prev_c * locked_dn_mult
                 if not is_locked_dn:
-                    stopped = True
                     stopped_ret5 = float(ck / entry_px - 1.0 - ROUND_TRIP_COST)
                     break
         return (r3, r5, r10, max_dd5, stopped, stopped_ret5)
@@ -1392,7 +1424,7 @@ def compute_atlas_pit_backtest(
             amt_cut = amt_cut_by_day[t]
             if not np.isfinite(amt_cut):
                 continue
-            a_t = A[t, j]
+            a_t = A_adj[t, j]
             if not np.isfinite(a_t) or a_t < amt_cut:
                 continue
             if not (np.isfinite(C[t + 1, j]) and np.isfinite(C[t + 3, j]) and np.isfinite(C[t + 5, j]) and np.isfinite(O[t + 1, j])):
@@ -1469,21 +1501,19 @@ def compute_atlas_pit_backtest(
             chase_sim_double = None if is_locked_up else _sim_trade(t + 1, float(o_next), j, def_px_double, locked_dn_mult)
             chase_sim_accum = None if is_locked_up else _sim_trade(t + 1, float(o_next), j, def_px_accum, locked_dn_mult)
 
-            # 口径 B: 3日内未破防守线且回踩低吸区介入
+            # 口径 B: 3日内未破防守线且回踩低吸区介入 (保守防路径前视: 停牌跳过, 盘中击穿或收盘跌破防守线均判失效不乐观成交)
             def _find_dip_sim(def_px: float) -> Optional[Tuple[float, float, float, float, bool, float]]:
                 for d in (t + 1, t + 2, t + 3):
-                    od, ld, cd = O[d, j], L[d, j], C[d, j]
-                    if not (np.isfinite(od) and np.isfinite(ld) and np.isfinite(cd)):
+                    od, ld, cd, vd = O[d, j], L[d, j], C[d, j], V[d, j]
+                    if not (np.isfinite(od) and np.isfinite(ld) and np.isfinite(cd) and np.isfinite(vd)) or vd <= 0:
                         continue
-                    if cd < def_px and ld <= def_px:
-                        if od < def_px:
-                            return None
+                    # 若当日开盘或盘中/收盘已跌破防守线，日K无法分辨先低吸还是先破位，按保守口径放弃接入
+                    if od < def_px or cd < def_px or ld <= def_px:
+                        return None
                     if ld <= dip_high and od >= def_px:
                         fill_px = min(float(od), dip_high)
                         if fill_px >= def_px:
                             return _sim_trade(d, fill_px, j, def_px, locked_dn_mult)
-                    if cd < def_px:
-                        return None
                 return None
 
             dip_sim_single = _find_dip_sim(def_px_single)
@@ -2222,6 +2252,22 @@ class AtlasPickerEngine:
             }
             cand = score_atlas_candidate(info, df_j, market_ctx, timing=None)
             if cand is not None:
+                # 历史复盘统一将后复权展示价位折算为当日不复权真实价，与同页 watchlist_pool 保持一致量纲
+                hfq_last = float(df_j["close"].iloc[-1])
+                if raw_c is not None and np.isfinite(raw_c) and raw_c > 0 and hfq_last > 0:
+                    ratio = float(raw_c) / hfq_last
+                    if abs(ratio - 1.0) > 1e-4:
+                        cand["price"] = round(float(cand["price"]) * ratio, 2)
+                        if isinstance(cand.get("dip_zone"), list) and len(cand["dip_zone"]) == 2:
+                            cand["dip_zone"] = [round(float(cand["dip_zone"][0]) * ratio, 2), round(float(cand["dip_zone"][1]) * ratio, 2)]
+                        if cand.get("defense_price") is not None:
+                            cand["defense_price"] = round(float(cand["defense_price"]) * ratio, 2)
+                        if isinstance(cand.get("mini_kline"), list):
+                            for mk in cand["mini_kline"]:
+                                if isinstance(mk, dict):
+                                    for f_k in ("o", "c", "h", "l", "bbi"):
+                                        if mk.get(f_k) is not None:
+                                            mk[f_k] = round(float(mk[f_k]) * ratio, 2)
                 scored.append(cand)
                 raw_map[code] = raw_c
 
@@ -2452,7 +2498,8 @@ class AtlasPickerEngine:
         if not base:
             return None
 
-        pick_match = next((c for c in (base.get("candidates") or []) if _norm_code(c.get("code")) == norm), None)
+        pick_pool = base.get("pool") if base.get("pool") is not None else (base.get("candidates") or [])
+        pick_match = next((c for c in pick_pool if _norm_code(c.get("code")) == norm), None)
         wl_match = next((w for w in (base.get("watchlist_pool") or []) if _norm_code(w.get("code")) == norm), None)
         if not pick_match and not wl_match:
             return None

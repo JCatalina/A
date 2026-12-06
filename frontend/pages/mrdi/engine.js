@@ -50,7 +50,7 @@ export function scoreMrdiRdCd(f) {
     if (f.chg5d > 8) cd += 12;
     else if (f.chg5d > 5) cd += 6;
 
-    return { rd, cd };
+    return { rd: Math.min(100, Math.max(0, rd)), cd: Math.min(100, Math.max(0, cd)) };
 }
 
 export function calculateMRDI(kData) {
@@ -83,7 +83,9 @@ export function calculateMRDI(kData) {
         const vol5 = volumes.slice(Math.max(0, i - 4), i + 1);
         const vol20 = volumes.slice(Math.max(0, i - 19), i + 1);
         const avg5 = vol5.reduce((a, b) => a + b, 0) / (vol5.length || 1);
-        const avg20 = vol20.reduce((a, b) => a + b, 0) / (vol20.length || 1) || 1;
+        const avg20 = vol20.reduce((a, b) => a + b, 0) / (vol20.length || 1);
+        // 成交量全为 0(缺量源/停牌)时回退中性 1.0，避免 0 < 0.6 误加缩量超跌分
+        const volRatio = avg20 > 0 ? avg5 / avg20 : 1.0;
         return {
             rsi: rsi14[i] ?? 50,
             j: kdjJ[i] ?? 50,
@@ -92,8 +94,8 @@ export function calculateMRDI(kData) {
             prevHist: hist[i - 1] ?? 0,
             consecutiveDown: consDown[i],
             consecutiveUp: consUp[i],
-            volRatio: avg5 / avg20,
-            chg5d: i >= 5 ? (c - closes[i - 5]) / closes[i - 5] * 100 : 0,
+            volRatio,
+            chg5d: i >= 5 && closes[i - 5] > 0 ? (c - closes[i - 5]) / closes[i - 5] * 100 : 0,
         };
     };
 
@@ -136,8 +138,9 @@ export function calculateMRDI(kData) {
         cdHistory.push(s.cd);
     }
 
-    const rdPct = rdHistory.length > 0 ? (rdHistory.filter(v => v <= rd).length / rdHistory.length * 100).toFixed(1) : 0;
-    const cdPct = cdHistory.length > 0 ? (cdHistory.filter(v => v <= cd).length / cdHistory.length * 100).toFixed(1) : 0;
+    // 使用严格小于 (<) 计算历史分位：当 rd/cd = 0 时为 0.0%，避免被大量历史 0 值虚抬至 70%
+    const rdPct = rdHistory.length > 0 ? (rdHistory.filter(v => v < rd).length / rdHistory.length * 100).toFixed(1) : "0.0";
+    const cdPct = cdHistory.length > 0 ? (cdHistory.filter(v => v < cd).length / cdHistory.length * 100).toFixed(1) : "0.0";
 
     let rdChip = "中性";
     if (rd >= 60) rdChip = "极端超跌";
@@ -199,7 +202,10 @@ export function calculateMultiTimeframeDirection(data) {
         : (data.all_kline_data?.["240"] || data.kline_data || []);
     const tf = data.timeframes || {};
 
-    const dailyTrend = analyzeTrend(kData, "日线");
+    // 日线优先复用后端统一口径 timeframes.daily，缺失时回退本地 analyzeTrend
+    const dailyTrend = (tf.daily && tf.daily.label && Number.isFinite(Number(tf.daily.score)))
+        ? { label: tf.daily.label, score: Number(tf.daily.score), detail: tf.daily.detail || "" }
+        : analyzeTrend(kData, "日线");
     const weeklyTrend = tf.weekly?.label || "数据不足";
     const monthlyTrend = tf.monthly?.label || "数据不足";
     const weeklyScore = Number(tf.weekly?.score ?? 0);

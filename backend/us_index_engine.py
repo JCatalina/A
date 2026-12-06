@@ -1,7 +1,12 @@
 import logging
 import time
-from datetime import datetime
+from datetime import datetime, timezone, timedelta
 from typing import Any, Dict, List, Optional
+try:
+    from zoneinfo import ZoneInfo
+    _US_EASTERN = ZoneInfo("America/New_York")
+except Exception:  # pragma: no cover
+    _US_EASTERN = timezone(timedelta(hours=-5))
 
 import pandas as pd
 
@@ -156,7 +161,7 @@ class USIndexEngine(IndexEngine):
         key = (symbol, scale, count)
         cached = self._kline_cache.get(key)
         if cached and (time.time() - cached[0]) < self.KLINE_TTL.get(scale, 60):
-            return cached[1]
+            return cached[1].copy()
 
         quote_code = self._quote_code(symbol)
         url = (
@@ -222,7 +227,7 @@ class USIndexEngine(IndexEngine):
             df = self._merge_realtime_bar(symbol, df)
 
         if not df.empty:
-            self._kline_cache[key] = (time.time(), df)
+            self._kline_cache[key] = (time.time(), df.copy())
         return df
 
     def _merge_realtime_bar(self, symbol: str, df: pd.DataFrame) -> pd.DataFrame:
@@ -235,12 +240,15 @@ class USIndexEngine(IndexEngine):
             return df
 
         last_d = str(df["date"].iloc[-1]).split(" ")[0]
-        if last_d != rt["date"]:
+        rt_d = str(rt.get("date") or "").split(" ")[0]
+        if not rt_d or rt_d < last_d:
+            return df
+        if rt_d > last_d:
             # 零量防御 (与 A 股 get_kline 追加口径一致): 快照成交量为 0 时不注入空量K线
             if rt.get("volume", 0.0) <= 0:
                 return df
             new_row = {
-                "date": rt["date"],
+                "date": rt_d,
                 "open": rt.get("open", rt["close"]),
                 "close": rt["close"],
                 "high": rt.get("high", rt["close"]),
@@ -259,6 +267,8 @@ class USIndexEngine(IndexEngine):
             df.loc[i, "low"] = min(float(df["low"].iloc[-1]), rt["low"])
         if rt.get("volume", 0) > 0:
             df.loc[i, "volume"] = rt["volume"]
+        if rt.get("amount", 0) > 0:
+            df.loc[i, "amount"] = rt["amount"]
         df.loc[i, "change_pct"] = rt.get("change_pct", float(df["change_pct"].iloc[-1]))
         return df
 
@@ -266,21 +276,40 @@ class USIndexEngine(IndexEngine):
     # 单周期研判
     # ------------------------------------------------------------
     @staticmethod
-    def _is_period_in_progress(df: pd.DataFrame, period_name: str) -> bool:
+    def _is_period_in_progress(df: pd.DataFrame, period_name: str, now_et: Optional[datetime] = None) -> bool:
         """
-        最后一根K线是否为"进行中"的未完成周期。
-        周/月K的最后一根在周期内会持续累积成交量, 量比与斜率天然低于完整周期,
-        不加标注容易被误读为缩量或动能衰减。
+        最后一根K线是否为"进行中"的未完成周期（按美东时间判断）。
+        周末休市或周五美东 16:00 收盘后，当周周线已完成，不再误标"进行中"。
         """
         try:
             last = pd.to_datetime(str(df["date"].iloc[-1]).split(" ")[0])
         except (ValueError, TypeError, IndexError, KeyError):
             return False
-        today = pd.Timestamp.now().normalize()
-        if period_name == "月线":
-            return (last.year, last.month) == (today.year, today.month)
+        et = now_et or datetime.now(_US_EASTERN)
+        et_date = et.date()
+        is_us_weekday = et_date.weekday() < 5
+        after_us_close = (et.hour, et.minute) >= (16, 0)
         if period_name == "周线":
-            return last.isocalendar()[:2] == today.isocalendar()[:2]
+            if last.isocalendar()[:2] != et_date.isocalendar()[:2]:
+                return False
+            # 周六/周日 或 周五美东16:00收盘后，本周周K已完成
+            if not is_us_weekday or (et_date.weekday() == 4 and after_us_close):
+                return False
+            return True
+        if period_name == "月线":
+            if (last.year, last.month) != (et_date.year, et_date.month):
+                return False
+            # 检查本月之后是否还有工作日，若无且已过16:00或为周末则月K已完成
+            nxt = et_date + timedelta(days=1)
+            has_more_weekday = False
+            while nxt.month == et_date.month:
+                if nxt.weekday() < 5:
+                    has_more_weekday = True
+                    break
+                nxt += timedelta(days=1)
+            if not has_more_weekday and (not is_us_weekday or after_us_close):
+                return False
+            return True
         return False
 
     def analyze_single_period(self, df: pd.DataFrame, period_name: str) -> Dict[str, Any]:
@@ -335,7 +364,7 @@ class USIndexEngine(IndexEngine):
     # ------------------------------------------------------------
     # 研判总成
     # ------------------------------------------------------------
-    def analyze_index_macro(self, symbol: str = "usdji", scale: str = "day") -> Dict[str, Any]:
+    def analyze_index_macro(self, symbol: str = "usdji", scale: str = "day", asof_date: Optional[str] = None) -> Dict[str, Any]:
         """
         美股研判入口，缓存与 stale-while-revalidate 逻辑完全复用父类。
         scale 在此归一: 未知周期直接落到日K, 避免非法值既污染缓存键又让响应 scale 与实际K线不符。
@@ -343,9 +372,9 @@ class USIndexEngine(IndexEngine):
         scale = str(scale).strip().lower()
         if scale not in US_SCALE_TO_KIND:
             scale = self.DEFAULT_SCALE
-        return super().analyze_index_macro(symbol, scale)
+        return super().analyze_index_macro(symbol, scale, asof_date=asof_date)
 
-    def _analyze_sync(self, symbol: str, scale: str) -> Dict[str, Any]:
+    def _analyze_sync(self, symbol: str, scale: str, asof_date: Optional[str] = None) -> Dict[str, Any]:
         """同步计算美股研判: 拉取日/周/月三周期K线 + 指标/聚类/结论"""
         meta = self.META_MAP[symbol]
         counts = self.PERIOD_COUNTS

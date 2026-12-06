@@ -209,25 +209,29 @@ export function renderMrdiLevels(levels, kData) {
     setT("mrdiLevelsStatus", levels.supports || levels.resistances ? "已计算" : "数据不足");
 
     const resList = document.getElementById("mrdiResistanceList");
-    if (resList && levels.resistances?.length > 0) {
-        resList.innerHTML = levels.resistances.slice(0, 3).map(r => `
-            <div class="mrdi-level-item">
-                <span class="level-price">${r.center_price.toFixed(2)}</span>
-                <span class="level-meta">距离 ${priceOk ? ((r.center_price - price) / price * 100).toFixed(1) : "--"}%</span>
-                <span class="level-strength ${r.stars >= 4 ? "core" : "strong"}">${r.stars >= 4 ? "核心区" : "强区"} ⭐${r.stars}</span>
-            </div>
-        `).join("");
+    if (resList) {
+        resList.innerHTML = levels.resistances?.length > 0
+            ? levels.resistances.slice(0, 3).map(r => `
+                <div class="mrdi-level-item">
+                    <span class="level-price">${r.center_price.toFixed(2)}</span>
+                    <span class="level-meta">距离 ${priceOk ? ((r.center_price - price) / price * 100).toFixed(1) : "--"}%</span>
+                    <span class="level-strength ${r.stars >= 4 ? "core" : "strong"}">${r.stars >= 4 ? "核心区" : "强区"} ⭐${r.stars}</span>
+                </div>
+            `).join("")
+            : `<div class="mrdi-level-item"><span class="level-meta">暂无有效压力带</span></div>`;
     }
 
     const supList = document.getElementById("mrdiSupportList");
-    if (supList && levels.supports?.length > 0) {
-        supList.innerHTML = levels.supports.slice(0, 3).map(s => `
-            <div class="mrdi-level-item">
-                <span class="level-price">${s.center_price.toFixed(2)}</span>
-                <span class="level-meta">距离 ${priceOk ? ((s.center_price - price) / price * 100).toFixed(1) : "--"}%</span>
-                <span class="level-strength ${s.stars >= 4 ? "core" : "strong"}">${s.stars >= 4 ? "核心区" : "强区"} ⭐${s.stars}</span>
-            </div>
-        `).join("");
+    if (supList) {
+        supList.innerHTML = levels.supports?.length > 0
+            ? levels.supports.slice(0, 3).map(s => `
+                <div class="mrdi-level-item">
+                    <span class="level-price">${s.center_price.toFixed(2)}</span>
+                    <span class="level-meta">距离 ${priceOk ? ((s.center_price - price) / price * 100).toFixed(1) : "--"}%</span>
+                    <span class="level-strength ${s.stars >= 4 ? "core" : "strong"}">${s.stars >= 4 ? "核心区" : "强区"} ⭐${s.stars}</span>
+                </div>
+            `).join("")
+            : `<div class="mrdi-level-item"><span class="level-meta">暂无有效支撑带</span></div>`;
     }
 
     const nearestR = levels.resistances?.[0];
@@ -324,12 +328,12 @@ export function renderMrdiEnvCard(_mrdi, kData) {
 
     if (iceDays >= 3) {
         setT("mrdiEnvScore", "冰点环境");
-        setT("mrdiEnvStatus", `连续${iceDays}日急跌`);
+        setT("mrdiEnvStatus", `近5日有${iceDays}日急跌`);
         setT("mrdiEnvDetail", `近5个交易日中有${iceDays}日跌幅超过1.5%，市场情绪极度悲观，关注企稳信号。`);
     } else if (iceDays >= 1) {
         setT("mrdiEnvScore", "偏冷");
-        setT("mrdiEnvStatus", `${iceDays}日急跌`);
-        setT("mrdiEnvDetail", `近期出现${iceDays}日急跌，市场情绪偏弱但未达冰点标准(连续3日)。`);
+        setT("mrdiEnvStatus", `近5日有${iceDays}日急跌`);
+        setT("mrdiEnvDetail", `近5个交易日出现${iceDays}日急跌，市场情绪偏弱但未达冰点标准(≥3日)。`);
     } else {
         setT("mrdiEnvScore", "正常");
         setT("mrdiEnvStatus", "无冰点信号");
@@ -346,10 +350,16 @@ export function renderMrdiTechChart(kData, levels) {
     const closes = kData.map(k => k.close);
     const volumes = kData.map(k => k.volume || 0);
 
-    const ma5 = calcMA(closes, 5);
-    const ma20 = calcMA(closes, 20);
-    const ma60 = calcMA(closes, 60);
-    const { dif, dea, hist } = calcMACD(closes);
+    // 优先使用后端已基于完整序列计算的均线与 MACD，避免截断 90 根前端重算导致左半段 MA60 缺失或 MACD 漂移
+    const hasBackendMa = kData.some(k => k.ma20 != null || k.ma60 != null);
+    const hasBackendMacd = kData.some(k => k.macd_dif != null);
+    const ma5 = hasBackendMa ? kData.map(k => k.ma5 ?? null) : calcMA(closes, 5);
+    const ma20 = hasBackendMa ? kData.map(k => k.ma20 ?? null) : calcMA(closes, 20);
+    const ma60 = hasBackendMa ? kData.map(k => k.ma60 ?? null) : calcMA(closes, 60);
+    const macdFallback = hasBackendMacd ? null : calcMACD(closes);
+    const dif = hasBackendMacd ? kData.map(k => k.macd_dif ?? null) : macdFallback.dif;
+    const dea = hasBackendMacd ? kData.map(k => k.macd_dea ?? null) : macdFallback.dea;
+    const hist = hasBackendMacd ? kData.map(k => k.macd_hist ?? null) : macdFallback.hist;
 
     const markLines = [];
     if (levels?.supports) {
@@ -501,5 +511,5 @@ export function onDateChange(date) {
     loadMrdiAnalysis(store.currentMrdiSymbol, { date });
 }
 
-export function onLeave() {}
+export function onLeave() { }
 

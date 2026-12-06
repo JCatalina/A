@@ -178,18 +178,24 @@ def direction_near(text: str, start: int, end: int, window: int = 18, back: int 
     return 0.0, None, ""
 
 
-_NOT_NEG = ("不断", "不少", "不仅", "不同", "不久", "不确定", "不变", "不足", "不及")
-_NEG_CN = ("不", "未", "无需", "没有", "难以", "排除", "放弃", "无意", "否认", "停止")
-_NEG_EN = re.compile(r"(?<![a-z])(not|no|never|won't|isn't|doesn't|don't|unlikely to|rule out|ruled out)(?![a-z])[^.]{0,22}$")
+_NOT_NEG = ("不断", "不少", "不仅", "不同", "不久", "不确定", "不变", "不足", "不及",
+            "不排除", "不下", "不佳", "不止", "不限于", "不低于", "不超过")
+_NEG_CN = ("不", "未", "无需", "没有", "难以", "排除", "放弃", "无意", "否认", "停止", "拒绝", "未能")
+_NEG_EN = re.compile(r"(?<![a-z])(not|no|never|won't|isn't|doesn't|don't|unlikely to|rule out|ruled out|reject|refuse|deny|denied)(?![a-z])[^.,;:]{0,22}$")
+_CLAUSE_SPLIT_RE = re.compile(r"[，,。；;！？!?:：—\n]")
 
 
 def is_negated(text: str, pos: int) -> bool:
-    before = text[max(0, pos - 6):pos]
+    """子句级否定判定：截断到当前分句起点，防止前句否定跨标点污染后句，并豁免'不排除'等双否定/非否定词。"""
+    clause_prefix = text[max(0, pos - 32):pos]
+    parts = _CLAUSE_SPLIT_RE.split(clause_prefix)
+    cur_clause = parts[-1] if parts else clause_prefix
+    before_cn = cur_clause[-8:]
     for w in _NOT_NEG:
-        before = before.replace(w, "")
-    if any(n in before for n in _NEG_CN):
+        before_cn = before_cn.replace(w, "")
+    if any(n in before_cn for n in _NEG_CN):
         return True
-    return bool(_NEG_EN.search(text[max(0, pos - 32):pos]))
+    return bool(_NEG_EN.search(cur_clause))
 
 
 _REVERSE_AFTER = ("预期降温", "预期减弱", "预期回落", "预期落空", "预期降低", "希望破灭", "推迟", "延后",
@@ -219,14 +225,14 @@ _CN_CITIES = [
     "河南", "山东", "辽宁", "海南", "浙江", "江苏", "广东", "四川", "福建", "义乌", "大连", "雄安",
 ]
 _CN_MARKERS = [
-    "中国", "我国", "国内", "内地", "a股", "沪指", "上证", "深成指", "深证", "创业板", "科创", "北交所",
+    "中国", "我国", "国内", "内地", "中方", "中美", "美中", "a股", "沪指", "上证", "深成指", "深证", "创业板", "科创", "北交所",
     "港股", "恒指", "恒生", "人民银行", "人行", "潘功胜", "国务院", "国常会", "证监会", "发改委", "工信部",
     "财政部", "商务部", "海关总署", "统计局", "国家能源局", "中证协", "人民币", "政治局", "央企", "国资委",
     *_CN_CITIES,
     "宁德时代", "比亚迪", "茅台", "华为", "小米", "赣锋", "江波龙", "china", "chinese", "beijing", "yuan",
 ]
 _FOREIGN_MARKERS = [
-    "美国", "美联储", "联储", "美股", "美债", "美元指数", "纳指", "纳斯达克", "标普", "道指", "道琼斯", "费城",
+    "美国", "美方", "中美", "美中", "美联储", "联储", "美股", "美债", "美元指数", "纳指", "纳斯达克", "标普", "道指", "道琼斯", "费城",
     "华尔街", "欧洲", "欧元", "欧盟", "欧央行", "英国", "德国", "法国", "意大利", "日本", "日经", "日元", "韩国",
     "印度", "俄罗斯", "俄", "乌克兰", "中东", "伊朗", "以色列", "沙特", "黎巴嫩", "埃及", "南非", "巴西",
     "加拿大", "澳大利亚", "新加坡", "越南", "墨西哥", "土耳其", "阿根廷", "七国集团", "g7", "opec", "欧佩克", "特朗普", "鲍威尔", "英伟达", "苹果公司",
@@ -398,16 +404,18 @@ _BEAT = ["超预期", "高于预期", "好于预期", "强于预期", "超出预
 _MISS = ["不及预期", "低于预期", "弱于预期", "逊于预期", "小于预期", "放缓", "降温", "疲软", "乏力", "miss",
          "below expectations", "less than expected", "cooler", "weaker than expected", "softer"]
 _NUM_VS_EXP = re.compile(
-    r"(减少|下降|下滑|-)?\s*(\d+(?:\.\d+)?)[^。；;\d]{0,16}?预期(?:值|为)?[^\d\-。]{0,4}(减少|下降|-)?\s*(\d+(?:\.\d+)?)")
-_NUM_VS_EXP_EN = re.compile(r"(\d+(?:\.\d+)?)%?\s*(?:vs\.?|versus)\s*(?:an?\s+)?(?:expected|estimate[sd]?|forecast)?\s*(\d+(?:\.\d+)?)")
+    r"(减少|下降|下滑|-)?\s*(\d+(?:\.\d+)?)(?!月|日|年|号)\s*(万亿|亿|万|%)?[^。；;\d]{0,16}?预期(?:值|为)?[^\d\-。]{0,4}(减少|下降|-)?\s*(\d+(?:\.\d+)?)(?!月|日|年|号)\s*(万亿|亿|万|%)?")
+_NUM_VS_EXP_EN = re.compile(r"(-?\d+(?:\.\d+)?)\s*([kmb%])?\s*(?:vs\.?|versus)\s*(?:an?\s+)?(?:expected|estimate[sd]?|forecast)?\s*(-?\d+(?:\.\d+)?)\s*([kmb%])?")
+_UNIT_MULT = {"万": 1e4, "亿": 1e8, "万亿": 1e12, "k": 1e3, "m": 1e6, "b": 1e9}
 
 
 _OTHER_ECON = ["欧元区", "德国", "法国", "英国", "日本", "韩国", "印度", "新加坡", "越南", "澳大利亚", "加拿大", "墨西哥",
                "eurozone", "uk ", "japan", "germany", "korea", "india", "singapore"]
+_US_PREFIX_RE = re.compile(r"^美(?:国|联储|股|债|元|方|企|银|军|财|商)")
 
 
 def _data_region(t: str) -> str:
-    if has_kw(t, ["美国", "美 ", "u.s.", "us ", "american"]) or t.startswith("美"):
+    if has_kw(t, ["美国", "美 ", "u.s.", "us ", "american"]) or _US_PREFIX_RE.search(t):
         return "us"
     if has_kw(t, ["中国", "我国", "china", "chinese", "全国"]):
         return "cn"
@@ -444,18 +452,36 @@ def _detect_macro(t: str, region_hint: str) -> Optional[Event]:
     surprise, facts, strength = 0.0, "", 0.55
     m = _NUM_VS_EXP.search(t[pos:]) or _NUM_VS_EXP.search(t)
     if m:
-        a = float(m.group(2)) * (-1 if m.group(1) else 1)
-        e = float(m.group(4)) * (-1 if m.group(3) else 1)
+        u1 = _UNIT_MULT.get(m.group(3) or "", 1.0)
+        u2 = _UNIT_MULT.get(m.group(6) or "", 1.0)
+        # 若仅一侧写了单位且两侧同量级，保持统一缩放
+        if not m.group(3) and m.group(6) in _UNIT_MULT:
+            u1 = u2
+        elif not m.group(6) and m.group(3) in _UNIT_MULT:
+            u2 = u1
+        a = float(m.group(2)) * u1 * (-1 if m.group(1) else 1)
+        e = float(m.group(5)) * u2 * (-1 if m.group(4) else 1)
         if a != e:
             surprise = 1.0 if a > e else -1.0
-            facts = f"公布{m.group(2)}，预期{m.group(4)}"
+            a_disp = f"{'-' if m.group(1) else ''}{m.group(2)}{m.group(3) or ''}"
+            e_disp = f"{'-' if m.group(4) else ''}{m.group(5)}{m.group(6) or ''}"
+            facts = f"公布{a_disp}，预期{e_disp}"
             strength = 0.9
     else:
         me = _NUM_VS_EXP_EN.search(t)
-        if me and me.group(1) != me.group(2):
-            surprise = 1.0 if float(me.group(1)) > float(me.group(2)) else -1.0
-            facts = f"actual {me.group(1)} vs expected {me.group(2)}"
-            strength = 0.85
+        if me:
+            u1 = _UNIT_MULT.get(me.group(2) or "", 1.0)
+            u2 = _UNIT_MULT.get(me.group(4) or "", 1.0)
+            if not me.group(2) and me.group(4) in _UNIT_MULT:
+                u1 = u2
+            elif not me.group(4) and me.group(2) in _UNIT_MULT:
+                u2 = u1
+            a_en = float(me.group(1)) * u1
+            e_en = float(me.group(3)) * u2
+            if a_en != e_en:
+                surprise = 1.0 if a_en > e_en else -1.0
+                facts = f"actual {me.group(1)}{me.group(2) or ''} vs expected {me.group(3)}{me.group(4) or ''}"
+                strength = 0.85
     if surprise == 0.0:
         b = find_kw(t, _BEAT)
         ms = find_kw(t, _MISS)
@@ -467,9 +493,18 @@ def _detect_macro(t: str, region_hint: str) -> Optional[Event]:
             surprise, facts, strength = -1.0, ms[1], 0.75
         if b[1] == "创" and re.search(r"创[^，,。]{0,8}新低", t):
             surprise = -1.0
-        # 库存"降幅超预期"=去库比预期多=库存低于预期
-        if kind == "inventory" and surprise and re.search(r"(降幅|减少|下降|去库|draw|decline)[^，,。]{0,6}(超|高于|大于|多于|不及|低于|小于|少于|more|less|bigger|smaller)", t):
-            surprise = -surprise
+        # 库存"降幅超预期"/"意外减少"=去库比预期多=库存低于预期(利多原油/天然气)
+        if kind == "inventory":
+            if surprise == 0.0 and re.search(r"(意外减少|意外下降|意外去库|unexpected\s+(?:draw|drop|fall|decline))", t):
+                surprise, facts, strength = -1.0, "意外去库", 0.75
+            elif surprise == 0.0 and re.search(r"(意外增加|意外累库|unexpected\s+(?:build|rise|jump|surge))", t):
+                surprise, facts, strength = 1.0, "意外累库", 0.75
+            elif surprise and re.search(
+                r"(降幅|减少|下降|去库|下滑|收缩|draw|decline|fall|drop|plunge|shrink)[^，,。]{0,10}"
+                r"(超|高于|大于|多于|不及|低于|小于|少于|more|less|bigger|smaller|sharper|larger)",
+                t,
+            ):
+                surprise = -surprise
     commentary = has_kw(t, ["评论", "社论", "专栏", "观点", "述评", "opinion"])
     if surprise == 0.0 and (commentary or (not re.search(r"\d", t) and not has_kw(t, ["公布", "发布", "出炉", "数据显示", "released", "data show"]))):
         # 无数字、无发布措辞: 多为评论/社论, 不当作数据发布解读
@@ -524,9 +559,17 @@ def _detect_commodities(t: str) -> List[Event]:
             else:
                 d, pct, phrase = direction_near(t, s, e)
         elif key == "oil" and _OIL_SUPPLY_UP.search(t):
-            d, phrase, pct, cause = -0.7, "供给增加", None, "供给增加(释放储备/增产)"
+            m_sup = _OIL_SUPPLY_UP.search(t)
+            if m_sup and is_negated(t, m_sup.start()):
+                d, phrase, pct, cause = 0.4, "否认供给增加", None, "否认增产/释储"
+            else:
+                d, phrase, pct, cause = -0.7, "供给增加", None, "供给增加(释放储备/增产)"
         elif key == "oil" and _OIL_SUPPLY_DOWN.search(t):
-            d, phrase, pct, cause = 0.7, "供给收缩", None, "供给收缩(减产)"
+            m_cut = _OIL_SUPPLY_DOWN.search(t)
+            if m_cut and is_negated(t, m_cut.start()):
+                d, phrase, pct, cause = -0.4, "否认减产", None, "否认减产"
+            else:
+                d, phrase, pct, cause = 0.7, "供给收缩", None, "供给收缩(减产)"
         else:
             d, pct, phrase = 0.0, None, ""
             for s2, kw2, e2 in hits:
@@ -560,15 +603,18 @@ def _detect_geo(t: str) -> Optional[Event]:
         p = find_kw(t, kws)
         if p[0] < 0:
             continue
-        if has_kw(t, _DEESC):
-            return Event("geo", key, -1.0, f"{label}·{find_kw(t, _DEESC)[1]}", 0.8, extra={"label": label})
+        de = find_kw(t, _DEESC)
+        if de[0] >= 0:
+            if is_negated(t, de[0]) or re.search(r"(破裂|失败|搁浅|无果|中断|collapsed|failed)", t[de[2]:de[2] + 10]):
+                return Event("geo", key, 0.7, f"{label}·{de[1]}受阻/遭拒", 0.75, extra={"label": label})
+            return Event("geo", key, -1.0, f"{label}·{de[1]}", 0.8, extra={"label": label})
         c = find_kw(t, _CONFLICT)
-        if c[0] >= 0:
+        if c[0] >= 0 and not is_negated(t, c[0]):
             energy = has_kw(t, ["炼油", "炼厂", "油田", "能源设施", "港口", "港的", "油轮", "aramco", "沙特阿美", "霍尔木兹", "port", "refiner"])
             return Event("geo", key, 1.0, f"{label}·{c[1]}" + ("（涉能源/航运设施）" if energy else ""), 0.8,
                          extra={"label": label, "energy": energy})
         sc = find_kw(t, _SANCTION)
-        if sc[0] >= 0:
+        if sc[0] >= 0 and not is_negated(t, sc[0]):
             return Event("geo", key, 0.5, f"{label}·{sc[1]}", 0.6, extra={"label": label, "sanction": True})
     return None
 
@@ -587,12 +633,18 @@ def _detect_trade(t: str) -> Optional[Event]:
     dn = find_kw(t, _TRADE_DOWN)
     up = find_kw(t, _TRADE_UP)
     if dn[0] >= 0 and (up[0] < 0 or dn[0] < up[0]):
-        d, w = -1.0, dn[1]
+        if is_negated(t, dn[0]):
+            d, w = 1.0, f"拒绝/未{dn[1]}"
+        else:
+            d, w = -1.0, dn[1]
     elif up[0] >= 0:
-        d, w = 1.0, up[1]
+        if is_negated(t, up[0]):
+            d, w = -0.8, f"否定{up[1]}"
+        else:
+            d, w = 1.0, up[1]
     else:
         d, w = 0.5, "相关表态"
-    us_cn = has_kw(t, ["美国", "美方", "u.s.", "us ", "特朗普", "trump"]) and has_kw(t, ["中国", "中方", "china", "beijing"])
+    us_cn = has_kw(t, ["美国", "美方", "中美", "美中", "u.s.", "us ", "特朗普", "trump"]) and has_kw(t, ["中国", "中方", "中美", "美中", "china", "beijing"])
     return Event("trade", "tariff", d, f"贸易·{p[1]}{w}", 0.8, extra={"us_cn": us_cn})
 
 
@@ -615,10 +667,15 @@ def _detect_cn_policy(t: str) -> List[Event]:
     out = []
     p = find_kw(t, _PROPERTY)
     if p[0] >= 0:
-        if has_kw(t, _PROP_TIGHT):
-            d, w = -1.0, find_kw(t, _PROP_TIGHT)[1]
-        elif has_kw(t, _PROP_EASE):
-            d, w = 1.0, find_kw(t, _PROP_EASE)[1]
+        ti = find_kw(t, _PROP_TIGHT)
+        ea = find_kw(t, _PROP_EASE)
+        if ti[0] >= 0 and not is_negated(t, ti[0]):
+            d, w = -1.0, ti[1]
+        elif ea[0] >= 0:
+            if is_negated(t, ea[0]):
+                d, w = -0.5, f"未{ea[1]}"
+            else:
+                d, w = 1.0, ea[1]
         elif has_kw(t, _PROP_BAD):
             d, w = -0.6, "数据走弱"
         else:
@@ -745,10 +802,23 @@ def _detect_market(t: str) -> List[Event]:
             continue
         masked = masked[:p[0]] + "　" * (p[2] - p[0]) + masked[p[2]:]
         d, pct, phrase = direction_near(t, p[0], p[2], window=22)
-        if key == "ust" and "收益率" not in t[p[0]:p[2] + 6] and "yield" not in t:
-            d = -d  # "美债涨"=价格涨=收益率跌; 统一按收益率方向
-        if key == "cnh" and phrase in ("走强", "升值", "上涨", "涨"):
-            d = abs(d)
+        if key == "ust":
+            # 局部窗口判断是否明指收益率，防止后半句其他词误触或把美债抛售反判为鸽派
+            local_ust = t[max(0, p[0] - 8):min(len(t), p[2] + 10)]
+            if "收益率" not in local_ust and "yield" not in local_ust:
+                d = -d  # "美债涨"=价格涨=收益率跌; "美债遭抛售"=价格跌=收益率升
+        if key == "cnh":
+            local_fx = t[max(0, p[0] - 8):min(len(t), p[2] + 8)]
+            is_usd_cnh_pair = bool(re.search(r"(美元兑|usd/?cn[hy])", local_fx))
+            if phrase in ("走强", "升值"):
+                d = abs(d)
+            elif phrase in ("走弱", "贬值"):
+                d = -abs(d)
+            elif is_usd_cnh_pair:
+                # 美元兑离岸人民币上涨/拉升 = 美元涨、人民币贬值
+                d = -d
+            elif phrase in ("上涨", "涨"):
+                d = abs(d)
         if d == 0:
             continue
         out.append(Event("market", key, d, f"{name}·{phrase}" + (f" {pct}%" if pct else ""), 0.8,
@@ -1407,6 +1477,17 @@ def _tpl_market(e: Event) -> Dict[str, Any]:
                     markets=[_m("美股", "up" if up else "down", "芯片股"), _m("A股", "up" if up else "down", "半导体映射")],
                     bull=[(S_SEMI, "海外映射"), (S_AI, "海外映射")] if up else [], bear=[] if up else [(S_SEMI, "海外映射"), (S_AI, "海外映射")],
                     chain=["美国芯片股" + ("上涨" if up else "下跌"), "全球半导体情绪传导", "A股半导体/算力次日映射"])
+    if key == "usd":
+        return dict(base, stance="hawkish" if up else "dovish",
+                    headline=f"美元指数{'走强' if up else '走弱'}：{'黄金与新兴市场承压' if up else '黄金与新兴市场获支撑'}",
+                    plain=f"美元指数{mv}。大白话：美元变{'贵' if up else '便宜'}了，全球资金倾向{'回流美元资产，黄金与非美股市承压' if up else '流出美元，利好黄金、大宗商品与新兴市场'}。",
+                    impact="美元走强压制黄金、大宗商品及人民币/A股外资情绪；美元走弱则相反。",
+                    markets=[_m("A股", "down" if up else "up", "外资流向与人民币汇率受影响"),
+                             _m("商品/汇率/债券", "down" if up else "up", "黄金与非美货币" + ("承压" if up else "走强"))],
+                    bull=[] if up else [(S_GOLD, "美元走弱直接提振金价"), (S_CHINA_ADR, "资金回流新兴市场")],
+                    bear=[(S_GOLD, "美元走强压制金价"), (S_CHINA_ADR, "强美元压制外资风险偏好")] if up else [],
+                    chain=[f"美元指数{mv}", "全球美元流动性与汇率重定价", "黄金、人民币与A股外资情绪" + ("承压" if up else "改善")],
+                    gloss=["人民币汇率"])
     if e.extra.get("region") == "foreign":
         return dict(base, stance="risk_on" if up else "risk_off", headline=f"美股{name}{mv}：行情结果，关注背后驱动",
                     plain=f"{name}{mv}。这是行情「结果」而不是「原因」，单看涨跌意义有限，要看是什么推动的（数据、财报还是政策）。",

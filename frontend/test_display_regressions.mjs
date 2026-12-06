@@ -191,8 +191,8 @@ async function main() {
     assert.ok(allCss.includes("@media (max-width: 768px)"));
 
     const shellHtml = fs.readFileSync(path.join(__dirname, "index.html"), "utf8");
-    assert.ok(shellHtml.includes('/static/styles/main.css?v=4.7.0'));
-    assert.ok(shellHtml.includes('type="module" src="/static/main.js?v=4.7.0"'));
+    assert.ok(shellHtml.includes('/static/styles/main.css?v=4.7.1'));
+    assert.ok(shellHtml.includes('type="module" src="/static/main.js?v=4.7.1"'));
     assert.ok(shellHtml.includes('id="tabAtlasView"'));
     assert.ok(shellHtml.includes('id="globalDateBar"'));
     assert.ok(shellHtml.includes('id="globalDateBtn"'));
@@ -1146,6 +1146,32 @@ async function main() {
     assert.match(element("bottomLeftCluesGrid").innerHTML, /极致地量窒息/);
     assert.match(element("macroBottomSignalLink").innerHTML, /25% ~ 40%/);
     assert.doesNotMatch(element("bottomHeroBox").innerHTML + element("macroWaveBanner").innerHTML, /undefined|NaN|高胜率|多头期望/);
+
+    // P0-9 & P1-18: 前端 Wilder RSI 与 MRDI 边界防复发断言
+    const indMod = await import("./core/indicators.js");
+    const mrdiEngineMod = await import("./pages/mrdi/engine.js");
+    const mrdiPageMod = await import("./pages/mrdi/index.js");
+    const flatCloses = new Array(25).fill(100);
+    const upCloses = Array.from({ length: 25 }, (_, i) => 100 + i);
+    const flatRsi = indMod.calcRSI(flatCloses, 14);
+    const upRsi = indMod.calcRSI(upCloses, 14);
+    assert.equal(flatRsi[flatRsi.length - 1], 50, "平盘序列 Wilder RSI 必须为 50");
+    assert.equal(upRsi[upRsi.length - 1], 100, "纯涨序列 Wilder RSI 必须为 100");
+    const maxScore = mrdiEngineMod.scoreMrdiRdCd({
+        rsi: 10, j: -5, deviation: -8, hist: -0.2, prevHist: -0.5,
+        consecutiveDown: 6, consecutiveUp: 0, volRatio: 0.4, chg5d: -12,
+    });
+    assert.ok(maxScore.rd <= 100 && maxScore.cd <= 100, "MRDI RD/CD 得分必须钳位在 [0, 100]");
+    const flatK = Array.from({ length: 50 }, (_, i) => ({
+        date: `2026-10-${String((i % 28) + 1).padStart(2, "0")}`,
+        open: 3000, close: 3000, high: 3000, low: 3000, volume: 0,
+    }));
+    const flatMrdi = mrdiEngineMod.calculateMRDI(flatK);
+    assert.equal(flatMrdi.rd, 0, "无成交平盘不应触发缩量超跌加分");
+    assert.equal(flatMrdi.rdPct, "0.0", "RD=0 时严格小于分位必须为 0.0%");
+    mrdiPageMod.renderMrdiLevels({ supports: [], resistances: [] }, flatK);
+    assert.match(element("mrdiSupportList").innerHTML, /暂无有效支撑带/);
+    assert.match(element("mrdiResistanceList").innerHTML, /暂无有效压力带/);
 
     console.log("PASS: ESM architecture, hash router, active-tab poller, modular CSS, score/ICE/factor/screener/news/intraday/journal/guide/resonance/rebound-picks/volume-pulse/atlas display regressions");
     process.exit(0);

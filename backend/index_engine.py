@@ -102,23 +102,8 @@ class IndexEngine:
                     "volume": vol,
                     "amount": amount
                 }
-            elif len(parts) >= 6:
-                # 降级到简化接口格式
-                price = float(parts[3]) if parts[3] else 0.0
-                chg = float(parts[5]) if parts[5] else 0.0
-                vol = float(parts[6]) * 100 if parts[6] else 0.0
-                amount = float(parts[7]) * 10000 if len(parts) > 7 and parts[7] else 0.0
-                today_str = datetime.now().strftime("%Y-%m-%d")
-                return {
-                    "date": today_str,
-                    "open": price,
-                    "close": price,
-                    "high": price,
-                    "low": price,
-                    "change_pct": chg,
-                    "volume": vol,
-                    "amount": amount
-                }
+            # 完整接口响应段数不足 35 说明报文截断或异常，绝不按 s_ 简化接口错位解析
+            logger.warning(f"Index realtime quote malformed for {symbol}: len={len(parts)}")
         except Exception as e:
             logger.warning(f"Fetch index realtime quote error {symbol}: {e}")
         return None
@@ -143,8 +128,8 @@ class IndexEngine:
         if cached and (time.time() - cached[0]) < self.KLINE_TTL.get(str(scale), 60):
             df_cached = cached[1]
             if cutoff and not df_cached.empty:
-                return df_cached[df_cached["date"].astype(str).str[:10] <= cutoff].reset_index(drop=True)
-            return df_cached
+                return df_cached[df_cached["date"].astype(str).str[:10] <= cutoff].reset_index(drop=True).copy()
+            return df_cached.copy()
 
         url = f"http://money.finance.sina.com.cn/quotes_service/api/json_v2.php/CN_MarketData.getKLineData?symbol={symbol}&scale={scale}&ma=no&datalen={count}"
         df = pd.DataFrame()
@@ -208,12 +193,16 @@ class IndexEngine:
                         df.loc[df.index[-1], "high"] = max(df["high"].iloc[-1], rt["high"])
                     if "low" in rt and rt["low"] > 0:
                         df.loc[df.index[-1], "low"] = min(df["low"].iloc[-1], rt["low"])
+                    if rt.get("volume", 0) > 0:
+                        df.loc[df.index[-1], "volume"] = rt["volume"]
+                    if "change_pct" in rt and rt["change_pct"] is not None:
+                        df.loc[df.index[-1], "change_pct"] = rt["change_pct"]
 
         if not df.empty:
-            self._kline_cache[key] = (time.time(), df)
+            self._kline_cache[key] = (time.time(), df.copy())
         if cutoff and not df.empty:
             df = df[df["date"].astype(str).str[:10] <= cutoff].reset_index(drop=True)
-        return df
+        return df.copy()
 
     def analyze_single_period(self, df: pd.DataFrame, period_name: str) -> Dict[str, Any]:
         """
@@ -240,13 +229,18 @@ class IndexEngine:
         prev_row = df_calc.iloc[-2] if len(df_calc) >= 2 else last_row
 
         c = float(last_row["close"])
-        ma20 = float(last_row.get("ma_20", c))
-        ma60 = float(last_row.get("ma_60", c))
-        dif = float(last_row.get("macd_dif", 0))
-        dea = float(last_row.get("macd_dea", 0))
-        hist = float(last_row.get("macd_hist", 0))
-        kdj_j = float(last_row.get("kdj_j", 50))
-        atr = float(last_row.get("atr", 10.0))
+        ma20_raw = last_row.get("ma_20", np.nan)
+        ma60_raw = last_row.get("ma_60", np.nan)
+        has_ma20 = pd.notna(ma20_raw) and np.isfinite(float(ma20_raw))
+        has_ma60 = pd.notna(ma60_raw) and np.isfinite(float(ma60_raw))
+        ma20 = float(ma20_raw) if has_ma20 else c
+        ma60 = float(ma60_raw) if has_ma60 else ma20
+        dif = float(last_row["macd_dif"]) if pd.notna(last_row.get("macd_dif")) else 0.0
+        dea = float(last_row["macd_dea"]) if pd.notna(last_row.get("macd_dea")) else 0.0
+        hist = float(last_row["macd_hist"]) if pd.notna(last_row.get("macd_hist")) else 0.0
+        kdj_j = float(last_row["kdj_j"]) if pd.notna(last_row.get("kdj_j")) else 50.0
+        atr_raw = last_row.get("atr", np.nan)
+        atr = float(atr_raw) if (pd.notna(atr_raw) and np.isfinite(float(atr_raw)) and float(atr_raw) > 0) else max(c * 0.01, 1e-6)
         vol = float(last_row["volume"])
         # v3.0 口径统一: 量比 = 当根量 / 前5根均量(不含当根), 与 IndicatorEngine.vol_ratio 一致。
         # 原实现分母含当根(vol/vol_ma5), 放量日被自身稀释、缩量日被自身抬高, 且与个股面板口径不同。
@@ -265,13 +259,16 @@ class IndexEngine:
         # 2. 计算方向分 G (-1.0 到 +1.0)
         # v2.2: 将MA20/MA60位置判定从离散阶跃改为ATR标准化的连续平滑函数
         # 消除价格在均线附近窄幅波动时方向分抖动±0.60的问题
-        prev_hist = float(prev_row.get("macd_hist", 0) or 0)
+        prev_hist_raw = prev_row.get("macd_hist", 0.0)
+        prev_hist = float(prev_hist_raw) if pd.notna(prev_hist_raw) else 0.0
         g_score = 0.0
         atr_smooth = max(atr, c * 0.005)  # 防零保护
-        # MA20: 连续平滑评分 [-0.30, +0.30], 远离MA20时趋近满分
-        g_score += 0.30 * float(np.tanh((c - ma20) / (0.5 * atr_smooth)))
-        # MA60: 连续平滑评分 [-0.20, +0.20]
-        g_score += 0.20 * float(np.tanh((ma20 - ma60) / (0.5 * atr_smooth)))
+        # 样本 <60 根时 ma_60 为 NaN；若直接参与 tanh 会将 g_score 污染为 NaN 进而被 min(0.95, nan) 钳位为 +0.95
+        if has_ma20 and has_ma60:
+            g_score += 0.30 * float(np.tanh((c - ma20) / (0.5 * atr_smooth)))
+            g_score += 0.20 * float(np.tanh((ma20 - ma60) / (0.5 * atr_smooth)))
+        elif has_ma20:
+            g_score += 0.50 * float(np.tanh((c - ma20) / (0.5 * atr_smooth)))
         # MACD 项: hist = 2×(DIF−DEA)，"红柱"与"DIF>DEA"是同一条件，只能计一次。
         # 用红柱/绿柱的方向变化(发散/收敛)区分强弱，正负对称，量程 [-0.35, +0.35]
         if hist > 0:
@@ -281,6 +278,8 @@ class IndexEngine:
         if kdj_j < 30: g_score += 0.1 # 超卖酝酿
         elif kdj_j > 90: g_score -= 0.15 # 超买
 
+        if not np.isfinite(g_score):
+            g_score = 0.0
         g_score = max(-0.95, min(0.95, g_score))
         g_sign = "+" if g_score >= 0 else ""
         g_text = f"{g_sign}{g_score:.2f}"

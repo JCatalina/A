@@ -21,6 +21,8 @@ import numpy as np
 import requests
 from requests.adapters import HTTPAdapter
 
+from core.cn_calendar import is_cn_trading_day, now_cn
+
 logger = logging.getLogger(__name__)
 
 try:
@@ -47,11 +49,24 @@ def _full_symbol(code: str) -> str:
     if s.startswith(("sh", "sz", "bj")) and len(s) >= 8:
         return s
     c = _norm_code(s)
+    if c.startswith(("4", "8", "92")):
+        return f"bj{c}"
     if c.startswith(("6", "9", "5")):
         return f"sh{c}"
-    if c.startswith(("4", "8")):
-        return f"bj{c}"
     return f"sz{c}"
+
+
+def _prev_cn_trading_date(ref_date_str: str) -> str:
+    """返回严格早于 ref_date_str 的最近一个 A 股已完成交易日 (YYYY-MM-DD)，杜绝当日收盘日线前视。"""
+    try:
+        d = datetime.strptime(str(ref_date_str)[:10], "%Y-%m-%d").date() - timedelta(days=1)
+    except ValueError:
+        d = now_cn().date() - timedelta(days=1)
+    for _ in range(25):
+        if is_cn_trading_day(d):
+            return d.isoformat()
+        d -= timedelta(days=1)
+    return d.isoformat()
 
 
 def _f(x: Any) -> Optional[float]:
@@ -70,6 +85,18 @@ def _hhmm_to_minutes(t_str: str) -> int:
         return int(s[:2]) * 60 + int(s[2:4])
     except ValueError:
         return -1
+
+
+def _trading_minutes(t_str: str) -> int:
+    """扣除 11:30~13:00 的 90 分钟午休，返回连续交易分钟序号，防止跨午盘瞬间绕过冷却。"""
+    m = _hhmm_to_minutes(t_str)
+    if m < 0:
+        return -1
+    if m >= 13 * 60:
+        return max(0, m - 9 * 60 - 30 - 90)
+    if m > 11 * 60 + 30:
+        return 120
+    return max(0, m - 9 * 60 - 30)
 
 
 def resolve_benchmark_index(code: str) -> Tuple[str, str]:
@@ -241,8 +268,9 @@ def compute_intraday_t_signals(
     """
     norm = _norm_code(code)
     bench_sym, bench_name = resolve_benchmark_index(norm)
+    is_30cm = norm.startswith(("4", "8", "92"))
     is_20cm = norm.startswith(("30", "68"))
-    limit_pct = 20.0 if is_20cm else 10.0
+    limit_pct = 30.0 if is_30cm else (20.0 if is_20cm else 10.0)
 
     if not stock_bars or prev_close is None or prev_close <= 0:
         return {
@@ -340,6 +368,7 @@ def compute_intraday_t_signals(
     for i, bar in enumerate(stock_bars):
         t_str = str(bar["time"])
         mins = _hhmm_to_minutes(t_str)
+        t_mins = _trading_minutes(t_str)
         px = float(bar["price"])
         vwap = float(bar["vwap"])
         vol = float(bar.get("vol") or 0.0)
@@ -415,8 +444,8 @@ def compute_intraday_t_signals(
         right_turn_up = (px > p_prev) and (px >= p_min3 * 1.001)
         right_turn_dn = (px < p_prev) and (px <= p_max3 * 0.999)
 
-        # 1. 做T买点 (T-BUY): 09:40 ~ 14:35 (14:40后防T+1锁仓不发新买点)
-        if mins <= 14 * 60 + 35 and (mins - last_buy_min) >= MIN_COOLDOWN_MINUTES and (mins - last_sell_min) >= REVERSE_COOLDOWN_MINUTES and right_turn_up:
+        # 1. 做T买点 (T-BUY): 09:40 ~ 14:35 (14:40后防T+1锁仓不发新买点，使用扣除午休的连续交易分钟冷却)
+        if mins <= 14 * 60 + 35 and (t_mins - last_buy_min) >= MIN_COOLDOWN_MINUTES and (t_mins - last_sell_min) >= REVERSE_COOLDOWN_MINUTES and right_turn_up:
             near_s1 = (s1_px is not None and abs(px - s1_px) / s1_px <= 0.0045)
             near_dip = (dip_zone is not None and dip_zone[0] * 0.996 <= px <= dip_zone[1] * 1.004)
             pullback_from_high = ((run_high - px) / run_high * 100.0) if run_high > 0 else 0.0
@@ -480,11 +509,11 @@ def compute_intraday_t_signals(
                     "reason": "，".join(reasons),
                     "env_code": env_i,
                 })
-                last_buy_min = mins
+                last_buy_min = t_mins
                 last_buy_px = px
 
         # 2. 做T卖点 (T-SELL): 09:40 ~ 14:50
-        if mins <= 14 * 60 + 50 and (mins - last_sell_min) >= MIN_COOLDOWN_MINUTES and (mins - last_buy_min) >= REVERSE_COOLDOWN_MINUTES and right_turn_dn:
+        if mins <= 14 * 60 + 50 and (t_mins - last_sell_min) >= MIN_COOLDOWN_MINUTES and (t_mins - last_buy_min) >= REVERSE_COOLDOWN_MINUTES and right_turn_dn:
             near_r1 = (r1_px is not None and abs(px - r1_px) / r1_px <= 0.0045)
             near_prev_close = abs(px - prev_close) / prev_close <= 0.005
             low_ref = min(prices[max(0, i - rebound_low_win):max(1, i - 1)])
@@ -547,12 +576,15 @@ def compute_intraday_t_signals(
                     "reason": "，".join(reasons),
                     "env_code": env_i,
                 })
-                last_sell_min = mins
+                last_sell_min = t_mins
                 last_sell_px = px
 
-        # 3. 均价线回踩/受压轻提示 (仅作结构参照, 冷却 30 分钟)
-        if env_i == "PREFER_LONG_T" and (mins - last_vwap_sup_min) >= 30 and (mins <= 14 * 60 + 30):
-            if abs(bias_i) <= 0.25 and prices[i - 1] > vwap * 1.002 and px > prices[i - 1]:
+        # 3. 均价线回踩/受压轻提示 (仅作结构参照, 扣除午休冷却 30 分钟; 修复原 0.05% 窄缝矛盾)
+        if env_i == "PREFER_LONG_T" and i >= 3 and (t_mins - last_vwap_sup_min) >= 30 and (mins <= 14 * 60 + 30):
+            prev_vwap = vwaps_seen[i - 1]
+            was_above = max(prices[max(0, i - 5):i - 1]) > prev_vwap * 1.003 if i >= 3 and prev_vwap > 0 else False
+            prev_near_vwap = prev_vwap > 0 and (-0.0025 <= (prices[i - 1] - prev_vwap) / prev_vwap <= 0.0035)
+            if was_above and prev_near_vwap and px > prices[i - 1] and -0.15 <= bias_i <= 0.65:
                 signals.append({
                     "kind": "VWAP-SUP",
                     "idx": i,
@@ -565,9 +597,12 @@ def compute_intraday_t_signals(
                     "reason": "强势分时回踩VWAP均价线不破企稳",
                     "env_code": env_i,
                 })
-                last_vwap_sup_min = mins
-        elif env_i == "PREFER_SHORT_T" and (mins - last_vwap_res_min) >= 30 and (mins <= 14 * 60 + 45):
-            if abs(bias_i) <= 0.25 and prices[i - 1] < vwap * 0.998 and px < prices[i - 1]:
+                last_vwap_sup_min = t_mins
+        elif env_i == "PREFER_SHORT_T" and i >= 3 and (t_mins - last_vwap_res_min) >= 30 and (mins <= 14 * 60 + 45):
+            prev_vwap = vwaps_seen[i - 1]
+            was_below = min(prices[max(0, i - 5):i - 1]) < prev_vwap * 0.997 if i >= 3 and prev_vwap > 0 else False
+            prev_near_vwap = prev_vwap > 0 and (-0.0035 <= (prices[i - 1] - prev_vwap) / prev_vwap <= 0.0025)
+            if was_below and prev_near_vwap and px < prices[i - 1] and -0.65 <= bias_i <= 0.15:
                 signals.append({
                     "kind": "VWAP-RES",
                     "idx": i,
@@ -580,7 +615,7 @@ def compute_intraday_t_signals(
                     "reason": "弱势反抽VWAP均价线受压回落",
                     "env_code": env_i,
                 })
-                last_vwap_res_min = mins
+                last_vwap_res_min = t_mins
 
     # 汇总最新时点状态
     last_bar = stock_bars[-1]
@@ -809,7 +844,12 @@ class IntradayTEngine:
         full_sym = _full_symbol(norm)
         bench_sym, _ = resolve_benchmark_index(norm)
 
-        # 并发拉取个股与基准指数分时 + 复用日线分析上下文
+        # 严格因果：日线上下文(ATR%、支撑压力带、图谱上下文)一律截断至目标日的前一已完成交易日 (T-1 收盘)
+        # 既彻底杜绝历史回放使用当日收盘价/振幅的前视泄漏，也防止盘中实时随当日振幅重算导致早盘信号闪烁重绘
+        ctx_ref_date = cutoff or now_cn().strftime("%Y-%m-%d")
+        ctx_asof = _prev_cn_trading_date(ctx_ref_date)
+
+        # 并发拉取个股与基准指数分时 + 复用 T-1 日线分析上下文
         def _load_daily_ctx() -> Dict[str, Any]:
             out: Dict[str, Any] = {"name": "", "atr_pct": None, "levels": None, "atlas": None}
             if self.data_fetcher is not None:
@@ -819,7 +859,7 @@ class IntradayTEngine:
                     pass
             if self.scanner_engine is not None:
                 try:
-                    daily_res = self.scanner_engine.analyze_single_stock(norm, period="daily", asof_date=cutoff)
+                    daily_res = self.scanner_engine.analyze_single_stock(norm, period="daily", asof_date=ctx_asof)
                     if isinstance(daily_res, dict):
                         out["name"] = daily_res.get("name") or out["name"]
                         out["levels"] = daily_res.get("clustered_levels")
@@ -836,7 +876,7 @@ class IntradayTEngine:
                     pass
             if self.atlas_picker_engine is not None:
                 try:
-                    out["atlas"] = self.atlas_picker_engine.lookup_stock_atlas_context(norm, target_date=cutoff)
+                    out["atlas"] = self.atlas_picker_engine.lookup_stock_atlas_context(norm, target_date=ctx_asof)
                 except Exception:
                     pass
             return out

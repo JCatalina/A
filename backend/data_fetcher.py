@@ -1,6 +1,7 @@
 import json
 import logging
 import os
+import threading
 import time
 import requests
 import pandas as pd
@@ -81,11 +82,28 @@ class DataFetcher:
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
             "Referer": "https://finance.sina.com.cn"
         })
+        self._http_lock = threading.RLock()
+        self._cache_lock = threading.RLock()
         self._stock_list_cache = None
         self._stock_list_cache_time = 0
         self._float_shares_cache: Dict[str, tuple] = {}  # 流通股本缓存 (code -> (ts, 股), TTL 24h)
         self._indices_cache: Optional[List[Dict[str, Any]]] = None
         self._indices_cache_time = 0.0
+
+    def _http_get(self, url: str, timeout: int = 6):
+        """线程安全的限流 HTTP GET"""
+        with throttled_request(url):
+            with self._http_lock:
+                return self.session.get(url, timeout=timeout)
+
+    @staticmethod
+    def _limit_pct_for_code(code: str) -> float:
+        code = str(code).strip()
+        if code.startswith(('8', '4', '92')):
+            return 30.0
+        if code.startswith(('300', '301', '688', '689')):
+            return 20.0
+        return 10.0
 
     # ------------------------------------------------------------
     # 基础元数据
@@ -121,15 +139,20 @@ class DataFetcher:
     def get_stock_list(self, force_refresh: bool = False) -> List[Dict[str, Any]]:
         """获取股票池最新行情列表（全A股按成交额降序前240只；失败时回退内置字典）"""
         now = time.time()
-        if not force_refresh and self._stock_list_cache and (now - self._stock_list_cache_time < 600):
-            return self._stock_list_cache
+        with self._cache_lock:
+            if not force_refresh and self._stock_list_cache and (now - self._stock_list_cache_time < 600):
+                return self._stock_list_cache
 
         stocks = self._fetch_full_a_list()
         if not stocks:
             stocks = self._fetch_core_list_with_quotes()
 
-        self._stock_list_cache = stocks
-        self._stock_list_cache_time = now
+        # 全为 is_demo 占位行情时不写入 600s 长期缓存，避免行情恢复后长时间卡在假数据
+        has_real = any(not s.get("is_demo") for s in stocks)
+        if has_real:
+            with self._cache_lock:
+                self._stock_list_cache = stocks
+                self._stock_list_cache_time = now
         return stocks
 
     def _fetch_full_a_list(self) -> List[Dict[str, Any]]:
@@ -139,8 +162,7 @@ class DataFetcher:
             for page in range(1, 4):
                 url = ("http://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php/"
                        f"Market_Center.getHQNodeData?page={page}&num=80&sort=amount&asc=0&node=hs_a")
-                with throttled_request(url):
-                    resp = self.session.get(url, timeout=6)
+                resp = self._http_get(url, timeout=6)
                 data = resp.json()
                 if not isinstance(data, list):
                     break
@@ -187,8 +209,7 @@ class DataFetcher:
         try:
             symbols = [f"s_{self._get_symbol_prefix(s['code'])}" for s in stocks]
             url = f"http://qt.gtimg.cn/q={','.join(symbols)}"
-            with throttled_request(url):
-                resp = self.session.get(url, timeout=5)
+            resp = self._http_get(url, timeout=5)
             lines = resp.text.strip().split(";")
             price_map = {}
             for line in lines:
@@ -219,16 +240,16 @@ class DataFetcher:
         腾讯 parts[44] 为流通市值，单位【亿元】：FloatShares = 亿元 × 1e8 / Price
         结果缓存，避免重复请求
         """
-        if code in self._float_shares_cache:
-            ts, cached = self._float_shares_cache[code]
-            if cached > 0 and (time.time() - ts) < self.FLOAT_SHARES_CACHE_TTL:
-                return cached
+        with self._cache_lock:
+            if code in self._float_shares_cache:
+                ts, cached = self._float_shares_cache[code]
+                if cached > 0 and (time.time() - ts) < self.FLOAT_SHARES_CACHE_TTL:
+                    return cached
 
         sym = self._get_symbol_prefix(code)
         url = f"http://qt.gtimg.cn/q={sym}"
         try:
-            with throttled_request(url):
-                resp = self.session.get(url, timeout=4)
+            resp = self._http_get(url, timeout=4)
             resp.encoding = "gbk"
             parts = resp.text.strip().split("~")
             if len(parts) > 44:
@@ -237,7 +258,8 @@ class DataFetcher:
                 if price > 0 and float_cap_yi > 0:
                     float_shares = float_cap_yi * self.TENCENT_FLOATCAP_YI_TO_YUAN / price
                     if 1e6 < float_shares < 5e11:  # 合理流通盘范围校验
-                        self._float_shares_cache[code] = (time.time(), float_shares)
+                        with self._cache_lock:
+                            self._float_shares_cache[code] = (time.time(), float_shares)
                         return float_shares
                     logger.warning(f"Float shares out of sane range for {code}: {float_shares}")
         except Exception as e:
@@ -251,8 +273,7 @@ class DataFetcher:
         sym = self._get_symbol_prefix(code)
         url = f"http://qt.gtimg.cn/q={sym}"
         try:
-            with throttled_request(url):
-                resp = self.session.get(url, timeout=4)
+            resp = self._http_get(url, timeout=4)
             resp.encoding = "gbk"
             text = resp.text.strip()
             parts = text.split("~")
@@ -288,9 +309,8 @@ class DataFetcher:
                     real_turnover = round(vol / float_shares * 100, 4) if float_shares > 0 and vol > 0 else 0.0
                     turnover_provenance = {"status": "estimated", "basis": "current_float_shares"}
 
-                # 涨跌停检测 (主板10%, 创业板/科创板20%)
-                is_kcb_or_cyb = code.startswith(('300', '301', '688', '689'))
-                limit_pct = 20.0 if is_kcb_or_cyb else 10.0
+                # 涨跌停检测 (主板10%, 创业板/科创板20%, 北交所30%)
+                limit_pct = self._limit_pct_for_code(code)
                 change_pct_val = float(parts[32]) if parts[32] else 0.0
                 is_limit_up = change_pct_val >= (limit_pct - 0.5) and price >= prev_close * (1 + limit_pct / 100 - 0.001)
                 is_limit_down = change_pct_val <= -(limit_pct - 0.5) and price <= prev_close * (1 - limit_pct / 100 + 0.001)
@@ -343,7 +363,7 @@ class DataFetcher:
         if not records:
             return pd.DataFrame()
 
-        df = self._build_kline_df(records, vol_unit, float_shares, code)
+        df = self._build_kline_df(records, vol_unit, float_shares, code, period=period)
 
         # 动态合并当日最新实时快照，保证为当天最新数据 (仅日K)
         if period == "daily" and not df.empty:
@@ -357,8 +377,7 @@ class DataFetcher:
                f"param={sym},{kind},,,{count},qfq")
         js = None
         for attempt in range(2):
-            with throttled_request(url):
-                resp = self.session.get(url, timeout=6)
+            resp = self._http_get(url, timeout=6)
             try:
                 js = resp.json()
                 break
@@ -394,8 +413,7 @@ class DataFetcher:
         scale = "240" if period == "daily" else "1200"
         url = (f"http://money.finance.sina.com.cn/quotes_service/api/json_v2.php/"
                f"CN_MarketData.getKLineData?symbol={sym}&scale={scale}&ma=no&datalen={count}")
-        with throttled_request(url):
-            resp = self.session.get(url, timeout=6)
+        resp = self._http_get(url, timeout=6)
         if resp.status_code != 200:
             return []
         raw_data = resp.json()
@@ -415,12 +433,12 @@ class DataFetcher:
         return records
 
     def _build_kline_df(self, records: List[Dict[str, Any]], vol_unit: float,
-                        float_shares: float, code: str) -> pd.DataFrame:
-        """由原始行情记录构建标准K线DataFrame (成交量统一为股, 含涨跌停标记与估算换手率)"""
+                        float_shares: float, code: str, period: str = "daily") -> pd.DataFrame:
+        """由原始行情记录构建标准K线DataFrame (成交量统一为股, 日线含涨跌停标记与估算换手率)"""
         rows = []
         prev_c = None
-        is_kcb_or_cyb = code.startswith(('300', '301', '688', '689'))
-        limit_pct = 20.0 if is_kcb_or_cyb else 10.0
+        limit_pct = self._limit_pct_for_code(code)
+        is_daily = (period == "daily")
         for r in records:
             o, c, h, l = r["o"], r["c"], r["h"], r["l"]
             v = r["v"] * vol_unit  # 统一为股
@@ -435,7 +453,7 @@ class DataFetcher:
 
             is_limit_up = False
             is_limit_down = False
-            if prev_c and prev_c > 0:
+            if is_daily and prev_c and prev_c > 0:
                 is_limit_up = chg_pct >= (limit_pct - 0.5) and c >= prev_c * (1 + limit_pct / 100 - 0.001)
                 is_limit_down = chg_pct <= -(limit_pct - 0.5) and c <= prev_c * (1 - limit_pct / 100 + 0.001)
 
@@ -513,12 +531,16 @@ class DataFetcher:
                 "status": "unknown", "basis": "mixed",
                 "note": "历史序列合并了实时快照，整段历史换手口径未重新验证。"
             }
-        last_k_date = str(df["date"].iloc[-1])
-        if last_k_date != rt["date"]:
+        last_k_date = str(df["date"].iloc[-1])[:10]
+        rt_date = str(rt["date"])[:10]
+        if rt_date < last_k_date:
+            # 滞后/旧日期快照禁止追加或回写最新交易日
+            return df
+        if rt_date > last_k_date:
             if rt["volume"] <= 0:
                 return df  # 未成交(停牌/集合竞价前)，不追加零量K线
             new_row = {
-                "date": rt["date"],
+                "date": rt_date,
                 "open": rt["open"],
                 "close": rt["close"],
                 "high": max(rt["high"], rt["close"]),
@@ -534,7 +556,7 @@ class DataFetcher:
             merged.attrs = metadata
             return merged
 
-        # 最后一根已是当日: 动态刷新最新价、高低点与量能
+        # 最后一根已是当日: 动态刷新最新价、高低点、量能与涨跌停标记
         i = df.index[-1]
         df.loc[i, "close"] = rt["close"]
         df.loc[i, "high"] = max(df["high"].iloc[-1], rt["high"])
@@ -543,6 +565,8 @@ class DataFetcher:
             df.loc[i, "volume"] = rt["volume"]
         df.loc[i, "turnover"] = rt.get("turnover", df["turnover"].iloc[-1])
         df.loc[i, "change_pct"] = rt["change_pct"]
+        df.loc[i, "is_limit_up"] = bool(rt.get("is_limit_up", False))
+        df.loc[i, "is_limit_down"] = bool(rt.get("is_limit_down", False))
         if rt.get("amount", 0) > 0:
             df.loc[i, "amount"] = rt["amount"]
         df.attrs = metadata
@@ -554,13 +578,13 @@ class DataFetcher:
     def get_market_indices(self) -> List[Dict[str, Any]]:
         """获取大盘核心指数（上证指数、深证成指、创业板指、科创50）; 15s 快照缓存"""
         now = time.time()
-        if self._indices_cache and (now - self._indices_cache_time) < self.INDICES_SNAPSHOT_TTL:
-            return self._indices_cache
+        with self._cache_lock:
+            if self._indices_cache and (now - self._indices_cache_time) < self.INDICES_SNAPSHOT_TTL:
+                return self._indices_cache
 
         url = "http://qt.gtimg.cn/q=s_sh000001,s_sz399001,s_sz399006,s_sh000688"
         try:
-            with throttled_request(url):
-                resp = self.session.get(url, timeout=5)
+            resp = self._http_get(url, timeout=5)
             lines = resp.text.strip().split(";")
             indices = []
             name_map = {
@@ -582,12 +606,13 @@ class DataFetcher:
                         "price": float(parts[3]) if parts[3] else 0.0,
                         "change_pct": float(parts[5]) if parts[5] else 0.0,
                         "change_amt": float(parts[4]) if parts[4] else 0.0,
-                        "volume": float(parts[6]) * self.TENCENT_VOL_HAND_TO_SHARE if parts[6] else 0.0,
+                        "volume": float(parts[6]) * self.TENCENT_VOL_HAND_TO_SHARE if len(parts) > 6 and parts[6] else 0.0,
                         "amount": float(parts[7]) * self.TENCENT_AMOUNT_WAN_TO_YUAN if len(parts) > 7 and parts[7] else 0.0
                     })
             if indices:
-                self._indices_cache = indices
-                self._indices_cache_time = now
+                with self._cache_lock:
+                    self._indices_cache = indices
+                    self._indices_cache_time = now
                 return indices
         except Exception as e:
             logger.warning(f"Fetch indices error: {e}")

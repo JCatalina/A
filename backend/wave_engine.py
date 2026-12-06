@@ -137,6 +137,9 @@ def _extract_zigzag_pivots(bars: List[Dict[str, Any]], rev_pct: float) -> List[D
         up_move = (hi - first_l) / first_l if first_l > 0 else 0.0
         dn_move = (first_h - lo) / first_h if first_h > 0 else 0.0
         if up_move >= rev_pct and dn_move < rev_pct:
+            # 禁止同根 K 线既写确认拐点又写候选拐点导致垂直重绘
+            if first_l_idx == i:
+                continue
             direction = 1
             pivots = [{
                 "index": first_l_idx,
@@ -148,6 +151,8 @@ def _extract_zigzag_pivots(bars: List[Dict[str, Any]], rev_pct: float) -> List[D
             cand_idx, cand_price = i, hi
             break
         if dn_move >= rev_pct and up_move < rev_pct:
+            if first_h_idx == i:
+                continue
             direction = -1
             pivots = [{
                 "index": first_h_idx,
@@ -159,7 +164,9 @@ def _extract_zigzag_pivots(bars: List[Dict[str, Any]], rev_pct: float) -> List[D
             cand_idx, cand_price = i, lo
             break
         if up_move >= rev_pct and dn_move >= rev_pct:
-            if first_l_idx <= first_h_idx:
+            # 同根双边同时达标时，按实体方向/索引先后只确认较早一端，避免同一 index 写入多个拐点
+            bullish_bar = bars[i]["close"] >= bars[i]["open"]
+            if first_l_idx < first_h_idx:
                 direction = -1
                 pivots = [{
                     "index": first_l_idx,
@@ -167,15 +174,20 @@ def _extract_zigzag_pivots(bars: List[Dict[str, Any]], rev_pct: float) -> List[D
                     "price": first_l,
                     "kind": "L",
                     "confirmed": True,
-                }, {
-                    "index": first_h_idx,
-                    "date": bars[first_h_idx]["date"],
-                    "price": first_h,
-                    "kind": "H",
-                    "confirmed": True,
                 }]
-                cand_idx, cand_price = i, lo
-            else:
+                if first_h_idx < i:
+                    pivots.append({
+                        "index": first_h_idx,
+                        "date": bars[first_h_idx]["date"],
+                        "price": first_h,
+                        "kind": "H",
+                        "confirmed": True,
+                    })
+                    cand_idx, cand_price = i, lo
+                else:
+                    direction = 1
+                    cand_idx, cand_price = i, hi
+            elif first_h_idx < first_l_idx:
                 direction = 1
                 pivots = [{
                     "index": first_h_idx,
@@ -183,19 +195,34 @@ def _extract_zigzag_pivots(bars: List[Dict[str, Any]], rev_pct: float) -> List[D
                     "price": first_h,
                     "kind": "H",
                     "confirmed": True,
-                }, {
-                    "index": first_l_idx,
-                    "date": bars[first_l_idx]["date"],
-                    "price": first_l,
-                    "kind": "L",
-                    "confirmed": True,
                 }]
-                cand_idx, cand_price = i, hi
+                if first_l_idx < i:
+                    pivots.append({
+                        "index": first_l_idx,
+                        "date": bars[first_l_idx]["date"],
+                        "price": first_l,
+                        "kind": "L",
+                        "confirmed": True,
+                    })
+                    cand_idx, cand_price = i, hi
+                else:
+                    direction = -1
+                    cand_idx, cand_price = i, lo
+            else:
+                # first_l_idx == first_h_idx (同根宽幅初始化)：按收盘方向确立初始单边
+                if bullish_bar:
+                    direction = 1
+                    pivots = [{"index": first_l_idx, "date": bars[first_l_idx]["date"], "price": first_l, "kind": "L", "confirmed": True}]
+                    cand_idx, cand_price = (i, hi) if i > first_l_idx else (i, hi)
+                else:
+                    direction = -1
+                    pivots = [{"index": first_h_idx, "date": bars[first_h_idx]["date"], "price": first_h, "kind": "H", "confirmed": True}]
+                    cand_idx, cand_price = (i, lo) if i > first_h_idx else (i, lo)
             break
     else:
         return []
 
-    start_pos = cand_idx + 1
+    start_pos = max(cand_idx + 1, pivots[-1]["index"] + 1)
     for i in range(start_pos, n):
         hi = bars[i]["high"]
         lo = bars[i]["low"]
@@ -230,27 +257,41 @@ def _extract_zigzag_pivots(bars: List[Dict[str, Any]], rev_pct: float) -> List[D
                 cand_idx = i
                 cand_price = hi
 
-    # 追加当前尚未完全反转确认的末端极值/最新价 (在途演化点)
-    last_confirmed_idx = pivots[-1]["index"]
+    # 追加当前尚未完全反转确认的末端极值/最新价 (在途演化点，严格保证高低价方向不倒挂)
+    last_confirmed = pivots[-1]
+    last_confirmed_idx = last_confirmed["index"]
     if cand_idx > last_confirmed_idx:
-        pivots.append({
-            "index": cand_idx,
-            "date": bars[cand_idx]["date"],
-            "price": cand_price,
-            "kind": "H" if direction == 1 else "L",
-            "confirmed": False,
-        })
+        end_kind = "H" if direction == 1 else "L"
+        valid_dir = (end_kind == "H" and cand_price > last_confirmed["price"]) or (
+            end_kind == "L" and cand_price < last_confirmed["price"]
+        )
+        if valid_dir:
+            pivots.append({
+                "index": cand_idx,
+                "date": bars[cand_idx]["date"],
+                "price": cand_price,
+                "kind": end_kind,
+                "confirmed": False,
+            })
     elif last_confirmed_idx < n - 1:
-        # 若最后拐点不在最后一根，用最新收盘作为在途延伸
         last_bar = bars[-1]
-        next_kind = "H" if pivots[-1]["kind"] == "L" else "L"
-        pivots.append({
-            "index": n - 1,
-            "date": last_bar["date"],
-            "price": last_bar["close"],
-            "kind": next_kind,
-            "confirmed": False,
-        })
+        next_kind = "H" if last_confirmed["kind"] == "L" else "L"
+        if next_kind == "H" and last_bar["high"] > last_confirmed["price"]:
+            pivots.append({
+                "index": n - 1,
+                "date": last_bar["date"],
+                "price": last_bar["close"] if last_bar["close"] > last_confirmed["price"] else last_bar["high"],
+                "kind": "H",
+                "confirmed": False,
+            })
+        elif next_kind == "L" and last_bar["low"] < last_confirmed["price"]:
+            pivots.append({
+                "index": n - 1,
+                "date": last_bar["date"],
+                "price": last_bar["close"] if last_bar["close"] < last_confirmed["price"] else last_bar["low"],
+                "kind": "L",
+                "confirmed": False,
+            })
 
     return pivots
 
@@ -487,42 +528,42 @@ class WaveEngine:
                         "abc": abc_up,
                     }
 
-        # 2) 独立 5 浪 (末尾 6 点)
+        # 2) 独立 5 浪 (末尾 6 点，满足艾略特三大铁律结构更严密，赋予高于 4 点 ABC 的优先权重)
         if len(pivots) >= 6:
             seg6 = pivots[-6:]
             imp_up = _check_impulse_up(seg6)
-            if imp_up and (best_candidate is None or imp_up["score"] > best_candidate["score"]):
+            if imp_up and (best_candidate is None or (imp_up["score"] + 1.2) > best_candidate["score"]):
                 best_candidate = {
                     "mode": "impulse_up",
-                    "score": imp_up["score"],
+                    "score": imp_up["score"] + 1.2,
                     "pts": seg6,
                     "imp": imp_up,
                 }
             imp_dn = _check_impulse_down(seg6)
-            if imp_dn and (best_candidate is None or imp_dn["score"] > best_candidate["score"]):
+            if imp_dn and (best_candidate is None or (imp_dn["score"] + 1.2) > best_candidate["score"]):
                 best_candidate = {
                     "mode": "impulse_down",
-                    "score": imp_dn["score"],
+                    "score": imp_dn["score"] + 1.2,
                     "pts": seg6,
                     "imp": imp_dn,
                 }
 
-        # 3) 独立 ABC (末尾 4 点)
+        # 3) 独立 ABC (末尾 4 点，不再叠加人为 +0.4 偏置覆盖完整 5 浪推动)
         if len(pivots) >= 4:
             seg4 = pivots[-4:]
             abc_dn = _check_abc_down(seg4)
-            if abc_dn and (best_candidate is None or (abc_dn["score"] + 0.4) > best_candidate["score"]):
+            if abc_dn and (best_candidate is None or abc_dn["score"] > best_candidate["score"]):
                 best_candidate = {
                     "mode": "correction_abc_down",
-                    "score": abc_dn["score"] + 0.4,
+                    "score": abc_dn["score"],
                     "pts": seg4,
                     "abc": abc_dn,
                 }
             abc_up = _check_abc_up(seg4)
-            if abc_up and (best_candidate is None or (abc_up["score"] + 0.4) > best_candidate["score"]):
+            if abc_up and (best_candidate is None or abc_up["score"] > best_candidate["score"]):
                 best_candidate = {
                     "mode": "bounce_abc_up",
-                    "score": abc_up["score"] + 0.4,
+                    "score": abc_up["score"],
                     "pts": seg4,
                     "abc": abc_up,
                 }

@@ -28,7 +28,8 @@ def compute_sentiment_score(
 
     if is_prev:
         up_ratio = br.get("prev_up_ratio")
-        gt5_share = None
+        p_gt5, p_lt5 = br.get("prev_gt5"), br.get("prev_lt5")
+        gt5_share = (p_gt5 / (p_gt5 + p_lt5) * 100) if (p_gt5 is not None and p_lt5 is not None and (p_gt5 + p_lt5) > 0) else None
         same_ratio = None
         main_net = cf.get("prev_main_yi")
         main_attack = []
@@ -111,11 +112,14 @@ def compute_sentiment_score(
     else:
         label = "高热 · 亢奋"
 
+    used_dims = sum(1 for c in components if c["available"])
     return {
         "available": True,
         "score": final_score,
         "label": label,
-        "used_dims": sum(1 for c in components if c["available"]),
+        "used_dims": used_dims,
+        "used_weight": round(used_weight, 2),
+        "low_coverage": (used_weight < 0.5 or used_dims < 3),
         "components": components,
     }
 
@@ -159,8 +163,11 @@ def evaluate_participation_decision(
     elif (dt_n is not None and dt_n >= 6) or (lt5_n is not None and lt5_n > 150):
         g1 = ("warn", "警戒", f"跌停 {dt_n if dt_n is not None else '—'} 家 / 大跌 {lt5_n if lt5_n is not None else '—'} 家",
               "局部存在亏钱效应，避免追高高位股")
+    elif dt_n is None or lt5_n is None:
+        g1 = ("warn", "缺口", f"跌停 {dt_n if dt_n is not None else '—'} 家 / 大跌 {lt5_n if lt5_n is not None else '—'} 家",
+              "亏钱效应仅单侧可读，缺失侧无法排除风险，暂不给绿灯")
     else:
-        g1 = ("pass", "通过", f"跌停 {dt_n if dt_n is not None else '—'} 家 / 大跌 {lt5_n if lt5_n is not None else '—'} 家",
+        g1 = ("pass", "通过", f"跌停 {dt_n} 家 / 大跌 {lt5_n} 家",
               "市场无明显恐慌杀跌，亏钱效应可控")
     gates.append({
         "key": "loss_gate", "name": "1. 亏钱效应红线", "status": g1[0], "status_label": g1[1],
@@ -197,10 +204,11 @@ def evaluate_participation_decision(
     sr = lt.get("seal_rate")
     zt_n = lt.get("limit_up") or 0
     zb_n = lt.get("broken") or 0
-    rule3 = "绿: 封板率≥72% ｜ 黄: 60%≤封板率<72% ｜ 红(熔断): 封板率<60%或炸板数>涨停数×0.6"
+    # 封板率 sr = zt / (zt + zb) < 60% 代数等价于 zb > zt * (2/3)，避免原 zb > 0.6*zt 与黄灯 60%~72% 冲突
+    rule3 = "绿: 封板率≥72% ｜ 黄: 60%≤封板率<72% ｜ 红(熔断): 封板率<60%（即炸板数>涨停数×2/3）"
     if sr is None:
         g3 = ("warn", "缺口", "封板率暂缺", "涨停稳定性未知")
-    elif sr < 60.0 or (zt_n > 0 and zb_n > zt_n * 0.6):
+    elif sr < 60.0:
         g3 = ("block", "熔断", f"封板率 {sr:.1f}%（涨停{zt_n} / 炸板{zb_n}）", "大量涨停板被砸开，资金分歧剧烈、接盘意愿弱")
     elif sr >= 72.0:
         g3 = ("pass", "通过", f"封板率 {sr:.1f}%（涨停{zt_n} / 炸板{zb_n}）", "封板意愿坚定，盘面承接力强")
@@ -217,10 +225,14 @@ def evaluate_participation_decision(
     est_yi = tv.get("estimated_full_yi") if tv.get("available") else None
     up_ratio = br.get("up_ratio") if br.get("available") else None
     rule4 = "绿: 同刻量比≥0.95且预计≥8000亿 ｜ 黄: 同刻量比<0.95或预计<8000亿 ｜ 红(熔断): 同刻放量>20%且上涨占比<35%(放量派发)"
-    if same_ratio is None:
-        g4 = ("warn", "缺口", "分时量比暂缺", "量能对比缺失")
+    if same_ratio is None or tv.get("partial_market"):
+        g4 = ("warn", "缺口", "分时量比暂缺或单市口径不完整", "量能对比缺失")
+    elif tv.get("early_estimate"):
+        g4 = ("warn", "采样中", f"早盘前5分同刻量比 {same_ratio:.2f}x", "开盘前5分钟量能推算波动极大，暂不作为硬阈值放行")
     elif same_ratio > 1.20 and up_ratio is not None and up_ratio < 35.0:
         g4 = ("block", "熔断", f"同刻量比 {same_ratio:.2f}x（上涨占比 {up_ratio:.1f}%）", "放量普跌疑似资金高位派发，严防接盘")
+    elif same_ratio > 1.20 and up_ratio is None:
+        g4 = ("warn", "缺口", f"同刻量比 {same_ratio:.2f}x（上涨占比暂缺）", "显著放量但缺少涨跌分布，无法排除放量派发")
     elif same_ratio >= 0.95 and (est_yi is None or est_yi >= 8000):
         est_txt = f"预计 {est_yi / 1e4:.2f}万亿" if est_yi else "量能达标"
         g4 = ("pass", "通过", f"同刻量比 {same_ratio:.2f}x · {est_txt}", "场内交投活跃、增量资金承接充足")
@@ -262,9 +274,10 @@ def evaluate_participation_decision(
     peak_score = max(scores_hist_with_cur) if scores_hist_with_cur else None
     drawdown = _r(peak_score - sc_t, 1) if (peak_score is not None and sc_t is not None) else None
     rule6 = "绿: 较日内峰值回落<8分 ｜ 黄: 回落8~12分 ｜ 红(熔断): 回落≥12分(盘中情绪跳水)"
-    if len(scores_hist) < 2 or drawdown is None:
-        g6 = ("pass", "采样中", f"轨迹 {len(scores_hist)} 点（回落 {drawdown if drawdown is not None else 0:.1f} 分）",
-              "盘中轨迹样本积累中（≥2个5分钟节点后触发动态回落检测）")
+    g6_sampling = (len(scores_hist) < 2 or drawdown is None)
+    if g6_sampling:
+        g6 = ("warn", "采样中", f"轨迹 {len(scores_hist)} 点（回落 {drawdown if drawdown is not None else 0:.1f} 分）",
+              "盘中轨迹样本不足2个节点，暂无法确认情绪稳定性（采样完成前不触发积极顺势）")
     elif drawdown >= 12.0:
         g6 = ("block", "熔断", f"峰值 {peak_score:.1f} → 当前 {sc_t:.1f}（回落 {drawdown:.1f} 分）",
               "盘中情绪冲高跳水/持续恶化，极易午后炸板吃面")
@@ -324,8 +337,15 @@ def evaluate_participation_decision(
         level = "cautious"
         title = "高度谨慎 · 多看少动"
         position = "≤ 20% (仅观察不追高)"
-        headline = f"虽未触及红灯熔断，但存在 {len(warn_gates)} 项警戒信号（{ '、'.join(g['name'].split('. ')[1] for g in warn_gates[:2]) }），赚钱效应不稳，不建议重仓或追涨。"
-    elif len(warn_gates) == 0 and sc_t is not None and sc_t >= 70.0 and cycle_stage != "高潮过热期" and main_attack:
+        cautious_reasons = []
+        if warn_gates:
+            cautious_reasons.append(f"存在 {len(warn_gates)} 项警戒信号（{'、'.join(g['name'].split('. ')[1] for g in warn_gates[:2])}）")
+        if sc_t is not None and sc_t < 50.0:
+            cautious_reasons.append(f"情绪温度 {sc_t:.1f} 分偏冷")
+        if weight_divergence:
+            cautious_reasons.append("出现权重虚涨背离")
+        headline = "虽未触及红灯熔断，但" + "、".join(cautious_reasons) + "，赚钱效应不稳，不建议重仓或追涨。"
+    elif len(warn_gates) == 0 and not g6_sampling and not score_today.get("low_coverage") and sc_t is not None and sc_t >= 70.0 and cycle_stage != "高潮过热期" and main_attack:
         level = "active"
         title = "积极顺势 · 聚焦主线"
         position = "50% ~ 70% (顺势做强)"
@@ -349,6 +369,8 @@ def evaluate_participation_decision(
         warnings.append(f"昨日涨停股今日出现 {lt['nuke_count']} 只跌超 -7% 核按钮，高位接力务必设止损")
     if cf.get("available") and main_net is not None and main_net < -200:
         warnings.append(f"大盘主力资金大幅净流出 {abs(main_net):.0f} 亿")
+    if score_today.get("low_coverage"):
+        warnings.append(f"情绪温度仅采集到 {score_today.get('used_dims', 0)}/6 个维度，已禁用积极顺势档位")
     if cycle_stage == "高潮过热期":
         warnings.append("情绪处于高潮区间，后排跟风股次日分化概率加大")
 
@@ -385,9 +407,10 @@ def _build_compare_rows(
     def _add(cat: str, name: str, t_val: Optional[float], p_val: Optional[float],
              fmt: Callable[[float], str], diff_fmt: Callable[[float], str],
              signal_fn: Callable[[Optional[float], Optional[float]], str],
-             invert_tone: bool = False, note: str = "") -> None:
+             invert_tone: bool = False, note: str = "",
+             p_fmt: Optional[Callable[[float], str]] = None) -> None:
         t_str = fmt(t_val) if t_val is not None else "—"
-        p_str = fmt(p_val) if p_val is not None else "—"
+        p_str = (p_fmt or fmt)(p_val) if p_val is not None else "—"
         if t_val is not None and p_val is not None:
             d = t_val - p_val
             d_str = diff_fmt(d)
@@ -416,9 +439,10 @@ def _build_compare_rows(
 
     lt, lp = lim_today or {}, lim_prev or {}
     _add("涨停生态", "涨停家数 (含20cm)", lt.get("limit_up"), lp.get("limit_up"),
-         lambda v: f"{int(v)}家" + (f" (20cm:{lt.get('limit_up_20cm', 0)})" if v == lt.get("limit_up") else f" (20cm:{lp.get('limit_up_20cm', 0)})"),
+         lambda v: f"{int(v)}家 (20cm:{lt.get('limit_up_20cm') if lt.get('limit_up_20cm') is not None else '—'})",
          lambda d: f"{int(d):+d}家",
-         lambda a, b: "活跃扩张" if (a or 0) >= 60 else ("偏冷" if (a or 0) < 30 else "常态"))
+         lambda a, b: "活跃扩张" if (a or 0) >= 60 else ("偏冷" if (a or 0) < 30 else "常态"),
+         p_fmt=lambda v: f"{int(v)}家 (20cm:{lp.get('limit_up_20cm') if lp.get('limit_up_20cm') is not None else '—'})")
     _add("涨停生态", "跌停家数", lt.get("limit_down"), lp.get("limit_down"),
          lambda v: f"{int(v)}家", lambda d: f"{int(d):+d}家",
          lambda a, b: "亏钱红线熔断" if (a or 0) >= 15 else ("警戒" if (a or 0) >= 6 else "风险可控"),

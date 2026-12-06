@@ -462,14 +462,19 @@ def compute_volume_pulse(
         skip_ratio_for_short_forming = False
 
         if is_live_today and idx == len(today_raw) - 1:
+            now_aware = now_dt if now_dt.tzinfo is not None else now_dt.replace(tzinfo=SHANGHAI_TZ)
             slot_end = datetime.strptime(f"{today_date} {slot_time}", "%Y-%m-%d %H:%M").replace(tzinfo=SHANGHAI_TZ)
             slot_start = slot_end - timedelta(minutes=5)
-            elapsed = (now_dt - slot_start).total_seconds()
-            if 0 <= elapsed < 290:
+            elapsed = (now_aware - slot_start).total_seconds()
+            if -30 <= elapsed < 290:
                 is_forming = True
-                if elapsed < 60:
+                if slot_time == "09:35":
+                    # 09:35 首根包含 09:25 集合竞价瞬间放量，禁止线性放大以免虚高 3~5 倍
                     skip_ratio_for_short_forming = True
-                    forming_note = f"当前 K 线刚开槽 {int(elapsed)}s（<60s 样本过短不放大）"
+                    forming_note = "开盘首根 09:35 含集合竞价量，待 09:35 收槽后计算量比"
+                elif elapsed < 60:
+                    skip_ratio_for_short_forming = True
+                    forming_note = f"当前 K 线刚开槽 {max(0, int(elapsed))}s（<60s 样本过短不放大）"
                 else:
                     scale_factor = 300.0 / elapsed
                     effective_vol = b["volume"] * scale_factor
@@ -614,15 +619,20 @@ def summarize_cross_indices(indices_map: Dict[str, Dict[str, Any]]) -> Dict[str,
             "bleed_count": 0,
         }
 
-    # 按质比（次按今日涨跌幅）找最健康/带量最强指数与最弱指数
-    ranked = sorted(
-        valid_list,
-        key=lambda x: (
-            x["quality_ratio"] if x["quality_ratio"] is not None else -1.0,
-            x["today_cum_pct"] if x["today_cum_pct"] is not None else -99.0,
-        ),
-        reverse=True,
-    )
+    # 按强弱优先级（单边上涨最高、单边下跌最低）+ 质比 + 今日涨跌幅排序，防止 unilateral_up 因 quality_ratio=None 被置底成最弱指数
+    def _rank_key(x: Dict[str, Any]) -> Tuple[int, float, float]:
+        code = (x.get("verdict") or {}).get("code") or ""
+        qr = x.get("quality_ratio")
+        pct = x.get("today_cum_pct") if x.get("today_cum_pct") is not None else -99.0
+        if code == "unilateral_up":
+            return (2, 99.0, pct)
+        if code == "unilateral_down":
+            return (0, 0.0, pct)
+        if qr is not None:
+            return (1, float(qr), pct)
+        return (1, -1.0, pct)
+
+    ranked = sorted(valid_list, key=_rank_key, reverse=True)
     lead = ranked[0]
     weak = ranked[-1]
     healthy_tones = {"bull", "bull_mild"}
@@ -636,19 +646,21 @@ def summarize_cross_indices(indices_map: Dict[str, Dict[str, Any]]) -> Dict[str,
     small_list = [x for x in valid_list if x["symbol"] in ("sz399006", "sh000688", "sh000852") and x["today_cum_pct"] is not None]
     small_avg_pct = float(np.mean([x["today_cum_pct"] for x in small_list])) if small_list else None
 
+    lead_pct_s = f"{lead['today_cum_pct']:+.2f}%" if lead.get("today_cum_pct") is not None else "--"
+    weak_pct_s = f"{weak['today_cum_pct']:+.2f}%" if weak.get("today_cum_pct") is not None else "--"
+
     if healthy_count >= 4:
-        headline = f"五指数普适性带量上攻（{healthy_count}/5 呈量价正向结构），{lead['name']} 质比最高（{lead['quality_ratio'] or '--'}x）领跑。"
+        qr_s = f"{lead['quality_ratio']}x" if lead.get("quality_ratio") is not None else "单边上攻"
+        headline = f"五指数普适性带量上攻（{healthy_count}/5 呈量价正向结构），{lead['name']} 表现最强（{qr_s}）领跑。"
     elif bleed_count >= 4:
         headline = f"五指数普遍放量承压（{bleed_count}/5 抛压占优），仅留意 {lead['name']} 是否率先止跌。"
     elif div_count >= 2:
-        headline = f"盘面拉砸剧烈分歧（{div_count}/5 指数多空放量对决），领涨主引擎为 {lead['name']}（{lead['today_cum_pct']:+.2f}%）。"
+        headline = f"盘面拉砸剧烈分歧（{div_count}/5 指数多空放量对决），领涨主引擎为 {lead['name']}（{lead_pct_s}）。"
     elif sh_pct is not None and small_avg_pct is not None and small_avg_pct - sh_pct >= 0.8:
         headline = f"成长与中小盘弹性全面占优（创指/科创/中证1000 均涨 {small_avg_pct:+.2f}% vs 上证 {sh_pct:+.2f}%），聚焦 {lead['name']} 带量方向。"
     elif sh_pct is not None and small_avg_pct is not None and sh_pct - small_avg_pct >= 0.6:
         headline = f"权重护盘特征明显（上证 {sh_pct:+.2f}% 强于中小成长均值 {small_avg_pct:+.2f}%），警惕小票题材抽血。"
     else:
-        lead_pct_s = f"{lead['today_cum_pct']:+.2f}%" if lead["today_cum_pct"] is not None else "--"
-        weak_pct_s = f"{weak['today_cum_pct']:+.2f}%" if weak["today_cum_pct"] is not None else "--"
         headline = f"结构分化运行：{lead['name']}（{lead_pct_s}）量价居前，{weak['name']}（{weak_pct_s}）相对偏缓。"
 
     return {
@@ -700,6 +712,17 @@ class VolumePulseEngine:
         trade_date = data.get("trade_date")
         if not trade_date:
             return None
+        # 校验五指数齐备且已完成 15:00 收盘（无 forming bar），严禁盘中半残数据固化为历史存档
+        indices_map = data.get("indices") or {}
+        ok_items = [v for v in indices_map.values() if isinstance(v, dict) and v.get("status") == "ok"]
+        if len(ok_items) < len(PULSE_INDICES):
+            logger.info("Skip volume_pulse archive for %s: only %d/%d indices ready", trade_date, len(ok_items), len(PULSE_INDICES))
+            return None
+        for item in ok_items:
+            bars = item.get("bars") or []
+            if not bars or bars[-1].get("time") != "15:00" or bars[-1].get("is_forming"):
+                logger.info("Skip volume_pulse archive for %s: intraday not closed yet", trade_date)
+                return None
         path = self._pulse_disk_path(trade_date)
         if not force and os.path.exists(path):
             return data

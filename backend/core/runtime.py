@@ -78,6 +78,7 @@ class ServiceContainer:
             global_style_engine=self.global_style_engine,
             market_report=self.market_report,
             data_fetcher=self.data_fetcher,
+            resonance_engine=self.resonance_engine,
         )
 
 

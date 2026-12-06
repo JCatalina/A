@@ -484,6 +484,9 @@ def _prep_symbol(feat: pd.DataFrame) -> Dict[str, Any]:
         "dates": dates, "closes": closes, "highs": highs, "lows": lows,
         "day_close": day_close, "day_list": day_list, "day_idx": day_idx, "day_pct": day_pct,
         "raw_confirm": feat["raw_confirm"].to_numpy() if "raw_confirm" in feat.columns else (feat["state"] == "confirm").to_numpy(),
+        "confirm_active": (feat["state"] == "confirm").to_numpy() if "state" in feat.columns else (
+            feat["raw_confirm"].to_numpy() if "raw_confirm" in feat.columns else np.zeros(len(closes), dtype=bool)
+        ),
         "extended": feat["extended"].to_numpy() if "extended" in feat.columns else np.zeros(len(closes), dtype=bool),
     }
 
@@ -566,11 +569,11 @@ def backtest_resonance(feats: Dict[str, pd.DataFrame], period: str,
         for k in horizons:
             if bk["rets"].get(k) is not None:
                 baseline_rets[k].append(bk["rets"][k])
-        # 对齐实时口径: 近 2 根内触发首次拐头(raw_confirm)且当根未超买(not extended)
+        # 对齐实时口径: 近 2 根内触发首次拐头(raw_confirm)且当根仍保持有效确认(confirm_active, 未破MA5且未超买)
         confs = []
         for s, sp in prepared.items():
             pi = sp["pos"][ts]
-            if not sp["extended"][pi] and sp["raw_confirm"][max(0, pi - 1):pi + 1].any():
+            if not sp["extended"][pi] and sp["confirm_active"][pi] and sp["raw_confirm"][max(0, pi - 1):pi + 1].any():
                 confs.append(s)
         if len(confs) >= CONFIRM_MIN_INDICES and any(s in SMALL_CAP_SYMBOLS for s in confs):
             # 点时间权重护盘伪低点过滤 (与实时规则保持同口径)
@@ -604,15 +607,16 @@ def backtest_resonance(feats: Dict[str, pd.DataFrame], period: str,
     for k in horizons:
         ev_vals = [e["rets"][k] for e in events if e["rets"].get(k) is not None]
         es, bs = _summ(ev_vals), _summ(baseline_rets[k])
+        k_insuff = insufficient or (es["n"] < min_samples)
         rows.append({
             "k": k, "n": es["n"],
-            "avg_ret_pct": None if insufficient else es["avg"],
-            "win_rate_pct": None if insufficient else es["win"],
+            "avg_ret_pct": None if k_insuff else es["avg"],
+            "win_rate_pct": None if k_insuff else es["win"],
             "baseline_avg_pct": bs["avg"], "baseline_win_pct": bs["win"],
         })
     base["horizons"] = rows
     paths = [e["path"] for e in events if e["path"] is not None]
-    if paths and not insufficient:
+    if len(paths) >= min_samples and not insufficient:
         base["max_rebound_avg_pct"] = _num(sum(p[0] for p in paths) / len(paths), 2)
         base["max_drawdown_avg_pct"] = _num(sum(p[1] for p in paths) / len(paths), 2)
     base["events"] = [{
@@ -692,10 +696,11 @@ class ResonanceEngine:
                 rt = None
             close = _num((rt or {}).get("close"), 2) or p30.get("close")
             stop = p30.get("swing_low")
+            stop_adj = _num(stop * 0.998, 2) if stop else None
             target = p60.get("ma20")
             rr = None
-            if close and stop and target and close > stop and target > close:
-                rr = round((target - close) / (close - stop), 2)
+            if close and stop_adj and target and close > stop_adj and target > close:
+                rr = round((target - close) / (close - stop_adj), 2)
             day_pct = _num((rt or {}).get("change_pct"), 2)
             if day_pct is None:
                 day_pct = day_change_pct(raw15)
@@ -704,7 +709,7 @@ class ResonanceEngine:
                 "is_small_cap": sym in SMALL_CAP_SYMBOLS,
                 "day_pct": day_pct,
                 "periods": periods,
-                "levels": {"close": close, "stop": _num(stop * 0.998, 2) if stop else None,
+                "levels": {"close": close, "stop": stop_adj,
                            "target": target, "target_reached": bool(close and target and close >= target), "rr": rr},
             })
 

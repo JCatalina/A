@@ -69,7 +69,7 @@ async def lifespan(_app: FastAPI):
 
 app = FastAPI(
     title="A股规则筛选技术指标与多维支撑压力位量化分析系统",
-    version="4.7.0",
+    version="4.7.1",
     lifespan=lifespan,
 )
 

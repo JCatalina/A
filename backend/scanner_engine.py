@@ -174,6 +174,17 @@ class ScannerEngine:
                     "mfi": round(float(r.get("mfi", 50)), 1) if pd.notna(r.get("mfi")) else 50
                 })
 
+            daily_df_ind = ind_daily["df"]
+            d_last = daily_df_ind.iloc[-1]
+            d_prev = daily_df_ind.iloc[-2] if len(daily_df_ind) >= 2 else d_last
+            daily_snapshot = {
+                "open": round(float(d_last["open"]), 2),
+                "close": round(float(d_last["close"]), 2),
+                "prev_close": round(float(d_prev["close"]), 2),
+                "kdj_j": round(float(d_last["kdj_j"]), 1) if pd.notna(d_last.get("kdj_j")) else 50.0,
+                "boll_lower": round(float(d_last["boll_lower"]), 2) if pd.notna(d_last.get("boll_lower")) else None,
+            }
+
             wave_data = WaveEngine.analyze_waves(kline_chart_data, price_decimals=2, scale_hint=period)
 
             return {
@@ -186,6 +197,7 @@ class ScannerEngine:
                 "change_pct": change_pct,
                 "volume": volume,
                 "turnover": turnover,
+                "daily_snapshot": daily_snapshot,
                 "chips": ind_daily.get("chips", {}),
                 "divergences": ind_daily.get("divergences", {}),
                 "structure": ind_daily.get("structure", {}),
@@ -226,7 +238,12 @@ class ScannerEngine:
 
         kline_data = res.get("kline_chart_data") or []
         last_kline = kline_data[-1] if kline_data else {}
-        kdj_j = last_kline.get("kdj_j", 50)
+        # 优先使用日线快照，避免前端按周K分析时 kline_chart_data 混用周线指标
+        snap = res.get("daily_snapshot") or last_kline
+        kdj_j = snap.get("kdj_j", last_kline.get("kdj_j", 50))
+        snap_open = snap.get("open")
+        snap_close = snap.get("close", res.get("price"))
+        snap_prev_close = snap.get("prev_close")
 
         matched = []
 
@@ -239,11 +256,19 @@ class ScannerEngine:
             matched.append("SUPPORT_PULLBACK")
 
         # 策略2: 短线·放量突破
-        # 放量≥1.6×前5日均量(vol_ratio口径已排除当日), 逼近R1≤2.5%, 获利盘≥70%
-        # v2.6: 允许 r_dist 小幅为负(已站上R1 1.5%以内)——原口径r_dist≤2.0永远选不中"已突破"
+        # 放量≥1.6×前5日均量(vol_ratio口径已排除当日), 逼近R1≤2.5% 或 刚放量阳线站上原阻力(转为S1且0≤s_dist≤1.5%), 获利盘≥70%
         vol_ratio = vol_features.get("vol_ratio", 1.0)
+        just_broke_to_support = (
+            nearest_s is not None
+            and 0 <= s_dist <= 1.5
+            and snap_open is not None
+            and snap_close is not None
+            and snap_close > snap_open
+            and snap_prev_close is not None
+            and snap_prev_close <= nearest_s["center_price"] * 1.005
+        )
         if (vol_ratio >= 1.6
-                and -1.5 <= r_dist <= 2.5
+                and (-1.5 <= r_dist <= 2.5 or just_broke_to_support)
                 and chips.get("profit_ratio", 0) >= 70):
             matched.append("BREAKOUT_PRESSURE")
 
@@ -260,7 +285,7 @@ class ScannerEngine:
         # 触及布林下轨(≤下轨×1.01) 或 日线MACD底背离, 且KDJ J<15 极度超卖
         # v2.6: 加缩量收敛条件(vol_ratio≤1.2)。评估显示超跌抄底类条件普遍负lift(-2~-3.2pp),
         # 均值回归在该池不成立; 缩小口径至"卖压衰竭"场景, 待扩池复测后再校准阈值
-        boll_lower = last_kline.get("boll_lower") or 0
+        boll_lower = snap.get("boll_lower") or last_kline.get("boll_lower") or 0
         near_boll_lower = boll_lower > 0 and res["price"] <= boll_lower * 1.01
         has_bullish_div = divs.get("bullish_divergence", False)
         if (near_boll_lower or has_bullish_div) and kdj_j < 15 and vol_ratio <= 1.2:
@@ -282,8 +307,9 @@ class ScannerEngine:
             self.is_scanning = True
         self.scan_progress = 0
         results: List[Dict[str, Any]] = []
+        scan_completed_ok = False
         try:
-            # 获取全A股活跃池（新浪按成交额降序，过滤低价/低流动性）
+            # 获取全A股活跃池（新浪按成交额降序，过滤占位/低价/低流动性）
             stock_list = self.fetcher.get_stock_list()
             if not stock_list:
                 self.scan_progress = 100
@@ -291,9 +317,13 @@ class ScannerEngine:
 
             valid_stocks = [
                 s for s in stock_list
-                if not str(s.get("name", "")).startswith(("ST", "*ST", "退"))
+                if not s.get("is_demo")
+                and not str(s.get("name", "")).startswith(("ST", "*ST", "退"))
                 and s["price"] > 2.0 and s["amount"] > 10000000
             ]
+            if not valid_stocks:
+                self.scan_progress = 100
+                return []
             valid_stocks.sort(key=lambda x: x["amount"], reverse=True)
             target_stocks = valid_stocks[:limit_stocks]
 
@@ -326,13 +356,14 @@ class ScannerEngine:
                 ),
                 reverse=True
             )
+            scan_completed_ok = True
 
             if strategy != "ALL":
                 return [r for r in results if strategy in r.get("matched_strategies", [])]
             return results
         finally:
-            # 即使中途异常，已完成的部分结果同样有效，落盘保留
-            if results:
+            # 扫描正常结束(即使0命中也刷新，避免旧结果残留)或中途异常但已有部分结果时落盘
+            if scan_completed_ok or results:
                 # 整体替换：清除所有旧键(含演示数据)，全部视图统一以最新一次扫描为准
                 self.last_results = {"ALL": results}
                 self.has_scan_results = True

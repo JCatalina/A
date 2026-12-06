@@ -481,13 +481,27 @@ def backtest_rebound_strategies(
                 last_r = t
                 right_days.append(t)
 
+    is_30cm = np.array([c.startswith(("4", "8", "92")) for c in codes])
     is_20cm = np.array([c.startswith(("30", "68")) for c in codes])
-    zt_cap = np.where(is_20cm, 0.185, 0.092)
+    zt_cap = np.where(is_30cm, 0.285, np.where(is_20cm, 0.185, 0.092))
     buyable = np.isfinite(C) & np.isfinite(ret1) & (V > 0) & (A > 0) & (ret1 < zt_cap) & (L < H)
 
     def _run_scenario(days: List[int], title: str, desc: str) -> Dict[str, Any]:
         keys = ("trend_pullback", "capacity_leader", "oversold_bounce", "benchmark")
         rows_map: Dict[str, List[Tuple[float, float, float, float]]] = {k: [] for k in keys}
+        # 同日配对超额 (strategy_t3[t] - bench_t3[t])，消除策略与基准在不同日期集上直接相减的非配对偏差
+        paired_alpha_map: Dict[str, List[float]] = {k: [] for k in keys if k != "benchmark"}
+
+        def _eval_basket(sel: np.ndarray, f1: np.ndarray, f3: np.ndarray, f5: np.ndarray, mfe3: np.ndarray) -> Optional[Tuple[float, float, float, float]]:
+            # 严格点时间：先用 t 日信息选出标的，再在未来收益结算阶段剔除缺失收益项，杜绝选股前看未来停牌
+            v1 = f1[sel][np.isfinite(f1[sel])]
+            v3 = f3[sel][np.isfinite(f3[sel])]
+            v5 = f5[sel][np.isfinite(f5[sel])]
+            vm = mfe3[sel][np.isfinite(mfe3[sel])]
+            if len(v1) == 0 or len(v3) == 0 or len(v5) == 0 or len(vm) == 0:
+                return None
+            return (float(np.mean(v1)), float(np.mean(v3)), float(np.mean(v5)), float(np.mean(vm)))
+
         for t in days:
             f1 = C[t + 1] / C[t] - 1.0 - ROUND_TRIP_COST
             f3 = C[t + 3] / C[t] - 1.0 - ROUND_TRIP_COST
@@ -497,15 +511,17 @@ def backtest_rebound_strategies(
             mfe3 = np.full(N, np.nan)
             if bool(has_h.any()):
                 mfe3[has_h] = np.nanmax(h_win[:, has_h], axis=0) / C[t, has_h] - 1.0 - ROUND_TRIP_COST
-            ok = buyable[t] & np.isfinite(f1) & np.isfinite(f3) & np.isfinite(f5) & np.isfinite(mfe3) & (V[t + 1] > 0)
+            # 严格仅使用 t 日及以前信息构筑横截面可买池，彻底清除未来 f1/f3/f5/V[t+1] 前视泄漏
+            ok = buyable[t]
             if int(ok.sum()) < min(50, N // 2):
                 continue
 
             idx_all = np.where(ok)[0]
-            rows_map["benchmark"].append((
-                float(np.mean(f1[idx_all])), float(np.mean(f3[idx_all])),
-                float(np.mean(f5[idx_all])), float(np.mean(mfe3[idx_all])),
-            ))
+            bm_row = _eval_basket(idx_all, f1, f3, f5, mfe3)
+            if bm_row is None:
+                continue
+            rows_map["benchmark"].append(bm_row)
+            bm_t3_today = bm_row[1]
 
             r60_ok = ret60[t, ok]
             r60_ok = r60_ok[np.isfinite(r60_ok)]
@@ -516,10 +532,10 @@ def backtest_rebound_strategies(
                 if len(idx1) >= 3:
                     sc1 = -(ret60[t, idx1] - 2.0 * ret5[t, idx1] - 0.3 * np.nan_to_num(amt_ratio[t, idx1], nan=1.0))
                     sel1 = idx1[np.argsort(sc1)[:10]]
-                    rows_map["trend_pullback"].append((
-                        float(np.mean(f1[sel1])), float(np.mean(f3[sel1])),
-                        float(np.mean(f5[sel1])), float(np.mean(mfe3[sel1])),
-                    ))
+                    r_row1 = _eval_basket(sel1, f1, f3, f5, mfe3)
+                    if r_row1 is not None:
+                        rows_map["trend_pullback"].append(r_row1)
+                        paired_alpha_map["trend_pullback"].append(r_row1[1] - bm_t3_today)
 
             a_ok = A[t, ok]
             amp_ok = amp20[t, ok]
@@ -531,21 +547,21 @@ def backtest_rebound_strategies(
                 if len(idx2) >= 3:
                     sc2 = amp20[t, idx2] + 0.1 * np.nan_to_num(amt_ratio[t, idx2], nan=1.0)
                     sel2 = idx2[np.argsort(sc2)[:10]]
-                    rows_map["capacity_leader"].append((
-                        float(np.mean(f1[sel2])), float(np.mean(f3[sel2])),
-                        float(np.mean(f5[sel2])), float(np.mean(mfe3[sel2])),
-                    ))
+                    r_row2 = _eval_basket(sel2, f1, f3, f5, mfe3)
+                    if r_row2 is not None:
+                        rows_map["capacity_leader"].append(r_row2)
+                        paired_alpha_map["capacity_leader"].append(r_row2[1] - bm_t3_today)
 
             m3 = ok & np.isfinite(dist_ma20[t]) & (dist_ma20[t] <= -0.05) & (ret5[t - 1] <= -0.06) & (ret1[t] >= 0.01) & (ret1[t] <= 0.075) & (amt_ratio[t] >= 1.0)
             idx3 = np.where(m3)[0]
             if len(idx3) >= 3:
                 sel3 = idx3[np.argsort(dist_ma20[t, idx3])[:10]]
-                rows_map["oversold_bounce"].append((
-                    float(np.mean(f1[sel3])), float(np.mean(f3[sel3])),
-                    float(np.mean(f5[sel3])), float(np.mean(mfe3[sel3])),
-                ))
+                r_row3 = _eval_basket(sel3, f1, f3, f5, mfe3)
+                if r_row3 is not None:
+                    rows_map["oversold_bounce"].append(r_row3)
+                    paired_alpha_map["oversold_bounce"].append(r_row3[1] - bm_t3_today)
 
-        def _summ(rows: List[Tuple[float, float, float, float]], bench_t3: Optional[float]) -> Dict[str, Any]:
+        def _summ(rows: List[Tuple[float, float, float, float]], paired_alphas: Optional[List[float]]) -> Dict[str, Any]:
             n = len(rows)
             if n < min_samples:
                 return {
@@ -557,6 +573,7 @@ def backtest_rebound_strategies(
                 }
             a = np.asarray(rows, dtype=float) * 100.0
             t3_avg = float(np.mean(a[:, 1]))
+            alpha_val = round(float(np.mean(np.asarray(paired_alphas, dtype=float) * 100.0)), 2) if paired_alphas else None
             return {
                 "status": "ok", "n": n,
                 "t1_avg_pct": round(float(np.mean(a[:, 0])), 2),
@@ -566,11 +583,9 @@ def backtest_rebound_strategies(
                 "t5_avg_pct": round(float(np.mean(a[:, 2])), 2),
                 "t5_win_pct": round(float(np.mean(a[:, 2] > 0) * 100.0), 1),
                 "mfe3_avg_pct": round(float(np.mean(a[:, 3])), 2),
-                "t3_alpha_pct": round(t3_avg - bench_t3, 2) if bench_t3 is not None else None,
+                "t3_alpha_pct": alpha_val,
             }
 
-        b_sum = _summ(rows_map["benchmark"], None)
-        bench_t3 = b_sum["t3_avg_pct"]
         strategies = []
         labels_map = {
             "trend_pullback": ROLE_META["trend_pullback"][0] + "（60日强+5日回调+缩量）",
@@ -579,7 +594,7 @@ def backtest_rebound_strategies(
             "benchmark": "📊 全活跃池等权基准",
         }
         for k in keys:
-            s_out = _summ(rows_map[k], None if k == "benchmark" else bench_t3)
+            s_out = _summ(rows_map[k], None if k == "benchmark" else paired_alpha_map[k])
             s_out["key"] = k
             s_out["label"] = labels_map[k]
             strategies.append(s_out)

@@ -62,35 +62,44 @@ def _classify_sentiment_change(
     base_fg: Optional[float],
     actual_fg: Optional[float],
 ) -> str:
-    """根据涨停数、封板率、昨涨停溢价及恐贪分变化判定次日真实情绪演变"""
+    """根据涨停数、封板率、昨涨停溢价及恐贪分变化判定次日真实情绪演变；有效指标 <2 项时诚实返回「未知」。"""
     score = 0
+    valid_dims = 0
     zt_b, zt_a = base_lim.get("limit_up"), actual_lim.get("limit_up")
     if zt_b is not None and zt_a is not None:
+        valid_dims += 1
         if zt_a - zt_b >= 10:
             score += 1
         elif zt_a - zt_b <= -10:
             score -= 1
     sr_b, sr_a = base_lim.get("seal_rate"), actual_lim.get("seal_rate")
     if sr_b is not None and sr_a is not None:
+        valid_dims += 1
         if sr_a - sr_b >= 5:
             score += 1
         elif sr_a - sr_b <= -8:
             score -= 1
     yzt_a = actual_lim.get("prev_zt_avg_pct")
     if yzt_a is not None:
+        valid_dims += 1
         if yzt_a >= 1.5:
             score += 1
         elif yzt_a < -0.5:
             score -= 1
     dt_a = actual_lim.get("limit_down")
-    if dt_a is not None and dt_a >= 15:
-        score -= 1
+    if dt_a is not None:
+        valid_dims += 1
+        if dt_a >= 15:
+            score -= 1
     if base_fg is not None and actual_fg is not None:
+        valid_dims += 1
         if actual_fg - base_fg >= 3:
             score += 1
         elif actual_fg - base_fg <= -3:
             score -= 1
 
+    if valid_dims < 2:
+        return "未知"
     if score >= 2:
         return "升温"
     if score <= -2:
@@ -134,14 +143,16 @@ def build_prediction_payload(
     else:
         drivers_ext.append(f"外围定调{tone_label}(分值{tone_score:+.2f})，整体影响温和")
 
-    # 内因: 多周期许可 + 量能 + 情绪 + 杠杆
+    # 内因: 多周期许可 + 量能 + 情绪 + 杠杆 (区分中性「大方向不明，先观望」与空头防守，避免中性震荡系统性偏空)
     op_lic = levels.get("op_license") or ""
     if "做多" in op_lic or "进攻" in op_lic or "偏多" in op_lic:
         bias += 1.0
         drivers_int.append(f"指数多周期研判「{op_lic}」")
-    elif "观望" in op_lic or "防守" in op_lic or "空" in op_lic:
+    elif "空" in op_lic or "防守" in op_lic or "回撤" in op_lic or "禁止" in op_lic:
         bias -= 0.8
         drivers_int.append(f"指数多周期研判偏谨慎「{op_lic}」")
+    elif "观望" in op_lic or "震荡" in op_lic:
+        drivers_int.append(f"指数多周期研判中性「{op_lic}」")
 
     sh_pct = sh_idx.get("pct")
     if sh_pct is not None and sh_pct <= -1.0 and fg_score is not None and fg_score < 28:
@@ -295,13 +306,14 @@ def evaluate_verification(
             sector_checks.append({"name": nm, "role": s.get("role"), "rank": None, "pct": None, "hit": None})
 
     dir_hit = (pred.get("index_direction") == actual_dir) if actual_dir != "未知" else False
-    # 宽松判定: 预判震荡且实际涨跌在 [-0.5%, +0.5%] 视为接近命中; 预判看涨/看跌若方向同向(>0 或 <0)但幅度不足0.3%记为方向偏离但同向
+    # 宽松判定: 预判震荡且实际涨跌在 [-0.5%, +0.5%] 视为接近命中; 预判看涨/看跌若方向同向(>0 或 <0)记为同向偏离
     dir_same_sign = (
         (pred.get("index_direction") == "看涨" and sh_pct is not None and sh_pct > 0)
         or (pred.get("index_direction") == "看跌" and sh_pct is not None and sh_pct < 0)
+        or (pred.get("index_direction") == "震荡" and sh_pct is not None and abs(sh_pct) <= 0.5)
     )
-    sent_hit = pred.get("sentiment_trend") == actual_sent
-    vol_hit = pred.get("volume_trend") == actual_vol
+    sent_hit = (pred.get("sentiment_trend") == actual_sent) if actual_sent != "未知" else False
+    vol_hit = (pred.get("volume_trend") == actual_vol) if actual_vol != "未知" else False
 
     if dir_hit and sent_hit:
         overall = "命中"
@@ -379,7 +391,9 @@ def evaluate_verification(
     dt_a = lim.get("limit_down") or 0
     yzt_a = lim.get("prev_zt_avg_pct")
     if dt_a >= 15 or (sr_a is not None and sr_a < 60) or (yzt_a is not None and yzt_a < -1.0):
-        int_reasons.append(f"短线接力生态恶化：跌停 {dt_a} 家、封板率 {sr_a}%、昨涨停均涨 {yzt_a}%，引发情绪退潮")
+        sr_txt = f"{sr_a}%" if sr_a is not None else "--"
+        yzt_txt = f"{yzt_a:+.2f}%" if yzt_a is not None else "--"
+        int_reasons.append(f"短线接力生态恶化：跌停 {dt_a} 家、封板率 {sr_txt}、昨涨停均涨 {yzt_txt}，引发情绪退潮")
 
     if hs300.get("pct") is not None and zz1000.get("pct") is not None:
         spread = zz1000["pct"] - hs300["pct"]
@@ -398,12 +412,13 @@ def evaluate_verification(
     if not int_reasons:
         int_reasons.append("A股内部量能与板块按常规结构运行，未检索到突发性内因异动")
 
+    sh_pct_txt = f"{sh_pct:+.2f}%" if sh_pct is not None else "数据缺失"
     if overall == "命中":
         lesson = f"预判方向（{pred.get('index_direction')}）与情绪（{pred.get('sentiment_trend')}）均与实盘一致，多维因子共振有效。"
     elif overall == "部分命中":
-        lesson = f"实盘大盘 {actual_dir}（{sh_pct:+.2f}%）、情绪 {actual_sent}，局部偏差主要受外围波动与盘中量能/板块轮动节奏影响。"
+        lesson = f"实盘大盘 {actual_dir}（{sh_pct_txt}）、情绪 {actual_sent}，局部偏差主要受外围波动与盘中量能/板块轮动节奏影响。"
     else:
-        lesson = f"预判「{pred.get('index_direction')} / {pred.get('sentiment_trend')}」失误，实盘「{actual_dir}({sh_pct:+.2f}%) / {actual_sent}」，需重点复盘外围预期差与盘中量能/接力反馈。"
+        lesson = f"预判「{pred.get('index_direction')} / {pred.get('sentiment_trend')}」失误，实盘「{actual_dir}({sh_pct_txt}) / {actual_sent}」，需重点复盘外围预期差与盘中量能/接力反馈。"
 
     return {
         "status": "verified",
@@ -465,18 +480,43 @@ class PredictionJournalEngine:
             return existing
 
         today_str = now.strftime("%Y-%m-%d")
+        base_date_cur = str(focus.get("base_date") or "")[:10]
         is_preopen = (target_date == today_str and PREOPEN_START_TIME <= now.time() < PREOPEN_LOCK_TIME)
-        is_locked = (target_date == today_str and now.time() >= PREOPEN_LOCK_TIME)
+        is_locked = (target_date == today_str and now.time() >= PREOPEN_LOCK_TIME) or (target_date < today_str)
+        # 盘中 09:25~15:05 禁止用昨日(T-1)收盘数据为明日(T+1)抢跑落盘锁死，避免 15:30 真实收盘后被跳过
+        is_intraday_early_next = (
+            target_date > today_str
+            and base_date_cur < today_str
+            and PREOPEN_LOCK_TIME <= now.time() < dtime(15, 5)
+        )
+
+        # 09:25 开盘后无条件锁定（含 existing is None 严禁开盘后事后补建当日预判污染历史胜率）
+        if is_locked:
+            if existing:
+                return existing
+            return {
+                "target_date": target_date,
+                "status": "skipped_locked",
+                "message": f"目标交易日 {target_date} 已过 09:25 赛前锁定时间，禁止事后补建预判",
+            }
+
+        if is_intraday_early_next and not force:
+            if existing:
+                return existing
+            return {
+                "target_date": target_date,
+                "status": "waiting_close",
+                "message": f"盘中时段等待今日收盘后再基于真实收盘生成 {target_date} 盘后初版预判",
+            }
 
         if existing and not force:
             # 若已有盘后初版, 且当前正好处于目标日盘前, 自动升级为盘前终版(融合隔夜美股)
             if is_preopen and "盘前终版" not in str(existing.get("stage") or ""):
                 return self.refresh_preopen_prediction(now=now) or existing
-            return existing
-
-        if existing and is_locked:
-            # 09:25 开盘后锁定已有预判, 防止盘中走势反向污染赛前预判
-            return existing
+            # 若已有记录基于较旧基期(如误在盘中用T-1生成)且现在已拿到更新收盘基期，自动升级为真实收盘初版
+            ex_base = str(existing.get("base_date") or "")[:10]
+            if not (base_date_cur and ex_base and base_date_cur > ex_base):
+                return existing
 
         review = self.market_report.build_review(focus.get("base_date"), now=now)
         stage = "盘前终版（已含隔夜美股/A50）" if is_preopen else "盘后初版（未含当夜美股）"
@@ -530,18 +570,30 @@ class PredictionJournalEngine:
         if not actual_review or actual_review.get("date") != target_date:
             return entry
 
+        is_same_day_verify = (target_date == today_str)
         news_items = []
         if self.news_engine is not None:
             try:
-                news_items = self.news_engine.list_news(min_importance=50, sort="importance", limit=30).get("data") or []
+                raw_news = self.news_engine.list_news(min_importance=50, sort="importance", limit=30).get("data") or []
+                if is_same_day_verify:
+                    news_items = raw_news
+                else:
+                    # 历史延迟补验证仅保留发布日期在 target_date 当日或前一日的新闻，杜绝把数日后新闻写进历史归因
+                    t_dt = datetime.strptime(target_date, "%Y-%m-%d").date()
+                    valid_days = {target_date, (t_dt - timedelta(days=1)).isoformat()}
+                    news_items = [
+                        it for it in raw_news
+                        if str(it.get("published_at") or it.get("time") or "")[:10] in valid_days
+                    ]
             except Exception as e:
                 logger.warning("journal news fetch failed: %s", e)
 
         actual_global = []
-        try:
-            actual_global = self.market_report.global_quotes()
-        except Exception:
-            pass
+        if is_same_day_verify:
+            try:
+                actual_global = self.market_report.global_quotes()
+            except Exception:
+                pass
 
         res = evaluate_verification(entry, actual_review, news_items=news_items, actual_global=actual_global)
         entry["status"] = res["status"]
@@ -583,9 +635,13 @@ class PredictionJournalEngine:
         hit_cnt = sum(1 for r in verified if r["verification"].get("overall_result") == "命中")
         part_cnt = sum(1 for r in verified if r["verification"].get("overall_result") == "部分命中")
         miss_cnt = sum(1 for r in verified if r["verification"].get("overall_result") == "失误")
-        dir_hits = sum(1 for r in verified if r["verification"].get("direction_hit"))
-        sent_hits = sum(1 for r in verified if r["verification"].get("sentiment_hit"))
+        dir_valid = [r for r in verified if (r["verification"].get("actual") or {}).get("index_direction") != "未知"]
+        sent_valid = [r for r in verified if (r["verification"].get("actual") or {}).get("sentiment_trend") != "未知"]
+        dir_hits = sum(1 for r in dir_valid if r["verification"].get("direction_hit"))
+        sent_hits = sum(1 for r in sent_valid if r["verification"].get("sentiment_hit"))
         n_ver = len(verified)
+        n_dir = len(dir_valid)
+        n_sent = len(sent_valid)
 
         return {
             "latest": records[0] if records else None,
@@ -597,8 +653,8 @@ class PredictionJournalEngine:
                 "hit": hit_cnt,
                 "partial": part_cnt,
                 "miss": miss_cnt,
-                "direction_accuracy_pct": _r(dir_hits / n_ver * 100, 1) if n_ver else None,
-                "sentiment_accuracy_pct": _r(sent_hits / n_ver * 100, 1) if n_ver else None,
+                "direction_accuracy_pct": _r(dir_hits / n_dir * 100, 1) if n_dir else None,
+                "sentiment_accuracy_pct": _r(sent_hits / n_sent * 100, 1) if n_sent else None,
             },
         }
 

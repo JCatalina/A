@@ -139,9 +139,18 @@ class IceEngine:
         任一在线源成功且长度不短于磁盘留档时覆盖留档。
         """
         key = (symbol, count)
+        now_ts = time.time()
         cached = self._daily_cache.get(key)
-        if cached and (time.time() - cached[0]) < DAILY_KLINE_TTL:
-            return cached[1]
+        if cached and (now_ts - cached[0]) < DAILY_KLINE_TTL:
+            return cached[1].copy()
+        # 若已有同标的更长窗口且未过期的内存缓存，直接切片复用，避免重复拉取与磁盘旧档反向覆盖
+        for (c_sym, c_cnt), (c_ts, c_df) in list(self._daily_cache.items()):
+            if c_sym == symbol and c_cnt >= count and (now_ts - c_ts) < DAILY_KLINE_TTL and not c_df.empty:
+                sliced = c_df.tail(count).reset_index(drop=True).copy()
+                sliced.attrs.update(dict(c_df.attrs))
+                self._daily_source[key] = self._daily_source.get((c_sym, c_cnt), "memory_slice")
+                self._daily_cache[key] = (c_ts, sliced)
+                return sliced.copy()
 
         rows, source = self._fetch_daily_eastmoney(symbol, count), "eastmoney"
         if len(rows) < min(count, 2500) * 0.6:
@@ -154,17 +163,28 @@ class IceEngine:
                 rows, source = sina, "sina_fallback"
 
         disk_rows, disk_meta = self._load_daily_disk(symbol)
-        if not rows or (disk_rows and len(disk_rows) > len(rows) * 1.2):
-            if disk_rows:
-                rows, source = disk_rows, f"disk_cache({disk_meta.get('source')}@{disk_meta.get('saved_at', '')[:10]})"
-        elif rows and len(rows) >= len(disk_rows):
-            self._save_daily_disk(symbol, rows, source)
+        disk_tail = disk_rows[-count:] if disk_rows else []
+        online_last_d = str(rows[-1].get("date") or "")[:10] if rows else ""
+        disk_last_d = str(disk_tail[-1].get("date") or "")[:10] if disk_tail else ""
+        use_disk = False
+        if not rows and disk_tail:
+            use_disk = True
+        elif disk_tail and len(disk_tail) > len(rows) * 1.2 and disk_last_d >= online_last_d:
+            use_disk = True
+
+        if use_disk:
+            rows, source = disk_tail, f"disk_cache({disk_meta.get('source')}@{disk_meta.get('saved_at', '')[:10]})"
+        elif rows and (len(rows) >= len(disk_rows) or (online_last_d > disk_last_d and len(rows) >= count * 0.9)):
+            if len(rows) >= len(disk_rows):
+                self._save_daily_disk(symbol, rows, source)
 
         df = pd.DataFrame(rows)
         if not df.empty:
+            df.attrs["kline_source"] = source
+            df.attrs["amount_is_estimated"] = not (source == "eastmoney" or source.startswith("disk_cache(eastmoney"))
             self._daily_source[key] = source
             self._daily_cache[key] = (time.time(), df)
-        return df
+        return df.copy()
 
     def _load_daily_disk(self, symbol: str) -> tuple:
         path = self._daily_disk_path(symbol)
@@ -341,6 +361,7 @@ class IceEngine:
             self._margin_df = df
             self._margin_ts = time.time()
             try:
+                os.makedirs(CACHE_DIR, exist_ok=True)
                 with open(MARGIN_CACHE, "w", encoding="utf-8") as fh:
                     json.dump({"ts": self._margin_ts, "rows": rows}, fh, ensure_ascii=False)
             except Exception:
@@ -787,14 +808,20 @@ class IceEngine:
         except Exception:
             pass
         try:
-            if os.path.exists(pools_path):
-                with open(pools_path, "r", encoding="utf-8") as f:
+            for p_cand in (pools_path, os.path.join(CACHE_DIR, "reports", f"pools_{d}.json")):
+                if not os.path.exists(p_cand):
+                    continue
+                with open(p_cand, "r", encoding="utf-8") as f:
                     pools = json.load(f)
-                res["limit_up"] = pools.get("limit_up_count")
-                res["limit_down"] = pools.get("limit_down_count")
-                res["broken_count"] = pools.get("broken_count")
-                if res.get("limit_up") is not None:
+                lu = pools.get("limit_up") if pools.get("limit_up") is not None else pools.get("limit_up_count")
+                ld = pools.get("limit_down") if pools.get("limit_down") is not None else pools.get("limit_down_count")
+                bk = pools.get("broken") if pools.get("broken") is not None else pools.get("broken_count")
+                if lu is not None or ld is not None:
+                    res["limit_up"] = lu
+                    res["limit_down"] = ld
+                    res["broken_count"] = bk
                     res["available"] = True
+                    break
         except Exception:
             pass
         if not res["available"]:
