@@ -360,7 +360,7 @@ class RefreshScheduler(threading.Thread):
                     self.smart_money.sync_eastmoney_market_history(force=False)
                 except Exception:
                     pass
-                if not res or not res.get("available"):
+                if not res or not (res.get("archived") or res.get("available")):
                     raise RuntimeError("postclose smart money archive unavailable")
                 logger.info(
                     "Post-close smart money archived: date=%s net=%s亿 locked=%s",

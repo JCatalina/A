@@ -653,22 +653,36 @@ class IntradaySentimentEngine:
             if is_replay and cf.get("trade_date") != today:
                 return None
             ths = cf.get("ths_flow") or {}
-            if not ths.get("available"):
-                return None
-            return {
-                "available": True,
-                "source": "ths_full",
-                "time": cf.get("realtime_time") or ("15:00" if is_replay else "日内汇总"),
-                "main_yi": ths.get("total_net_yi"),
-                "super_yi": None,
-                "in_yi": ths.get("total_in_yi"),
-                "out_yi": ths.get("total_out_yi"),
-                "prev_date": cf.get("prev_date"),
-                "prev_main_yi": cf.get("prev_ths_net_yi"),
-                "prev_super_yi": None,
-                "sample_count": ths.get("total_stocks"),
-                "series": [],
-            }
+            if ths.get("available"):
+                return {
+                    "available": True,
+                    "source": "ths_full",
+                    "time": cf.get("realtime_time") or ("15:00" if is_replay else "日内汇总"),
+                    "main_yi": ths.get("total_net_yi"),
+                    "super_yi": None,
+                    "in_yi": ths.get("total_in_yi"),
+                    "out_yi": ths.get("total_out_yi"),
+                    "prev_date": cf.get("prev_date"),
+                    "prev_main_yi": cf.get("prev_ths_net_yi"),
+                    "prev_super_yi": None,
+                    "sample_count": ths.get("total_stocks"),
+                    "series": [],
+                }
+            em = cf.get("em_flow") or {}
+            if em.get("main_yi") is not None or em.get("total_net_yi") is not None:
+                return {
+                    "available": True,
+                    "source": "em_full",
+                    "time": "15:00" if is_replay else "日内汇总",
+                    "main_yi": em.get("main_yi") if em.get("main_yi") is not None else em.get("total_net_yi"),
+                    "super_yi": em.get("super_yi"),
+                    "small_yi": em.get("small_yi"),
+                    "prev_date": cf.get("prev_date"),
+                    "prev_main_yi": cf.get("prev_ths_net_yi"),
+                    "prev_super_yi": None,
+                    "series": [],
+                }
+            return None
         except Exception as e:
             logger.debug("core capital flow fallback failed: %s", e)
             return None

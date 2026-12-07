@@ -807,7 +807,8 @@ export function renderIntradayCoreFlow(cf) {
     }
 
     const ledger = Array.isArray(cf.history_ledger) ? cf.history_ledger : [];
-    const emFlow = cf.em_flow && cf.em_flow.available ? cf.em_flow : null;
+    const emFlow = cf.em_flow && (cf.em_flow.available || cf.em_flow.main_yi != null || cf.em_flow.total_net_yi != null) ? cf.em_flow : null;
+    const emNetYi = emFlow ? Number(emFlow.total_net_yi ?? emFlow.main_yi ?? 0) : 0;
 
     const stripHtml = series.length ? `
         <div class="core-flow-10d-wrap">
@@ -884,7 +885,10 @@ export function renderIntradayCoreFlow(cf) {
                             const leaderCol = isThsRow
                                 ? `${row.inflow_industries ?? "—"}/${row.outflow_industries ?? "—"}行业${row.top_in_name ? ` · 领入 ${escapeHtml(row.top_in_name)}` : ""}${row.top_out_name ? ` / 领出 ${escapeHtml(row.top_out_name)}` : ""}`
                                 : (row.note ? escapeHtml(row.note) : "沪深两市主力净额");
-                            const tsTxt = row.closed_at ? escapeHtml(String(row.closed_at).slice(5, 16)) : (row.is_final_close ? "已定格" : "实时");
+                            const rawTs = row.closed_at ? String(row.closed_at) : "";
+                            const tsTxt = rawTs
+                                ? escapeHtml(/^\d{4}-\d{2}-\d{2}/.test(rawTs) ? rawTs.slice(5, 16) : rawTs)
+                                : (row.is_final_close ? "已定格" : "实时");
                             return `
                                 <tr>
                                     <td><strong>${escapeHtml(row.trade_date || "")}</strong></td>
@@ -909,7 +913,7 @@ export function renderIntradayCoreFlow(cf) {
         <div class="cf-kpi"><span>热门240股流入广度</span><b><span class="rpt-pct up">${cf.inflow_count || 0}</span> / <span class="rpt-pct down">${cf.outflow_count || 0}</span> (${breadth.toFixed(1)}%)</b></div>
         <div class="cf-kpi"><span>核心股均值涨跌</span><b class="rpt-pct ${Number(cf.avg_change_pct || 0) >= 0 ? "up" : "down"}">${cf.avg_change_pct != null ? `${Number(cf.avg_change_pct) >= 0 ? "+" : ""}${Number(cf.avg_change_pct).toFixed(2)}%` : "—"}</b></div>
     ` : (emFlow ? `
-        <div class="cf-kpi"><span>沪深主力净流入 (东财)</span><b class="rpt-pct ${Number(emFlow.total_net_yi || 0) >= 0 ? "up" : "down"}">${Number(emFlow.total_net_yi || 0) >= 0 ? "+" : ""}${Number(emFlow.total_net_yi || 0).toFixed(2)}亿</b></div>
+        <div class="cf-kpi"><span>沪深主力净流入 (东财)</span><b class="rpt-pct ${emNetYi >= 0 ? "up" : "down"}">${emNetYi >= 0 ? "+" : ""}${emNetYi.toFixed(2)}亿</b></div>
         <div class="cf-kpi"><span>超大单净流入 (东财)</span><b class="rpt-pct ${Number(emFlow.super_yi || 0) >= 0 ? "up" : "down"}">${Number(emFlow.super_yi || 0) >= 0 ? "+" : ""}${Number(emFlow.super_yi || 0).toFixed(2)}亿</b></div>
         <div class="cf-kpi"><span>热门240股流入广度</span><b><span class="rpt-pct up">${cf.inflow_count || 0}</span> / <span class="rpt-pct down">${cf.outflow_count || 0}</span> (${breadth.toFixed(1)}%)</b></div>
         <div class="cf-kpi"><span>样本均值涨跌</span><b class="rpt-pct ${Number(cf.avg_change_pct || 0) >= 0 ? "up" : "down"}">${cf.avg_change_pct != null ? `${Number(cf.avg_change_pct) >= 0 ? "+" : ""}${Number(cf.avg_change_pct).toFixed(2)}%` : "—"}</b></div>

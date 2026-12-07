@@ -74,7 +74,7 @@ def _norm_code(code: Any) -> str:
 
 def _is_multi_day_lhb(reason: Any) -> bool:
     s = str(reason or "")
-    return ("连续" in s) or ("累计" in s)
+    return ("连续" in s) or ("累计" in s) or ("三个交易日" in s) or ("三日" in s)
 
 
 def _sina_symbol(code: str) -> str:
@@ -116,7 +116,9 @@ def _calc_kline_context(kline_rows: List[Dict[str, Any]], asof_date: Optional[st
     ret_1d = ((c_last / float(closes[-2]) - 1.0) * 100.0) if n >= 2 and closes[-2] > 0 else 0.0
 
     # 近5日量价形态: 放量滞涨 / 巨量长阴 / 低位长下影抗跌
-    vol_ma20 = float(np.mean(vols[-min(20, n):])) if n >= 5 else float(np.mean(vols))
+    # 剔除近5日自身以消除连续放量对20日均量基线的自包含稀释
+    vol_base_slice = vols[-min(25, n):-5] if n >= 10 else (vols[:-1] if n > 1 else vols)
+    vol_ma20 = float(np.mean(vol_base_slice)) if len(vol_base_slice) > 0 else float(np.mean(vols))
     vol_ma5 = float(np.mean(vols[-min(5, n):]))
     vol_ratio_5_20 = (vol_ma5 / vol_ma20) if vol_ma20 > 0 else 1.0
 
@@ -294,14 +296,35 @@ def evaluate_smart_money_state(
         else:
             break
 
-    # 主力 vs 散户剪刀差背离
-    scissor_bull = main_5d_wan > 0 and retail_5d_wan < 0 and main_ratio_5d >= 1.5
-    scissor_bear = main_5d_wan < 0 and retail_5d_wan > 0 and main_ratio_5d <= -1.5
+    # 主力 vs 散户剪刀差背离（盘中实时行若缺失小单 r3_net 则不误判剪刀差）
+    has_retail_5d = any(x.get("retail_net_wan") is not None for x in flows[-5:])
+    scissor_bull = has_retail_5d and main_5d_wan > 0 and retail_5d_wan < 0 and main_ratio_5d >= 1.5
+    scissor_bear = has_retail_5d and main_5d_wan < 0 and retail_5d_wan > 0 and main_ratio_5d <= -1.5
 
     # --- 维度 C: 龙虎榜机构专用 & 大宗交易 ---
-    lhb_org_net_wan = sum(float(r.get("net_buy_wan") or 0.0) for r in lhb)
-    lhb_buy_times = sum(int(r.get("buy_times") or 0) for r in lhb)
-    lhb_sell_times = sum(int(r.get("sell_times") or 0) for r in lhb)
+    # 跨日多日累计榜防重复累加：若前 4 个自然日内已存在单日异动记录，则跳过该多日累计额的重复叠加
+    single_day_dates: List[datetime] = []
+    for r in lhb:
+        if not _is_multi_day_lhb(r.get("reason")):
+            try:
+                single_day_dates.append(datetime.strptime(str(r["date"])[:10], "%Y-%m-%d"))
+            except ValueError:
+                pass
+    lhb_effective: List[Dict[str, Any]] = []
+    for r in lhb:
+        if _is_multi_day_lhb(r.get("reason")) and single_day_dates:
+            try:
+                rdt = datetime.strptime(str(r["date"])[:10], "%Y-%m-%d")
+                if any(0 < (rdt - sdt).days <= 4 for sdt in single_day_dates):
+                    r["excluded_overlap"] = True
+                    continue
+            except ValueError:
+                pass
+        lhb_effective.append(r)
+
+    lhb_org_net_wan = sum(float(r.get("net_buy_wan") or 0.0) for r in lhb_effective)
+    lhb_buy_times = sum(int(r.get("buy_times") or 0) for r in lhb_effective)
+    lhb_sell_times = sum(int(r.get("sell_times") or 0) for r in lhb_effective)
 
     org_block_buy_wan = 0.0
     org_block_sell_wan = 0.0
@@ -455,14 +478,14 @@ def evaluate_smart_money_state(
         action_hint = "不宜追高加仓，建议上移移动止盈位，观察后续能否重新放量回补大单。"
     elif (
         score >= 38.0
-        or (pos_120 <= 70.0 and main_ratio_5d >= 3.0 and inflow_days_5d >= 3)
+        or (score >= 12.0 and lhb_org_net_wan > -1500.0 and pos_120 <= 70.0 and main_ratio_5d >= 3.0 and inflow_days_5d >= 3)
         or (lhb_org_net_wan >= 3000.0 and main_5d_wan > 0)
     ):
         state = "ACCUM_CONFIRMED"
         headline = "大单连续净流入（或获官方机构席位净买入印证），机构呈现明确建仓扫货特征"
         action_hint = "资金共识偏强，可结合支撑位与分歧低吸区顺势跟踪，避免脱离均线过远追涨。"
     elif (
-        (score >= 16.0 and (main_5d_wan >= 0 or lhb_org_net_wan > 0))
+        (score >= 16.0 and (main_5d_wan >= 0 or (lhb_org_net_wan >= 1500.0 and main_ratio_5d > -2.0)))
         or (
             score >= 5.0
             and pos_120 <= 45.0
@@ -691,17 +714,27 @@ def _detect_intraday_kline_shape(bars_by_code: Optional[Dict[str, List[Dict[str,
             continue
         close_pos = (c_last - lo) / (hi - lo) * 100.0
         intraday_chg = (c_last / o0 - 1.0) * 100.0
-        down_steps = sum(
+        c0 = float(day_bars[0].get("close") or o0)
+        down_steps = (1 if c0 < o0 else 0) + sum(
             1 for i in range(1, len(day_bars))
             if float(day_bars[i].get("close") or 0.0) < float(day_bars[i - 1].get("close") or 0.0)
         )
-        up_steps = sum(
+        up_steps = (1 if c0 > o0 else 0) + sum(
             1 for i in range(1, len(day_bars))
             if float(day_bars[i].get("close") or 0.0) > float(day_bars[i - 1].get("close") or 0.0)
         )
-        n_steps = max(1, len(day_bars) - 1)
-        is_exit = close_pos <= 22.0 and intraday_chg <= -0.9 and (down_steps / n_steps) >= 0.55
-        is_rally = close_pos >= 78.0 and intraday_chg >= 1.2 and (up_steps / n_steps) >= 0.55
+        n_steps = len(day_bars)
+        total_path = abs(c0 - o0) + sum(
+            abs(float(day_bars[i].get("close") or 0.0) - float(day_bars[i - 1].get("close") or 0.0))
+            for i in range(1, len(day_bars))
+        )
+        path_eff = (abs(c_last - o0) / total_path) if total_path > 1e-6 else 0.0
+        # 区分高波动双创指数与主板宽基的日内单边涨跌幅阈值
+        is_high_beta = str(code).lower() in ("sz399006", "sh000688", "399006", "000688")
+        exit_chg_th = -1.6 if is_high_beta else -0.9
+        rally_chg_th = 2.0 if is_high_beta else 1.2
+        is_exit = close_pos <= 22.0 and intraday_chg <= exit_chg_th and (down_steps / n_steps) >= 0.55 and path_eff >= 0.45
+        is_rally = close_pos >= 78.0 and intraday_chg >= rally_chg_th and (up_steps / n_steps) >= 0.55 and path_eff >= 0.45
         if is_exit:
             exit_hits += 1
         if is_rally:
@@ -712,20 +745,25 @@ def _detect_intraday_kline_shape(bars_by_code: Optional[Dict[str, List[Dict[str,
             "intraday_chg_pct": round(intraday_chg, 2),
             "down_steps": down_steps,
             "up_steps": up_steps,
+            "path_efficiency": round(path_eff, 2),
             "bars": len(day_bars),
         })
 
     if not details:
         return {"available": False, "shape": "normal", "shape_label": "常规震荡", "slope_45_exit": False, "slope_45_rally": False}
 
-    slope_45_exit = exit_hits >= 1
-    slope_45_rally = (not slope_45_exit) and rally_hits >= 1
+    # 多指数方向相反时判定为剧烈分化，避免单指数一票否决
+    slope_45_exit = exit_hits >= 1 and rally_hits == 0
+    slope_45_rally = rally_hits >= 1 and exit_hits == 0
     if slope_45_exit:
         shape = "slope_45_exit"
         label = "📉 日内 45° 阶梯单边下砸出逃"
     elif slope_45_rally:
         shape = "slope_45_rally"
         label = "🚀 日内单边逼空抢筹推升"
+    elif exit_hits >= 1 and rally_hits >= 1:
+        shape = "divergent"
+        label = "🔀 日内指数风格剧烈分化"
     else:
         shape = "normal"
         label = "⚖️ 日内常规震荡分化"
@@ -776,7 +814,11 @@ def parse_ths_industry_flow_html(html: str) -> List[Dict[str, Any]]:
     return rows
 
 
-def merge_ths_industry_pages(pages_rows: List[List[Dict[str, Any]]], trade_date: str) -> Dict[str, Any]:
+def merge_ths_industry_pages(
+    pages_rows: List[List[Dict[str, Any]]],
+    trade_date: str,
+    min_industries: int = 1,
+) -> Dict[str, Any]:
     """合并同花顺行业资金流降序/升序双页，去重覆盖全部 90 个行业（~5600+ 只全A股票）"""
     by_name: Dict[str, Dict[str, Any]] = {}
     for page in pages_rows or []:
@@ -785,8 +827,13 @@ def merge_ths_industry_pages(pages_rows: List[List[Dict[str, Any]]], trade_date:
             if nm:
                 by_name[nm] = dict(it)
 
-    if not by_name:
-        return {"available": False, "trade_date": trade_date}
+    if not by_name or len(by_name) < max(1, int(min_industries)):
+        return {
+            "available": False,
+            "trade_date": trade_date,
+            "total_industries": len(by_name),
+            "reason": f"同花顺行业覆盖不足 ({len(by_name)}/{min_industries})",
+        }
 
     vals = list(by_name.values())
     tot_in = round(sum(x.get("in_yi", 0.0) for x in vals), 2)
@@ -845,7 +892,14 @@ def aggregate_core_market_flow(
                 "change_pct": _sf(row.get("change_pct")),
             })
 
-    if not by_date:
+    ths_map = ths_history or {}
+    em_map = em_history or {}
+    archive_dates = sorted({
+        *(k for k, v in ths_map.items() if isinstance(v, dict) and v.get("available") and (not asof or k <= asof)),
+        *(k for k, v in em_map.items() if isinstance(v, dict) and v.get("main_yi") is not None and (not asof or k <= asof)),
+    })
+
+    if not by_date and not archive_dates:
         return {
             "available": False,
             "trade_date": asof,
@@ -853,12 +907,12 @@ def aggregate_core_market_flow(
             "reason": "暂无全市场核心主战场分档资金流数据",
         }
 
-    sorted_dates = sorted(by_date.keys())
+    sorted_dates = sorted(set(by_date.keys()) | set(archive_dates))
     latest_date = sorted_dates[-1]
     prev_date = sorted_dates[-2] if len(sorted_dates) >= 2 else None
 
     def _summarize_day(d: str) -> Dict[str, Any]:
-        pts = by_date[d]
+        pts = by_date.get(d) or []
         cnt = len(pts)
         main_yi = sum(p["main_net_wan"] for p in pts) / 1e4
         super_yi = sum(p["super_net_wan"] for p in pts) / 1e4
@@ -867,7 +921,12 @@ def aggregate_core_market_flow(
         in_cnt = sum(1 for p in pts if p["main_net_wan"] > 0)
         out_cnt = sum(1 for p in pts if p["main_net_wan"] < 0)
         vals = sorted(p["main_net_wan"] for p in pts)
-        mid = vals[cnt // 2] if cnt else 0.0
+        if not cnt:
+            mid = 0.0
+        elif cnt % 2 == 1:
+            mid = vals[cnt // 2]
+        else:
+            mid = (vals[cnt // 2 - 1] + vals[cnt // 2]) / 2.0
         chgs = [p["change_pct"] for p in pts if p["change_pct"] is not None]
         avg_chg = (sum(chgs) / len(chgs)) if chgs else None
         return {
@@ -886,8 +945,6 @@ def aggregate_core_market_flow(
         }
 
     series = [_summarize_day(d) for d in sorted_dates[-10:]]
-    ths_map = ths_history or {}
-    em_map = em_history or {}
     for pt in series:
         td = pt["date"]
         ths_d = ths_map.get(td) if isinstance(ths_map.get(td), dict) and ths_map.get(td).get("available") else None
@@ -910,11 +967,28 @@ def aggregate_core_market_flow(
 
     cur = series[-1]
     prev_s = series[-2] if len(series) >= 2 else {}
-    day_pts = by_date[latest_date]
+    day_pts = by_date.get(latest_date) or []
     ths_cur = ths_map.get(latest_date) if isinstance(ths_map.get(latest_date), dict) and ths_map.get(latest_date).get("available") else None
     ths_prev = ths_map.get(prev_date) if (prev_date and isinstance(ths_map.get(prev_date), dict) and ths_map.get(prev_date).get("available")) else None
-    em_cur = em_map.get(latest_date) if isinstance(em_map.get(latest_date), dict) and em_map.get(latest_date).get("main_yi") is not None else None
+    em_raw_cur = em_map.get(latest_date) if isinstance(em_map.get(latest_date), dict) and em_map.get(latest_date).get("main_yi") is not None else None
+    em_cur = (
+        {**em_raw_cur, "available": True, "total_net_yi": em_raw_cur.get("main_yi")}
+        if em_raw_cur is not None else None
+    )
     em_prev = em_map.get(prev_date) if (prev_date and isinstance(em_map.get(prev_date), dict) and em_map.get(prev_date).get("main_yi") is not None) else None
+    # 若 prev_date 恰好无全A存档，向前查找最近一个全A历史存档供环比展示
+    prev_full_net_yi = (
+        ths_prev.get("total_net_yi") if ths_prev
+        else (em_prev.get("main_yi") if em_prev else None)
+    )
+    if prev_full_net_yi is None:
+        earlier_arch = [d for d in archive_dates if d < latest_date]
+        if earlier_arch:
+            ed = earlier_arch[-1]
+            if isinstance(ths_map.get(ed), dict) and ths_map[ed].get("available"):
+                prev_full_net_yi = ths_map[ed].get("total_net_yi")
+            elif isinstance(em_map.get(ed), dict) and em_map[ed].get("main_yi") is not None:
+                prev_full_net_yi = em_map[ed].get("main_yi")
 
     top_inflow = [
         {
@@ -947,18 +1021,31 @@ def aggregate_core_market_flow(
     slope_exit = bool(shape_info.get("slope_45_exit"))
     slope_rally = bool(shape_info.get("slope_45_rally"))
 
-    # 主判定优先采纳「同花顺全A 90行业全覆盖资金流」（消除新浪分档流系统性正向偏置）
+    # 主判定优先采纳「同花顺全A 90行业全覆盖资金流」（消除新浪分档流系统性正向偏置，兼顾绝对额与成交占比归一化）
     if ths_cur is not None:
         t_net = float(ths_cur.get("total_net_yi") or 0.0)
+        t_in_amt = float(ths_cur.get("total_in_yi") or 0.0)
+        t_out_amt = float(ths_cur.get("total_out_yi") or 0.0)
+        t_turnover = t_in_amt + t_out_amt
+        t_ratio = (t_net / t_turnover * 100.0) if t_turnover > 0 else 0.0
         t_in_i = int(ths_cur.get("inflow_industries") or 0)
         t_out_i = int(ths_cur.get("outflow_industries") or 0)
         t_inds = int(ths_cur.get("total_industries") or 90)
         t_stocks = int(ths_cur.get("total_stocks") or 5600)
-        if t_net <= -150.0 or (t_net <= -80.0 and (slope_exit or t_out_i > t_in_i)):
+        avg_c = cur["avg_change_pct"]
+        avg_c_txt = (
+            f"，核心股均{'涨' if avg_c >= 0 else '跌'} {avg_c:+.2f}%"
+            if avg_c is not None else ""
+        )
+        if (
+            t_net <= -150.0
+            or (t_turnover > 0 and t_ratio <= -1.8 and t_net <= -60.0)
+            or (t_net <= -80.0 and (slope_exit or t_out_i > t_in_i))
+        ):
             m_state, m_label, m_level = "UNILATERAL_EXIT", "🚨 全A主力大幅净流出", "danger"
             m_headline = (
                 f"同花顺全A（{t_inds}行业 / {t_stocks}股）主力资金大幅净流出 {t_net:+.2f} 亿"
-                f"（流入 {t_in_i} 行业 / 流出 {t_out_i} 行业），核心股均跌 {cur['avg_change_pct'] if cur['avg_change_pct'] is not None else 0:+.2f}%，"
+                f"（流入 {t_in_i} 行业 / 流出 {t_out_i} 行业）{avg_c_txt}，"
                 "全市场呈现显著抛压兑现态势。"
             )
         elif t_net <= -40.0 or (t_net < 0 and t_out_i >= t_in_i):
@@ -967,13 +1054,17 @@ def aggregate_core_market_flow(
                 f"同花顺全A（{t_inds}行业 / {t_stocks}股）主力净流出 {t_net:+.2f} 亿"
                 f"（流入 {t_in_i} 行业 / 流出 {t_out_i} 行业），整体资金偏谨慎承压。"
             )
-        elif t_net >= 150.0 or (t_net >= 80.0 and (slope_rally or t_in_i > t_out_i)):
+        elif (
+            t_net >= 150.0
+            or (t_turnover > 0 and t_ratio >= 1.8 and t_net >= 60.0)
+            or (t_net >= 80.0 and (slope_rally or t_in_i > t_out_i))
+        ):
             m_state, m_label, m_level = "BROAD_ACCUM", "🟢 全A主力大幅净流入", "bull"
             m_headline = (
                 f"同花顺全A（{t_inds}行业 / {t_stocks}股）主力大幅净流入 {t_net:+.2f} 亿"
                 f"（流入 {t_in_i} 行业 / 流出 {t_out_i} 行业），市场呈资金积极买入态势。"
             )
-        elif t_net >= 40.0:
+        elif t_net >= 40.0 or (t_net > 0 and t_in_i > t_out_i):
             m_state, m_label, m_level = "MILD_INFLOW", "🟡 全A主力温和净流入", "bull"
             m_headline = (
                 f"同花顺全A（{t_inds}行业 / {t_stocks}股）主力温和净流入 {t_net:+.2f} 亿"
@@ -1098,7 +1189,7 @@ def aggregate_core_market_flow(
         "em_flow": em_cur,
         "ths_history_list": ths_history_list,
         "history_ledger": history_ledger,
-        "prev_ths_net_yi": ths_prev.get("total_net_yi") if ths_prev else (em_prev.get("main_yi") if em_prev else None),
+        "prev_ths_net_yi": prev_full_net_yi,
         "sample_count": cur["sample_count"],
         "total_amt_yi": cur["total_amt_yi"],
         "main_net_yi": main_yi,
@@ -1312,7 +1403,11 @@ class SmartMoneyEngine:
                 if rows:
                     pages_rows.append(rows)
 
-        merged = merge_ths_industry_pages(pages_rows, trade_date=trade_date)
+        merged = (
+            merge_ths_industry_pages(pages_rows, trade_date=trade_date, min_industries=80)
+            if len(pages_rows) == len(urls)
+            else {"available": False, "trade_date": trade_date, "reason": f"同花顺双页抓取不完整 ({len(pages_rows)}/{len(urls)})"}
+        )
         if merged.get("available"):
             should_lock = bool(
                 mark_final
@@ -1336,19 +1431,29 @@ class SmartMoneyEngine:
             trade_date = now.strftime("%Y-%m-%d")
         else:
             if not force:
-                return {"archived": False, "reason": "非盘后锁定时间段"}
+                return {"archived": False, "available": False, "is_final_close": False, "reason": "非盘后锁定时间段"}
             trade_date = latest_completed_cn_trade_date(now, cutoff_time=dtime(15, 0))
 
         if not force:
             existing = self._load_ths_history().get(trade_date)
             if isinstance(existing, dict) and existing.get("is_final_close") and existing.get("available"):
-                return {"archived": True, "already_locked": True, "trade_date": trade_date, "total_net_yi": existing.get("total_net_yi")}
+                return {
+                    "archived": True,
+                    "available": True,
+                    "is_final_close": True,
+                    "already_locked": True,
+                    "trade_date": trade_date,
+                    "total_net_yi": existing.get("total_net_yi"),
+                }
 
         res = self.fetch_ths_full_market_flow(force=True, mark_final=True, allow_overwrite_locked=True)
         with self._cache_lock:
             self._core_flow_cache.clear()
+        ok = bool(res.get("available"))
         return {
-            "archived": bool(res.get("available")),
+            "archived": ok,
+            "available": ok,
+            "is_final_close": bool(res.get("is_final_close")),
             "trade_date": res.get("trade_date") or trade_date,
             "total_net_yi": res.get("total_net_yi"),
         }
@@ -1386,10 +1491,20 @@ class SmartMoneyEngine:
                 if not code or code in out:
                     continue
                 r0_n = _sf(item.get("r0_net")) or 0.0
-                r3_n = _sf(item.get("r3_net")) or 0.0
+                r1_raw = _sf(item.get("r1_net"))
+                r2_raw = _sf(item.get("r2_net"))
+                r3_raw = _sf(item.get("r3_net"))
                 net_amt = _sf(item.get("netamount"))
-                main_n = (net_amt - r3_n) if net_amt is not None else r0_n
-                large_n = main_n - r0_n
+                if r1_raw is not None:
+                    large_n = r1_raw
+                    main_n = r0_n + r1_raw
+                elif net_amt is not None and r2_raw is not None and r3_raw is not None:
+                    large_n = net_amt - r0_n - r2_raw - r3_raw
+                    main_n = r0_n + large_n
+                else:
+                    # ssl_bkzj_ssggzj 未拆分 r1/r2 时仅取 r0_net，避免把中单/小单混入主力净额
+                    large_n = 0.0
+                    main_n = r0_n
                 total = _sf(item.get("amount")) or 0.0
                 chg = _sf(item.get("changeratio"))
                 out[code] = {
@@ -1401,7 +1516,7 @@ class SmartMoneyEngine:
                     "main_net_wan": main_n / 1e4,
                     "super_net_wan": r0_n / 1e4,
                     "large_net_wan": large_n / 1e4,
-                    "retail_net_wan": r3_n / 1e4,
+                    "retail_net_wan": (r3_raw / 1e4) if r3_raw is not None else None,
                     "total_amt_wan": total / 1e4,
                     "main_ratio_pct": (main_n / total * 100.0) if total > 0 else 0.0,
                     "is_realtime": True,
@@ -1518,7 +1633,7 @@ class SmartMoneyEngine:
             out.append({
                 "date": d,
                 "deal_amt_wan": _r((_sf(it.get("DEAL_AMT")) or 0.0) / 1e4, 1),
-                "premium_pct": _r(prem * 100.0 if prem is not None and abs(prem) < 1.0 else prem, 2) if prem is not None else None,
+                "premium_pct": _r(prem * 100.0, 2) if prem is not None else None,
                 "buyer": str(it.get("BUYER_NAME") or "").strip(),
                 "seller": str(it.get("SELLER_NAME") or "").strip(),
             })
@@ -1816,7 +1931,7 @@ class SmartMoneyEngine:
                 code = _norm_code(it.get("code"))
                 if not code:
                     return None
-                flows = self._fetch_stock_history_flow_only(code, days=20, asof_date=asof)
+                flows = self._fetch_stock_history_flow_only(code, days=60 if asof else 20, asof_date=asof)
                 if not flows:
                     return None
                 return {"code": code, "name": str(it.get("name") or code), "flows": flows}
@@ -1832,8 +1947,8 @@ class SmartMoneyEngine:
 
         # 2) 盘中/当日交易时段：并发抓取同花顺全A 90行业资金流 + 新浪前limit实时流 + 30m 指数 K 线
         with ThreadPoolExecutor(max_workers=4) as ex:
-            f_idx1 = ex.submit(self._fetch_index_30m_bars, "sh000001", 96)
-            f_idx2 = ex.submit(self._fetch_index_30m_bars, "sz399006", 96)
+            f_idx1 = ex.submit(self._fetch_index_30m_bars, "sh000001", 240)
+            f_idx2 = ex.submit(self._fetch_index_30m_bars, "sz399006", 240)
             f_ths = ex.submit(self.fetch_ths_full_market_flow, force) if asof is None else None
             f_rt = ex.submit(self._fetch_realtime_market_map, max(int(limit), 240), force) if is_rt_day else None
             idx_bars = {
@@ -1867,7 +1982,14 @@ class SmartMoneyEngine:
         else:
             merged_flows = list(hist_flows or [])
 
-        if not merged_flows:
+        has_archive_for_asof = any(
+            (not asof or k <= asof) and isinstance(v, dict) and v.get("available")
+            for k, v in ths_history.items()
+        ) or any(
+            (not asof or k <= asof) and isinstance(v, dict) and v.get("main_yi") is not None
+            for k, v in em_history.items()
+        )
+        if not merged_flows and not has_archive_for_asof:
             return {"available": False, "trade_date": asof, "is_replay": bool(asof), "reason": "暂无全市场核心主战场分档资金流数据"}
 
         res = aggregate_core_market_flow(merged_flows, target_date=asof, index_bars=idx_bars, ths_history=ths_history, em_history=em_history)

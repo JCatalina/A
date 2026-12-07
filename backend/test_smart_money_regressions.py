@@ -404,6 +404,170 @@ class TestMarketOrgLeaderboardAndWatchlist(unittest.TestCase):
             self.assertEqual(it_exit["smart_money"]["state"], "HEAVY_EXIT")
 
 
+
+
+class TestSmartMoneyAuditFixesV491(unittest.TestCase):
+    def test_archive_postclose_returns_scheduler_contract_and_rejects_partial_ths(self):
+        with tempfile.TemporaryDirectory() as td:
+            eng = SmartMoneyEngine(ths_store_path=os.path.join(td, "ths.json"), em_store_path=os.path.join(td, "em.json"))
+            # 模拟仅 1 页 50 行业（另一页断连）——不得锁盘
+            half_rows = [
+                f"<tr><td>{i}</td><td>行业{i}</td><td>1000</td><td>1.0%</td><td>10.0</td><td>5.0</td><td>5.0</td><td>20</td></tr>"
+                for i in range(1, 51)
+            ]
+            html_one_page = "<table><thead><tr><th>序号</th><th>行业</th><th>指数</th><th>涨跌幅</th><th>流入资金</th><th>流出资金</th><th>净额</th><th>公司家数</th></tr></thead><tbody>" + "".join(half_rows) + "</tbody></table>"
+            eng._get_text = MagicMock(side_effect=[html_one_page, None])
+            with patch("smart_money_engine.now_cn", return_value=datetime(2026, 12, 7, 15, 12, 0)):
+                bad_res = eng.archive_postclose_market_flow(force=True)
+            self.assertFalse(bad_res["archived"])
+            self.assertFalse(bad_res["available"])
+            self.assertEqual(eng._load_ths_history(), {})
+
+            # 模拟完整双页 90 行业 —— 返回 archived & available & is_final_close 契约
+            page1_rows = [
+                f"<tr><td>{i}</td><td>行业{i}</td><td>1000</td><td>1.0%</td><td>10.0</td><td>12.0</td><td>-2.0</td><td>60</td></tr>"
+                for i in range(1, 51)
+            ]
+            page2_rows = [
+                f"<tr><td>{i}</td><td>行业{i + 40}</td><td>1000</td><td>-1.0%</td><td>10.0</td><td>12.0</td><td>-2.0</td><td>60</td></tr>"
+                for i in range(1, 51)
+            ]
+            h1 = "<table><thead><tr><th>序号</th><th>行业</th><th>指数</th><th>涨跌幅</th><th>流入资金</th><th>流出资金</th><th>净额</th><th>公司家数</th></tr></thead><tbody>" + "".join(page1_rows) + "</tbody></table>"
+            h2 = "<table><thead><tr><th>序号</th><th>行业</th><th>指数</th><th>涨跌幅</th><th>流入资金</th><th>流出资金</th><th>净额</th><th>公司家数</th></tr></thead><tbody>" + "".join(page2_rows) + "</tbody></table>"
+            eng._get_text = MagicMock(side_effect=[h1, h2])
+            with patch("smart_money_engine.now_cn", return_value=datetime(2026, 12, 7, 15, 15, 0)):
+                ok_res = eng.archive_postclose_market_flow(force=True)
+            self.assertTrue(ok_res["archived"])
+            self.assertTrue(ok_res["available"])
+            self.assertTrue(ok_res["is_final_close"])
+            self.assertAlmostEqual(ok_res["total_net_yi"], -180.0, places=2)
+
+    def test_realtime_market_map_does_not_leak_medium_or_retail_into_main_net(self):
+        eng = SmartMoneyEngine()
+        # 情况1: 仅返回 r0_net 与 netamount（无 r1/r2/r3），main_net 应保守取 r0_net，不得取 netamount
+        # 情况2: 同时返回 r0_net 与 r1_net，main_net 精确等于 r0_net + r1_net
+        eng._get_json = MagicMock(side_effect=[
+            [
+                {"symbol": "sz300308", "name": "中际旭创", "r0_net": "-50000000", "netamount": "80000000", "amount": "1000000000", "trade": "120.0", "changeratio": "-0.03"},
+                {"symbol": "sh600519", "name": "贵州茅台", "r0_net": "30000000", "r1_net": "20000000", "r3_net": "-40000000", "netamount": "10000000", "amount": "1000000000", "trade": "1500.0", "changeratio": "0.02"},
+            ],
+            [],
+        ])
+        with patch("smart_money_engine.now_cn", return_value=datetime(2026, 12, 7, 10, 30, 0)):
+            td, rt_map = eng._fetch_realtime_market_map(max_items=80, force=True)
+        self.assertEqual(td, "2026-12-07")
+        self.assertAlmostEqual(rt_map["300308"]["main_net_wan"], -5000.0, places=1)
+        self.assertIsNone(rt_map["300308"]["retail_net_wan"])
+        self.assertAlmostEqual(rt_map["600519"]["main_net_wan"], 5000.0, places=1)
+        self.assertAlmostEqual(rt_map["600519"]["retail_net_wan"], -4000.0, places=1)
+
+    def test_intraday_kline_shape_path_efficiency_high_beta_and_divergence(self):
+        from smart_money_engine import _detect_intraday_kline_shape
+
+        # 1) 创业板 -1.1% 未达高波动 -1.6% 阈值 -> 不应误判 45° 出逃
+        cyb_mild = {
+            "sz399006": [
+                {"date": "2026-12-04 10:00:00", "open": 2000.0, "high": 2002.0, "low": 1992.0, "close": 1995.0},
+                {"date": "2026-12-04 10:30:00", "open": 1995.0, "high": 1996.0, "low": 1988.0, "close": 1990.0},
+                {"date": "2026-12-04 11:00:00", "open": 1990.0, "high": 1991.0, "low": 1982.0, "close": 1984.0},
+                {"date": "2026-12-04 15:00:00", "open": 1984.0, "high": 1985.0, "low": 1977.0, "close": 1978.0},
+            ]
+        }
+        sh1 = _detect_intraday_kline_shape(cyb_mild, "2026-12-04")
+        self.assertFalse(sh1["slope_45_exit"])
+
+        # 2) 上证单边抢筹 + 创业板单边下砸 -> 应判 divergent，不得一票否决成 slope_45_exit
+        div_bars = {
+            "sh000001": [
+                {"date": "2026-12-04 10:00:00", "open": 3300.0, "high": 3315.0, "low": 3299.0, "close": 3312.0},
+                {"date": "2026-12-04 10:30:00", "open": 3312.0, "high": 3328.0, "low": 3311.0, "close": 3325.0},
+                {"date": "2026-12-04 11:00:00", "open": 3325.0, "high": 3340.0, "low": 3324.0, "close": 3338.0},
+                {"date": "2026-12-04 15:00:00", "open": 3338.0, "high": 3355.0, "low": 3337.0, "close": 3352.0},
+            ],
+            "sz399006": [
+                {"date": "2026-12-04 10:00:00", "open": 2000.0, "high": 2001.0, "low": 1980.0, "close": 1984.0},
+                {"date": "2026-12-04 10:30:00", "open": 1984.0, "high": 1985.0, "low": 1965.0, "close": 1968.0},
+                {"date": "2026-12-04 11:00:00", "open": 1968.0, "high": 1970.0, "low": 1950.0, "close": 1952.0},
+                {"date": "2026-12-04 15:00:00", "open": 1952.0, "high": 1953.0, "low": 1938.0, "close": 1940.0},
+            ],
+        }
+        sh2 = _detect_intraday_kline_shape(div_bars, "2026-12-04")
+        self.assertEqual(sh2["shape"], "divergent")
+        self.assertFalse(sh2["slope_45_exit"])
+        self.assertFalse(sh2["slope_45_rally"])
+
+    def test_archive_only_replay_em_flow_contract_and_even_median(self):
+        # 即使新浪 240 股在远期历史日为空，本地东财存档仍可支撑回放且补齐 available/total_net_yi
+        em_hist = {
+            "2026-10-15": {"trade_date": "2026-10-15", "main_yi": -260.5, "super_yi": -180.2, "small_yi": 150.0},
+            "2026-10-14": {"trade_date": "2026-10-14", "main_yi": 120.0, "super_yi": 90.0, "small_yi": -80.0},
+        }
+        res = aggregate_core_market_flow([], target_date="2026-10-15", em_history=em_hist)
+        self.assertTrue(res["available"])
+        self.assertEqual(res["primary_source"], "em_full")
+        self.assertTrue(res["em_flow"]["available"])
+        self.assertAlmostEqual(res["em_flow"]["total_net_yi"], -260.5, places=2)
+        self.assertAlmostEqual(res["prev_ths_net_yi"], 120.0, places=2)
+        self.assertEqual(res["market_state"], "UNILATERAL_EXIT")
+
+        # 偶数样本中位数精确取均值 + UNILATERAL_EXIT 均涨文案不写死“均跌”
+        even_flows = [
+            {"code": "600001", "name": "甲", "flows": [{"date": "2026-12-07", "main_net_wan": 100.0, "super_net_wan": 0.0, "retail_net_wan": 0.0, "total_amt_wan": 10000.0, "change_pct": 2.0}]},
+            {"code": "600002", "name": "乙", "flows": [{"date": "2026-12-07", "main_net_wan": 300.0, "super_net_wan": 0.0, "retail_net_wan": 0.0, "total_amt_wan": 10000.0, "change_pct": 1.0}]},
+        ]
+        ths_exit = {
+            "2026-12-07": {
+                "available": True, "trade_date": "2026-12-07", "total_industries": 90, "total_stocks": 5600,
+                "total_in_yi": 4000.0, "total_out_yi": 4200.0, "total_net_yi": -200.0, "inflow_industries": 20, "outflow_industries": 70,
+            }
+        }
+        res_even = aggregate_core_market_flow(even_flows, target_date="2026-12-07", ths_history=ths_exit)
+        self.assertAlmostEqual(res_even["median_main_wan"], 200.0, places=1)
+        self.assertIn("核心股均涨 +1.50%", res_even["headline"])
+
+    def test_cross_day_lhb_overlap_dedup_and_state_gates(self):
+        kl = _make_kline_rows(130, start=15.0, step=0.01)
+        dates = [r["date"] for r in kl[-10:]]
+        flows = _make_flow_rows(dates, [100] * 10, [-50] * 10, total_wan=40000.0)
+        # Day-2 单日异动 +5000万，Day0 连续三日累计 +8000万（包含前日）-> 不应重复累加为 +13000万
+        lhb = [
+            {"date": dates[-3], "net_buy_wan": 5000.0, "buy_times": 2, "sell_times": 0, "reason": "日涨幅偏离值达到7%"},
+            {"date": dates[-1], "net_buy_wan": 8000.0, "buy_times": 3, "sell_times": 0, "reason": "连续三个交易日内涨幅偏离值累计达到20%"},
+        ]
+        res = evaluate_smart_money_state("002226", flows, kline_rows=kl, lhb_rows=lhb)
+        self.assertAlmostEqual(res["metrics"]["lhb_org_net_30d_wan"], 5000.0, places=1)
+
+        # 微小龙虎榜净买 +100万不得放行近5日大幅净流出进入 STEALTH_ACCUM
+        kl_low = _make_kline_rows(130, start=20.0, step=-0.05)
+        for i in range(-5, 0):
+            kl_low[i]["low"] = round(kl_low[i]["close"] * 0.94, 2)  # 制造下影线拉高 wy_score
+        dates_l = [r["date"] for r in kl_low[-10:]]
+        flows_out = _make_flow_rows(dates_l, [0] * 5 + [-300, -300, -300, -300, -300], [100] * 10, total_wan=100000.0)
+        lhb_tiny = [{"date": dates_l[0], "net_buy_wan": 100.0, "buy_times": 1, "sell_times": 0, "reason": "日涨幅偏离值达到7%"}]
+        blk_big = [{"date": dates_l[-1], "deal_amt_wan": 2000.0, "premium_pct": 1.0, "buyer": "机构专用", "seller": "营业部"}]
+        res_gate = evaluate_smart_money_state("000002", flows_out, kline_rows=kl_low, lhb_rows=lhb_tiny, block_rows=blk_big)
+        self.assertNotEqual(res_gate["state"], "STEALTH_ACCUM")
+
+    def test_intraday_fallback_supports_em_flow_when_ths_missing(self):
+        from engines.intraday.engine import IntradaySentimentEngine
+
+        eng = IntradaySentimentEngine()
+        sm = MagicMock()
+        sm.get_market_core_flow.return_value = {
+            "available": True,
+            "trade_date": "2026-11-27",
+            "prev_date": "2026-11-26",
+            "prev_ths_net_yi": -80.0,
+            "ths_flow": None,
+            "em_flow": {"available": True, "main_yi": 1076.73, "total_net_yi": 1076.73, "super_yi": 892.98, "small_yi": -396.99},
+        }
+        eng.smart_money_engine = sm
+        fb = eng._fallback_core_capital_flow("2026-11-27", is_replay=True)
+        self.assertIsNotNone(fb)
+        self.assertEqual(fb["source"], "em_full")
+        self.assertAlmostEqual(fb["main_yi"], 1076.73, places=2)
+
+
 if __name__ == "__main__":
     unittest.main()
 
