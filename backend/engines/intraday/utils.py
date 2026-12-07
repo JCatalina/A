@@ -7,6 +7,7 @@ import math
 import os
 import statistics
 from datetime import datetime, time as dtime
+from core.cn_calendar import now_cn
 from typing import Any, List, Optional, Tuple
 
 BACKEND_DIR = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -179,7 +180,7 @@ def _is_20cm(code: Any) -> bool:
 
 
 def _phase_info(today: str, now: Optional[datetime] = None) -> Tuple[str, str]:
-    now = now or datetime.now()
+    now = now or now_cn()
     now_str = now.strftime("%Y-%m-%d")
     if now.weekday() >= 5 or now_str != today:
         return "closed", "非交易时段 · 最近交易日收盘"

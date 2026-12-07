@@ -21,6 +21,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
+from core.cn_calendar import now_cn
 from typing import Any, Dict, List, Optional, Tuple
 
 import requests
@@ -224,7 +225,7 @@ class WatchlistEngine:
         code = _norm_code(payload.get("code"))
         if not code:
             raise ValueError("无效的股票代码")
-        now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        now_str = now_cn().strftime("%Y-%m-%d %H:%M:%S")
         with self._lock:
             store = self._read_store()
             items = list(store["items"])
@@ -366,5 +367,5 @@ class WatchlistEngine:
                 "org_exit_count": org_exit_count,
                 "org_accum_count": org_accum_count,
             },
-            "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "updated_at": now_cn().strftime("%Y-%m-%d %H:%M:%S"),
         }

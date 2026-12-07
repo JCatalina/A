@@ -22,6 +22,7 @@ import os
 import threading
 import time
 from datetime import datetime, time as dtime
+from core.cn_calendar import now_cn
 from typing import Any, Dict, List, Optional, Tuple
 
 logger = logging.getLogger(__name__)
@@ -218,7 +219,7 @@ def build_prediction_payload(
     return {
         "target_date": target_date,
         "base_date": base_date,
-        "created_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "created_at": now_cn().strftime("%Y-%m-%d %H:%M:%S"),
         "stage": stage,
         "status": "pending",
         "prediction": {
@@ -323,7 +324,7 @@ def evaluate_verification(
         overall = "失误"
 
     verification = {
-        "verified_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "verified_at": now_cn().strftime("%Y-%m-%d %H:%M:%S"),
         "overall_result": overall,
         "direction_hit": dir_hit,
         "sentiment_hit": sent_hit,
@@ -470,7 +471,7 @@ class PredictionJournalEngine:
         - 盘前 (05:30~09:25): 生成/刷新「盘前终版」(已含隔夜美股收盘与A50夜盘)
         - 开盘后 (09:25~15:15): 锁定今日预判, 不允许再改动
         """
-        now = now or datetime.now()
+        now = now or now_cn()
         focus = self.market_report.build_focus(now=now)
         target_date = focus.get("focus_date")
         if not target_date:
@@ -532,7 +533,7 @@ class PredictionJournalEngine:
         盘前 (05:30~09:25, 美股已收盘) 刷新今日预判:
         融合隔夜美股收盘、富时A50夜盘与凌晨突发消息, 生成盘前终版并保留初版方向对比。
         """
-        now = now or datetime.now()
+        now = now or now_cn()
         if not (PREOPEN_START_TIME <= now.time() < PREOPEN_LOCK_TIME):
             return None
         focus = self.market_report.build_focus(now=now)
@@ -559,7 +560,7 @@ class PredictionJournalEngine:
         if entry.get("status") == "verified" and not force:
             return entry
 
-        now = now or datetime.now()
+        now = now or now_cn()
         today_str = now.strftime("%Y-%m-%d")
         if target_date > today_str:
             return entry
@@ -604,7 +605,7 @@ class PredictionJournalEngine:
 
     def sync_and_verify_all(self, now: Optional[datetime] = None) -> Dict[str, Any]:
         """自动验证所有已到收盘时刻的历史待核对预判, 并确保当期预判存在"""
-        now = now or datetime.now()
+        now = now or now_cn()
         if os.path.isdir(self.journal_dir):
             for fname in sorted(os.listdir(self.journal_dir)):
                 if fname.startswith("journal_") and fname.endswith(".json"):

@@ -42,8 +42,17 @@ def current_day_str(now: Optional[datetime] = None) -> str:
     return _now_shanghai(now).strftime("%Y%m%d")
 
 
+def get_auth_username() -> str:
+    return os.environ.get("APP_AUTH_USER", "").strip() or AUTH_USERNAME
+
+
 def expected_daily_password(now: Optional[datetime] = None) -> str:
-    return f"{current_day_str(now)}{AUTH_USERNAME}"
+    fixed = os.environ.get("APP_AUTH_PASSWORD", "").strip()
+    if fixed:
+        return fixed
+    salt = os.environ.get("APP_AUTH_PASS_SALT", "").strip()
+    user = get_auth_username()
+    return f"{current_day_str(now)}{user}{salt}"
 
 
 def verify_credentials(username: str, password: str, now: Optional[datetime] = None) -> bool:
@@ -51,7 +60,8 @@ def verify_credentials(username: str, password: str, now: Optional[datetime] = N
     p = (password or "").strip()
     if not u or not p:
         return False
-    u_ok = hmac.compare_digest(u.encode("utf-8"), AUTH_USERNAME.encode("utf-8"))
+    expected_user = get_auth_username()
+    u_ok = hmac.compare_digest(u.encode("utf-8"), expected_user.encode("utf-8"))
     p_ok = hmac.compare_digest(p.encode("utf-8"), expected_daily_password(now).encode("utf-8"))
     return bool(u_ok and p_ok)
 
@@ -115,7 +125,7 @@ def verify_session_token(token: Optional[str], now: Optional[datetime] = None) -
         return False
     if not isinstance(payload, dict):
         return False
-    if payload.get("u") != AUTH_USERNAME:
+    if payload.get("u") != get_auth_username():
         return False
     dt = _now_shanghai(now)
     if payload.get("day") != dt.strftime("%Y%m%d"):

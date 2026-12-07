@@ -327,7 +327,7 @@ def build_panel(fetcher, codes: List[str], bars: int = PANEL_BARS, workers: int 
                 records[code] = rows
             if progress and done % 50 == 0:
                 progress(f"panel {done}/{len(codes)} fetched, {len(records)} usable")
-    meta = {"built_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"), "bars": bars,
+    meta = {"built_at": now_cn().strftime("%Y-%m-%d %H:%M:%S"), "bars": bars,
             "requested": len(codes), "usable": len(records), "source": "tencent_raw_x_sina_hfq",
             "adjustment": "hfq (后复权: 腾讯不复权价 × 新浪累计因子)",
             "universe_rule": "hs_a sorted by current amount desc, ex ST/退/BSE",
@@ -354,7 +354,7 @@ def update_panel_incremental(
 
     last_d = str(existing.dates[-1])[:10]
     try:
-        gap_days = max(1, (datetime.now() - datetime.strptime(last_d, "%Y-%m-%d")).days)
+        gap_days = max(1, (now_cn() - datetime.strptime(last_d, "%Y-%m-%d")).days)
     except ValueError:
         gap_days = 10
     # 拉取足够覆盖停更缺口的增量窗口；单股若无重叠日或后复权漂移会在下方自动全量重拉，杜绝时间空洞
@@ -424,7 +424,7 @@ def update_panel_incremental(
                 progress(f"incremental panel {done}/{len(codes)} updated, {len(records)} usable")
 
     meta = {
-        "built_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "built_at": now_cn().strftime("%Y-%m-%d %H:%M:%S"),
         "bars": bars,
         "requested": len(codes),
         "usable": len(records),
@@ -672,7 +672,7 @@ def walk_forward_evaluate(panel: Panel, horizon: int = HORIZON, min_train: int =
     latest_w = w_icir.dropna(how="any")
     result = {
         "model_version": MODEL_VERSION,
-        "generated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "generated_at": now_cn().strftime("%Y-%m-%d %H:%M:%S"),
         "horizon_days": horizon,
         "panel": dict(panel.meta, dates=[str(panel.dates[0]), str(panel.dates[-1])],
                       n_dates=int(len(panel.dates)), n_codes=len(panel.codes),

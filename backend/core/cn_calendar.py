@@ -70,6 +70,11 @@ def now_cn() -> datetime:
     return to_cn_naive(None)
 
 
+def from_timestamp_cn(ts: float) -> datetime:
+    """将 Unix 时间戳统一转换为东八区北京时间 naive datetime（不受宿主机时区影响）。"""
+    return datetime.fromtimestamp(float(ts), tz=SH_TZ).replace(tzinfo=None)
+
+
 def is_cn_trading_day(d: date) -> bool:
     """判断日期是否为中国 A 股正常交易日（非周末且非内置/扩展节假日）。"""
     return d.weekday() < 5 and d.isoformat() not in CN_HOLIDAYS

@@ -101,7 +101,10 @@ async def auth_gate_middleware(request: Request, call_next):
         return await call_next(request)
     token = request.cookies.get(SESSION_COOKIE_NAME)
     if verify_session_token(token):
-        return await call_next(request)
+        response = await call_next(request)
+        if path.startswith("/static/") and path.endswith((".js", ".mjs", ".css")):
+            response.headers.setdefault("Cache-Control", "no-cache")
+        return response
     if path.startswith(("/api/", "/static/", "/docs", "/redoc", "/openapi.json")):
         return JSONResponse(status_code=401, content={"status": "error", "message": "Unauthorized"})
     return RedirectResponse(url="/login", status_code=302)
@@ -137,4 +140,6 @@ if os.path.exists(FRONTEND_DIR):
 
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run("app:app", host="0.0.0.0", port=8000, reload=False)
+    host = os.environ.get("APP_HOST", "127.0.0.1").strip() or "127.0.0.1"
+    port = int(os.environ.get("APP_PORT", "8000"))
+    uvicorn.run("app:app", host=host, port=port, reload=False)

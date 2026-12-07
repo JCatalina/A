@@ -11,6 +11,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, time as dtime
+from core.cn_calendar import now_cn
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import requests
@@ -156,7 +157,7 @@ class IntradaySentimentEngine:
         return self._cached(f"idx_kline:{secid}:{lmt}", 300, _load) or []
 
     def resolve_dates(self, now: Optional[datetime] = None) -> Dict[str, Any]:
-        now = now or datetime.now()
+        now = now or now_cn()
         sh_rows = self._index_daily_kline("1.000001", 30)
         dates = [r["date"] for r in sh_rows if r.get("date")]
         js = self._cached("zdfenbu_qdate", 60, lambda: self._get_json(f"https://push2ex.eastmoney.com/getTopicZDFenBu?{UT}"))
@@ -957,7 +958,7 @@ class IntradaySentimentEngine:
             return hm
 
     def record_timeline_point(self, d: str, payload: Dict[str, Any], now: Optional[datetime] = None) -> List[Dict[str, Any]]:
-        now = now or datetime.now()
+        now = now or now_cn()
         phase = payload.get("phase")
         if phase not in ("trading_am", "trading_pm"):
             return self.load_timeline(d)
@@ -1006,7 +1007,7 @@ class IntradaySentimentEngine:
 
     def archive_close_snapshot(self, force: bool = False, now: Optional[datetime] = None) -> Optional[Dict[str, Any]]:
         """收盘后归档当日热点/资金/宽度/情绪基线及完整全貌, 供次日对比与历史复盘"""
-        now = now or datetime.now()
+        now = now or now_cn()
         cal = self.resolve_dates(now)
         d = cal["today"]
         if not force and d == now.strftime("%Y-%m-%d") and now.time() < dtime(15, 2):
@@ -1039,7 +1040,7 @@ class IntradaySentimentEngine:
         now: Optional[datetime] = None,
         target_date: Optional[str] = None,
     ) -> Dict[str, Any]:
-        now = now or datetime.now()
+        now = now or now_cn()
         cal = self.resolve_dates(now)
         if target_date and target_date != cal["today"]:
             datetime.strptime(target_date, "%Y-%m-%d")
@@ -1157,7 +1158,7 @@ class IntradaySentimentEngine:
         force: bool = False,
         now: Optional[datetime] = None,
     ) -> Dict[str, Any]:
-        now = now or datetime.now()
+        now = now or now_cn()
         key = f"intraday_replay:{target_date}"
 
         def _load() -> Dict[str, Any]:

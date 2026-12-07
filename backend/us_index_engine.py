@@ -1,6 +1,7 @@
 import logging
 import time
 from datetime import datetime, timezone, timedelta
+from core.cn_calendar import now_cn
 from typing import Any, Dict, List, Optional
 try:
     from zoneinfo import ZoneInfo
@@ -126,7 +127,7 @@ class USIndexEngine(IndexEngine):
             amount = float(parts[37]) if len(parts) > 37 and parts[37] else 0.0
 
             raw_time = str(parts[30]).strip()
-            trade_date = raw_time[:10] if len(raw_time) >= 10 else datetime.now().strftime("%Y-%m-%d")
+            trade_date = raw_time[:10] if len(raw_time) >= 10 else now_cn().strftime("%Y-%m-%d")
 
             return {
                 "date": trade_date,
@@ -530,7 +531,7 @@ class USIndexEngine(IndexEngine):
             "current_price": current_price,
             "change_pct": change_pct,
             "quote_time": quote_time,
-            "update_time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "update_time": now_cn().strftime("%Y-%m-%d %H:%M:%S"),
             "conclusion": conclusion,
             # 顺序由长到短: 月线定战略 -> 周线定波段 -> 日线定节拍
             "periods": [period_monthly, period_weekly, period_daily],

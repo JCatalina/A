@@ -28,6 +28,7 @@ class HostRateLimiter:
         (("gtimg.cn", "finance.qq.com"), (4, 0.06)),
         (("eastmoney.com",), (3, 0.10)),
         (("sina.com.cn", "sinajs.cn"), (4, 0.05)),
+        (("10jqka.com.cn",), (2, 0.20)),
     )
     FALLBACK_RULE: Tuple[int, float] = (6, 0.02)
 

@@ -23,6 +23,7 @@ import time
 import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
+from core.cn_calendar import SH_TZ, from_timestamp_cn, now_cn
 from email.utils import parsedate_to_datetime
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -56,7 +57,7 @@ SOURCE_PRIORITY = {"cls": 0, "reuters_live": 1, "investing_cn": 2, "yahoo_sg": 3
 # 通用工具
 # ---------------------------------------------------------------------------
 def _now_iso() -> str:
-    return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    return now_cn().strftime("%Y-%m-%d %H:%M:%S")
 
 
 def parse_epoch(ts: Any) -> float:
@@ -74,7 +75,10 @@ def parse_epoch(ts: Any) -> float:
         if re.match(r"^[A-Za-z]{3},", s):
             return parsedate_to_datetime(s).timestamp()
         iso = s.replace("Z", "+00:00").replace("/", "-")
-        return datetime.fromisoformat(iso).timestamp()
+        dt = datetime.fromisoformat(iso)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=SH_TZ)
+        return dt.timestamp()
     except Exception:
         try:
             return parsedate_to_datetime(str(ts)).timestamp()
@@ -83,7 +87,7 @@ def parse_epoch(ts: Any) -> float:
 
 
 def _fmt_ts(epoch: float) -> str:
-    return datetime.fromtimestamp(epoch).strftime("%Y-%m-%d %H:%M:%S") if epoch > 0 else ""
+    return from_timestamp_cn(epoch).strftime("%Y-%m-%d %H:%M:%S") if epoch > 0 else ""
 
 
 def _make_id(source: str, raw_id: Any, title: str) -> str:

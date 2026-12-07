@@ -33,7 +33,7 @@ import numpy as np
 import requests
 
 from core.cn_calendar import is_cn_trading_day, latest_completed_cn_trade_date, now_cn
-from core.http_client import throttled_request
+from core.http_client import ThreadLocalHttpClient, throttled_request
 
 logger = logging.getLogger(__name__)
 
@@ -1253,13 +1253,14 @@ class SmartMoneyEngine:
         self._ths_store_path = ths_store_path or os.path.join(cache_root, "ths_market_flow_history.json")
         self._em_store_path = em_store_path or os.path.join(cache_root, "em_market_flow_history.json")
         self._intraday_dir = intraday_dir or os.path.join(cache_root, "intraday")
-        self._session = requests.Session()
-        self._session.trust_env = False
-        self._session.headers.update({
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120.0 Safari/537.36",
-            "Referer": "https://data.eastmoney.com/",
-        })
-        self._http_lock = threading.RLock()
+        self._http = ThreadLocalHttpClient(
+            pool_size=16,
+            default_timeout=8.0,
+            default_headers={
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120.0 Safari/537.36",
+                "Referer": "https://data.eastmoney.com/",
+            },
+        )
         self._cache_lock = threading.RLock()
         self._disk_lock = threading.RLock()
         self._stock_cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
@@ -1272,9 +1273,9 @@ class SmartMoneyEngine:
 
     def _get_json(self, url: str, timeout: float = 7.0, headers: Optional[Dict[str, str]] = None) -> Optional[Any]:
         try:
+            sess = self._http.get_session()
             with throttled_request(url):
-                with self._http_lock:
-                    resp = self._session.get(url, timeout=timeout, headers=headers)
+                resp = sess.get(url, timeout=timeout, headers=headers)
             if resp.status_code != 200:
                 return None
             return resp.json()
@@ -1284,9 +1285,9 @@ class SmartMoneyEngine:
 
     def _get_text(self, url: str, timeout: float = 8.0, encoding: str = "gbk", headers: Optional[Dict[str, str]] = None) -> Optional[str]:
         try:
+            sess = self._http.get_session()
             with throttled_request(url):
-                with self._http_lock:
-                    resp = self._session.get(url, timeout=timeout, headers=headers)
+                resp = sess.get(url, timeout=timeout, headers=headers)
             if resp.status_code != 200:
                 return None
             resp.encoding = encoding

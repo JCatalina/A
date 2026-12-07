@@ -317,7 +317,7 @@ class RefreshScheduler(threading.Thread):
                 except Exception as e:
                     logger.warning(f"Snapshot archive failed: {e}")
                 ready = datetime.combine(report_day, dtime(15, 30))
-                wait = (ready - datetime.now()).total_seconds()
+                wait = (ready - now_cn()).total_seconds()
                 if wait > 0:
                     time.sleep(min(wait, 30 * 60))
                 try:

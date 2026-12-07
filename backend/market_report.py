@@ -30,7 +30,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import requests
 
-from core.cn_calendar import is_cn_trading_day, now_cn
+from core.cn_calendar import is_cn_trading_day, now_cn, from_timestamp_cn
 
 logger = logging.getLogger(__name__)
 
@@ -508,7 +508,7 @@ class MarketReportEngine:
         name = f"snapshot_{d}.json"
         if not force and self._disk_load(name):
             return self._disk_load(name)
-        now = datetime.now()
+        now = now_cn()
         if d == now.strftime("%Y-%m-%d") and now.time() < CLOSE_READY:
             return None
         rows = self._fetch_all_stocks()
@@ -731,16 +731,16 @@ class MarketReportEngine:
 
     # ---------- 估值 ----------
     def valuation(self, d: str) -> List[Dict[str, Any]]:
-        stamp = datetime.now().strftime("%Y-%m-%d")
+        stamp = now_cn().strftime("%Y-%m-%d")
 
         def _series(code: str) -> List[Tuple[str, float]]:
             name = f"valuation_{code}.json"
             cached = self._disk_load(name)
             if cached and cached.get("stamp") == stamp:
                 return [tuple(x) for x in cached["rows"]]
-            start = (datetime.now() - timedelta(days=365 * 10 + 5)).strftime("%Y%m%d")
+            start = (now_cn() - timedelta(days=365 * 10 + 5)).strftime("%Y%m%d")
             js = self._get_json(f"https://www.csindex.com.cn/csindex-home/perf/index-perf?indexCode={code}"
-                                f"&startDate={start}&endDate={datetime.now().strftime('%Y%m%d')}", timeout=20,
+                                f"&startDate={start}&endDate={now_cn().strftime('%Y%m%d')}", timeout=20,
                                 headers={"Referer": "https://www.csindex.com.cn/"})
             rows = []
             for x in (js or {}).get("data") or []:
@@ -799,7 +799,7 @@ class MarketReportEngine:
                 ts = _f(x.get("f124"))
                 out.append({"secid": secid, "name": name, "group": group, "price": _f(x.get("f2")), "pct": _f(x.get("f3")),
                             "low_pct": _pct(low, prev), "high_pct": _pct(high, prev),
-                            "time": datetime.fromtimestamp(ts).strftime("%m-%d %H:%M") if ts else None})
+                            "time": from_timestamp_cn(ts).strftime("%m-%d %H:%M") if ts else None})
             return out or None
         return self._cached("global", 300, _load) or []
 
@@ -1062,7 +1062,7 @@ class MarketReportEngine:
 
         rep = {
             "type": "review", "version": "3.4", "date": d, "weekday": _weekday(d), "prev_date": prev,
-            "generated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "generated_at": now_cn().strftime("%Y-%m-%d %H:%M:%S"),
             "data_asof": f"{d} 收盘", "color_rule": "红涨绿跌",
             "is_final": self._is_final(d), "state": state,
             "indices": indices, "turnover": turnover, "style": style,
@@ -1264,7 +1264,7 @@ class MarketReportEngine:
         rep = {
             "type": "focus", "version": "3.4", "base_date": d, "base_weekday": _weekday(d),
             "focus_date": cal["focus"], "focus_weekday": _weekday(cal["focus"]), "focus_word": cal["focus_word"],
-            "generated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "generated_at": now_cn().strftime("%Y-%m-%d %H:%M:%S"),
             "today": cal["today"], "today_weekday": _weekday(cal["today"]),
             "global": {"quotes": glb, "tone": tone, "news": news.get("global") or []},
             "a_share": {"indices": [im[k] for k in ("sh000001", "sz399001", "sz399006", "sh000688", "sh000300", "sh000852") if k in im],

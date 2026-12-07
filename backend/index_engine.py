@@ -6,6 +6,7 @@ import requests
 import pandas as pd
 import numpy as np
 from datetime import datetime
+from core.cn_calendar import now_cn
 from typing import Dict, List, Any, Optional
 
 from indicator_engine import IndicatorEngine
@@ -90,7 +91,7 @@ class IndexEngine:
                 chg = float(parts[32]) if parts[32] else 0.0
                 vol = float(parts[6]) * 100 if parts[6] else 0.0
                 amount = float(parts[37]) * 10000 if len(parts) > 37 and parts[37] else 0.0
-                date_str = parts[30][:8] if len(parts[30]) >= 8 else datetime.now().strftime("%Y%m%d")
+                date_str = parts[30][:8] if len(parts[30]) >= 8 else now_cn().strftime("%Y%m%d")
                 formatted_date = f"{date_str[:4]}-{date_str[4:6]}-{date_str[6:8]}"
                 return {
                     "date": formatted_date,
@@ -693,7 +694,7 @@ class IndexEngine:
             "desc": meta["desc"],
             "current_price": current_price,
             "change_pct": change_pct,
-            "update_time": f"{actual_asof} 收盘回放" if asof else datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "update_time": f"{actual_asof} 收盘回放" if asof else now_cn().strftime("%Y-%m-%d %H:%M:%S"),
             "asof_date": actual_asof,
             "is_replay": bool(asof),
             "conclusion": conclusion,

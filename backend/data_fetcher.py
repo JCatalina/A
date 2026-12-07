@@ -7,6 +7,7 @@ import requests
 import pandas as pd
 from typing import Dict, List, Optional, Any
 from datetime import datetime
+from core.cn_calendar import now_cn
 
 from core.http_client import throttled_request
 
@@ -289,7 +290,7 @@ class DataFetcher:
                 vol = float(parts[6]) * self.TENCENT_VOL_HAND_TO_SHARE if parts[6] else 0.0
                 amount = float(parts[37]) * self.TENCENT_AMOUNT_WAN_TO_YUAN if parts[37] else 0.0
                 official_turnover = float(parts[38]) if parts[38] else None  # 官方换手率(%)
-                date_str = parts[30][:8] if len(parts[30]) >= 8 else datetime.now().strftime("%Y%m%d")
+                date_str = parts[30][:8] if len(parts[30]) >= 8 else now_cn().strftime("%Y%m%d")
                 formatted_date = f"{date_str[:4]}-{date_str[4:6]}-{date_str[6:8]}"
 
                 # 零值防御：未开盘/停牌时接口返回 "0.00"（truthy字符串），需显式归一

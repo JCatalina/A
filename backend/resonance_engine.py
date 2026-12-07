@@ -21,6 +21,7 @@ import math
 import threading
 import time
 from datetime import datetime, time as dtime
+from core.cn_calendar import now_cn
 from typing import Any, Dict, List, Optional
 
 import numpy as np
@@ -644,7 +645,7 @@ class ResonanceEngine:
 
     @staticmethod
     def _is_trading(now: Optional[datetime] = None) -> bool:
-        now = now or datetime.now()
+        now = now or now_cn()
         if now.weekday() >= 5:
             return False
         t = now.time()
@@ -739,7 +740,7 @@ class ResonanceEngine:
                                    "status": "insufficient_data", "n": 0, "horizons": [],
                                    "reason": f"回测失败: {e}"}
         return {
-            "generated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "generated_at": now_cn().strftime("%Y-%m-%d %H:%M:%S"),
             "elapsed_sec": round(time.time() - t0, 2),
             "periods": [{"key": k, "label": v} for k, v in PERIODS],
             "indices": indices,

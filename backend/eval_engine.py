@@ -21,6 +21,7 @@ import os
 import time
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed
 from datetime import datetime
+from core.cn_calendar import now_cn
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import numpy as np
@@ -472,7 +473,7 @@ class EvalEngine:
 
         metrics = self.compute_metrics(pit, cond)
         metrics["meta"] = {
-            "generated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "generated_at": now_cn().strftime("%Y-%m-%d %H:%M:%S"),
             "stocks_requested": len(codes), "stocks_used": len(data),
             "bars_per_stock": self.bars, "warmup": self.warmup, "step": self.step,
             "cost_pct_roundtrip": COST_PCT, "index_symbol": self.index_symbol,
@@ -788,7 +789,7 @@ class EvalEngine:
     @staticmethod
     def save(result: Dict[str, Any], out_dir: str) -> Dict[str, str]:
         os.makedirs(out_dir, exist_ok=True)
-        stamp = datetime.now().strftime("%Y%m%d_%H%M")
+        stamp = now_cn().strftime("%Y%m%d_%H%M")
         paths = {
             "json": os.path.join(out_dir, f"eval_{stamp}.json"),
             "md": os.path.join(out_dir, f"eval_{stamp}.md"),
