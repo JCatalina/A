@@ -296,33 +296,53 @@ def evaluate_smart_money_state(
         else:
             break
 
-    # 主力 vs 散户剪刀差背离（盘中实时行若缺失小单 r3_net 则不误判剪刀差）
-    has_retail_5d = any(x.get("retail_net_wan") is not None for x in flows[-5:])
+    # 主力 vs 散户剪刀差背离（近5日任一日缺失小单 r3_net 时不触发剪刀差，避免口径混杂误判）
+    has_retail_5d = bool(flows) and all(x.get("retail_net_wan") is not None for x in flows[-5:])
     scissor_bull = has_retail_5d and main_5d_wan > 0 and retail_5d_wan < 0 and main_ratio_5d >= 1.5
     scissor_bear = has_retail_5d and main_5d_wan < 0 and retail_5d_wan > 0 and main_ratio_5d <= -1.5
 
     # --- 维度 C: 龙虎榜机构专用 & 大宗交易 ---
-    # 跨日多日累计榜防重复累加：若前 4 个自然日内已存在单日异动记录，则跳过该多日累计额的重复叠加
-    single_day_dates: List[datetime] = []
+    # 跨日多日累计榜防重复累加（覆盖节假日长间隔；若机构反手导致多日累计与前置单日反向，则剥离前置单日保留真实净变）
+    flow_date_idx = {str(x.get("date") or "")[:10]: idx for idx, x in enumerate(flows)}
+    single_day_entries: List[Tuple[str, Optional[datetime], float]] = []
     for r in lhb:
         if not _is_multi_day_lhb(r.get("reason")):
+            d_str = str(r.get("date") or "")[:10]
             try:
-                single_day_dates.append(datetime.strptime(str(r["date"])[:10], "%Y-%m-%d"))
+                sdt = datetime.strptime(d_str, "%Y-%m-%d")
             except ValueError:
-                pass
+                sdt = None
+            single_day_entries.append((d_str, sdt, float(r.get("net_buy_wan") or 0.0)))
+
     lhb_effective: List[Dict[str, Any]] = []
+    lhb_org_net_wan = 0.0
     for r in lhb:
-        if _is_multi_day_lhb(r.get("reason")) and single_day_dates:
+        net_val = float(r.get("net_buy_wan") or 0.0)
+        if _is_multi_day_lhb(r.get("reason")) and single_day_entries:
+            d_str = str(r.get("date") or "")[:10]
             try:
-                rdt = datetime.strptime(str(r["date"])[:10], "%Y-%m-%d")
-                if any(0 < (rdt - sdt).days <= 4 for sdt in single_day_dates):
+                rdt = datetime.strptime(d_str, "%Y-%m-%d")
+            except ValueError:
+                rdt = None
+            r_idx = flow_date_idx.get(d_str)
+            overlaps: List[float] = []
+            for sd_str, sdt, s_net in single_day_entries:
+                s_idx = flow_date_idx.get(sd_str)
+                if r_idx is not None and s_idx is not None:
+                    if 0 < (r_idx - s_idx) <= 3:
+                        overlaps.append(s_net)
+                elif rdt is not None and sdt is not None:
+                    if 0 < (rdt - sdt).days <= 12:
+                        overlaps.append(s_net)
+            if overlaps:
+                overlap_sum = sum(overlaps)
+                if net_val * overlap_sum >= 0:
                     r["excluded_overlap"] = True
                     continue
-            except ValueError:
-                pass
+                net_val = net_val - overlap_sum
         lhb_effective.append(r)
+        lhb_org_net_wan += net_val
 
-    lhb_org_net_wan = sum(float(r.get("net_buy_wan") or 0.0) for r in lhb_effective)
     lhb_buy_times = sum(int(r.get("buy_times") or 0) for r in lhb_effective)
     lhb_sell_times = sum(int(r.get("sell_times") or 0) for r in lhb_effective)
 

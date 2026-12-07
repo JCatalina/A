@@ -272,17 +272,24 @@ class TestMarketOrgLeaderboardAndWatchlist(unittest.TestCase):
             {"code": "300308", "name": "中际旭创"},
             {"code": "688795", "name": "摩尔线程"},
         ]
-        eng = SmartMoneyEngine(df_mock)
-        eng._fetch_index_30m_bars = MagicMock(return_value=[])
-        eng._fetch_stock_history_flow_only = MagicMock(side_effect=lambda code, days=20, asof_date=None: [
-            {"date": "2026-12-04", "main_net_wan": -10000.0, "super_net_wan": -8000.0, "retail_net_wan": 2000.0, "total_amt_wan": 200000.0, "change_pct": -5.0}
-        ])
-        eng._fetch_realtime_market_map = MagicMock(return_value=("2026-12-07", {
-            "688795": {"code": "688795", "name": "摩尔线程", "date": "2026-12-07", "close": 285.0, "change_pct": 4.5, "main_net_wan": 350000.0, "super_net_wan": 340000.0, "large_net_wan": 10000.0, "retail_net_wan": 0.0, "total_amt_wan": 840000.0, "main_ratio_pct": 41.7, "is_realtime": True},
-            "300308": {"code": "300308", "name": "中际旭创", "date": "2026-12-07", "close": 415.0, "change_pct": -5.6, "main_net_wan": -89000.0, "super_net_wan": -85000.0, "large_net_wan": -4000.0, "retail_net_wan": 0.0, "total_amt_wan": 950000.0, "main_ratio_pct": -9.4, "is_realtime": True},
-        }))
-        with patch("smart_money_engine.now_cn", return_value=fake_now):
-            res = eng.get_market_core_flow(limit=240, force=True)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            eng = SmartMoneyEngine(
+                df_mock,
+                ths_store_path=os.path.join(tmpdir, "ths.json"),
+                em_store_path=os.path.join(tmpdir, "em.json"),
+                intraday_dir=os.path.join(tmpdir, "intraday"),
+            )
+            eng.fetch_ths_full_market_flow = MagicMock(return_value={"available": False})
+            eng._fetch_index_30m_bars = MagicMock(return_value=[])
+            eng._fetch_stock_history_flow_only = MagicMock(side_effect=lambda code, days=20, asof_date=None: [
+                {"date": "2026-12-04", "main_net_wan": -10000.0, "super_net_wan": -8000.0, "retail_net_wan": 2000.0, "total_amt_wan": 200000.0, "change_pct": -5.0}
+            ])
+            eng._fetch_realtime_market_map = MagicMock(return_value=("2026-12-07", {
+                "688795": {"code": "688795", "name": "摩尔线程", "date": "2026-12-07", "close": 285.0, "change_pct": 4.5, "main_net_wan": 350000.0, "super_net_wan": 340000.0, "large_net_wan": 10000.0, "retail_net_wan": 0.0, "total_amt_wan": 840000.0, "main_ratio_pct": 41.7, "is_realtime": True},
+                "300308": {"code": "300308", "name": "中际旭创", "date": "2026-12-07", "close": 415.0, "change_pct": -5.6, "main_net_wan": -89000.0, "super_net_wan": -85000.0, "large_net_wan": -4000.0, "retail_net_wan": 0.0, "total_amt_wan": 950000.0, "main_ratio_pct": -9.4, "is_realtime": True},
+            }))
+            with patch("smart_money_engine.now_cn", return_value=fake_now):
+                res = eng.get_market_core_flow(limit=240, force=True)
         self.assertTrue(res["available"])
         self.assertTrue(res["is_realtime"])
         self.assertEqual(res["trade_date"], "2026-12-07")
@@ -566,6 +573,30 @@ class TestSmartMoneyAuditFixesV491(unittest.TestCase):
         self.assertIsNotNone(fb)
         self.assertEqual(fb["source"], "em_full")
         self.assertAlmostEqual(fb["main_yi"], 1076.73, places=2)
+
+    def test_missing_realtime_retail_blocks_scissor_and_lhb_handles_holiday_and_reversal(self):
+        # 1) 盘中实时行缺失 retail_net_wan (None) 时，即使前 4 天有小单数据，也不得触发资金剪刀差
+        kl = _make_kline_rows(130, start=15.0, step=0.02)
+        dates = [r["date"] for r in kl[-10:]]
+        flows = _make_flow_rows(dates, [100] * 10, [-50] * 10, total_wan=4000.0)
+        flows[-1]["retail_net_wan"] = None
+        res_no_scissor = evaluate_smart_money_state("002226", flows, kline_rows=kl)
+        self.assertFalse(any(ev.get("dim") == "资金剪刀差" for ev in res_no_scissor["evidences"]))
+
+        # 2) 跨长假多日累计去重（自然日差 9 天但交易日差 2 天）+ 机构反手出逃不被掩盖
+        lhb_holiday = [
+            {"date": "2026-09-30", "net_buy_wan": 5000.0, "buy_times": 2, "sell_times": 0, "reason": "日涨幅偏离值达到7%"},
+            {"date": "2026-10-09", "net_buy_wan": 8000.0, "buy_times": 3, "sell_times": 0, "reason": "连续三个交易日内涨幅偏离值累计达到20%"},
+        ]
+        res_holiday = evaluate_smart_money_state("002226", flows, kline_rows=kl, lhb_rows=lhb_holiday)
+        self.assertAlmostEqual(res_holiday["metrics"]["lhb_org_net_30d_wan"], 5000.0, places=1)
+
+        lhb_reversal = [
+            {"date": dates[-3], "net_buy_wan": 5000.0, "buy_times": 2, "sell_times": 0, "reason": "日涨幅偏离值达到7%"},
+            {"date": dates[-1], "net_buy_wan": -8000.0, "buy_times": 1, "sell_times": 4, "reason": "连续三个交易日内跌幅偏离值累计达到20%"},
+        ]
+        res_rev = evaluate_smart_money_state("002226", flows, kline_rows=kl, lhb_rows=lhb_reversal)
+        self.assertAlmostEqual(res_rev["metrics"]["lhb_org_net_30d_wan"], -8000.0, places=1)
 
 
 if __name__ == "__main__":
