@@ -169,3 +169,12 @@
 .wl-star-btn:hover { border-color: #f59e0b; color: #b45309; background: #fffbeb; }
 .wl-star-btn.active { border-color: #f59e0b; background: #fef3c7; color: #b45309; }
 
+
+
+/* v4.8.0 自选盯盘机构行为徽章 */
+.wl-sm-tag { font-size: 10.5px; font-weight: 700; padding: 1px 7px; border-radius: 999px; background: #e2e8f0; color: #334155; }
+.wl-sm-tag.level-danger { background: #fee2e2; color: #b91c1c; border: 1px solid #fca5a5; }
+.wl-sm-tag.level-warn { background: #ffedd5; color: #c2410c; border: 1px solid #fdba74; }
+.wl-sm-tag.level-bull { background: #dcfce7; color: #15803d; border: 1px solid #86efac; }
+.wl-sm-tag.level-stealth { background: #e0f2fe; color: #0369a1; border: 1px solid #7dd3fc; }
+.wl-sm-tag.level-wash { background: #fef3c7; color: #b45309; border: 1px solid #fcd34d; }

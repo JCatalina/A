@@ -61,6 +61,7 @@ class IntradaySentimentEngine:
         self._build_lock = threading.RLock()
         self._disk_lock = threading.RLock()
         self._mem_max_entries = 200
+        self.smart_money_engine: Any = None
 
     def _session(self) -> requests.Session:
         return self._http.get_session()
@@ -544,6 +545,9 @@ class IntradaySentimentEngine:
                     "small_yi": arc_cf.get("small_yi"),
                 }
             if not cur_row:
+                cf_fb = self._fallback_core_capital_flow(today, is_replay=True)
+                if cf_fb:
+                    return cf_fb
                 return {"available": False, "prev_main_yi": prev_row.get("main_yi"), "series": []}
             return {
                 "available": True,
@@ -613,6 +617,11 @@ class IntradaySentimentEngine:
                     }
 
         if not parsed_min:
+            cf_fb = self._fallback_core_capital_flow(today, is_replay=False)
+            if cf_fb:
+                if not cf_fb.get("prev_main_yi") and prev_row.get("main_yi") is not None:
+                    cf_fb["prev_main_yi"] = prev_row.get("main_yi")
+                return cf_fb
             return {"available": False, "prev_main_yi": prev_row.get("main_yi")}
 
         last = parsed_min[-1]
@@ -631,6 +640,34 @@ class IntradaySentimentEngine:
             "prev_small_yi": prev_row.get("small_yi"),
             "series": series,
         }
+
+    def _fallback_core_capital_flow(self, today: str, is_replay: bool = False) -> Optional[Dict[str, Any]]:
+        """东财 push2/push2his 断连时，自动回退至 SmartMoneyEngine 核心 240 股主战场真实资金汇总"""
+        sm = getattr(self, "smart_money_engine", None)
+        if sm is None:
+            return None
+        try:
+            cf = sm.get_market_core_flow(target_date=today if is_replay else None)
+            if not cf or not cf.get("available"):
+                return None
+            if is_replay and cf.get("trade_date") != today:
+                return None
+            return {
+                "available": True,
+                "source": "core_market_240",
+                "time": "15:00" if is_replay else "日内汇总",
+                "main_yi": cf.get("main_net_yi"),
+                "super_yi": cf.get("super_net_yi"),
+                "small_yi": cf.get("retail_net_yi"),
+                "prev_date": cf.get("prev_date"),
+                "prev_main_yi": cf.get("prev_main_net_yi"),
+                "prev_super_yi": cf.get("prev_super_net_yi"),
+                "sample_count": cf.get("sample_count"),
+                "series": [],
+            }
+        except Exception as e:
+            logger.debug("core capital flow fallback failed: %s", e)
+            return None
 
     def _fetch_board_kline_65(self, sym: str) -> List[List[Any]]:
         if not sym:

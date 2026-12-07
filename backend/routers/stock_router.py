@@ -56,6 +56,38 @@ def get_stock_intraday_t(
     return {"status": "success", "data": data}
 
 
+@router.get("/api/stock/smart-money")
+def get_stock_smart_money(
+    code: str = Query(..., description="股票代码，如 600519 或 300750"),
+    date: Optional[str] = Query(None, description="可选历史交易日 YYYY-MM-DD（严格点时间截断）"),
+    force: bool = Query(False, description="跳过短缓存强制刷新"),
+):
+    """获取个股四维机构资金建仓/出逃预警分析（分档大单流 + 量价结构 + 龙虎榜机构 + 大宗交易）"""
+    data = services.smart_money_engine.analyze_stock(code, asof_date=date, force=force)
+    return {"status": "success", "data": data}
+
+
+@router.get("/api/market/org-leaderboard")
+def get_market_org_leaderboard(
+    date: Optional[str] = Query(None, description="可选历史交易日 YYYY-MM-DD（默认取最新可用交易日）"),
+    force: bool = Query(False, description="跳过短缓存强制刷新"),
+):
+    """获取全市场每日龙虎榜「机构专用」席位净买入 TOP10 vs 净卖出 TOP10"""
+    data = services.smart_money_engine.get_market_org_leaderboard(target_date=date, force=force)
+    return {"status": "success", "data": data}
+
+
+@router.get("/api/market/core-flow")
+def get_market_core_flow(
+    date: Optional[str] = Query(None, description="可选历史交易日 YYYY-MM-DD（默认取最新可用交易日）"),
+    limit: int = Query(240, ge=40, le=240, description="核心活跃股统计样本数（默认240）"),
+    force: bool = Query(False, description="跳过短缓存强制刷新"),
+):
+    """获取全 A 核心成交主战场股票分档主力资金流汇总（含单股中位数、流入广度与日内45°出逃形态）"""
+    data = services.smart_money_engine.get_market_core_flow(target_date=date, limit=limit, force=force)
+    return {"status": "success", "data": data}
+
+
 @router.post("/api/screener/run")
 def trigger_screener(
     background_tasks: BackgroundTasks,

@@ -82,6 +82,33 @@ export const intradayTemplate = `
                 <div class="report-table-wrap" id="intradayThemeTable"></div>
             </section>
 
+            <!-- 5b. 全市场主战场核心240股资金流雷达（主口径） -->
+            <section class="intraday-section" id="intradayCoreFlowSection">
+                <div class="intraday-sec-head">
+                    <h2>🏛️ 全A成交主战场 240 股主力资金雷达（主口径）</h2>
+                    <span class="intraday-sec-sub" id="intradayCoreFlowSummary">正在汇总全市场核心主战场资金流向与日内30m结构…</span>
+                </div>
+                <div class="intraday-panel-box" id="intradayCoreFlowHero">
+                    <div class="intraday-hero-empty">正在聚合成交额前 240 核心标的资金净流入、中位数与 30m 形态…</div>
+                </div>
+                <div class="intraday-ecology-grid">
+                    <div class="intraday-panel-box" id="intradayCoreInflowTable"></div>
+                    <div class="intraday-panel-box" id="intradayCoreOutflowTable"></div>
+                </div>
+            </section>
+
+            <!-- 5c. 全市场每日龙虎榜「机构专用」席位扫货 / 出逃榜（官方异动辅助） -->
+            <section class="intraday-section" id="intradayOrgLeaderboardSection">
+                <div class="intraday-sec-head">
+                    <h2>🏦 龙虎榜「机构专用」席位扫货 / 出逃榜（官方异动辅助）</h2>
+                    <span class="intraday-sec-sub" id="intradayOrgSummary">正在加载交易所龙虎榜机构席位数据…</span>
+                </div>
+                <div class="intraday-ecology-grid">
+                    <div class="intraday-panel-box" id="intradayOrgBuyTable"></div>
+                    <div class="intraday-panel-box" id="intradayOrgSellTable"></div>
+                </div>
+            </section>
+
             <!-- 6. 接力生态明细 (连板梯队今日vs昨日 / 昨涨停大肉大面对比 / 涨跌分布) -->
             <section class="intraday-section">
                 <div class="intraday-sec-head">

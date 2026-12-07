@@ -153,6 +153,7 @@ export async function loadStockAnalysis(code, period = store.currentPeriod, auto
         renderChipsDistribution(data.chips, data.price);
         renderPredictionAndPlan(data);
         renderLevelsMatrix(data.clustered_levels);
+        loadStockSmartMoney(code, dateStr, requestId, !!opts.force);
 
         if (autoScroll && typeof window !== "undefined") {
             window.scrollTo({ top: 0, behavior: "smooth" });
@@ -317,6 +318,29 @@ export function renderKlineAndSubchart(data) {
                 name: "OBV", type: "line", xAxisIndex: 1, yAxisIndex: 1, data: rawK.map(k => k.obv), showSymbol: false,
                 lineStyle: { color: "#0ea5e9", width: 1.5 }, areaStyle: { color: "rgba(14, 165, 233, 0.08)" },
             },
+        ];
+    } else if (store.currentSubchart === "FLOW") {
+        const smSeries = (data.smart_money && Array.isArray(data.smart_money.series)) ? data.smart_money.series : [];
+        const smByDate = new Map(smSeries.map(item => [String(item.date).slice(0, 10), item]));
+        const alignedMain = dates.map(d => {
+            const it = smByDate.get(String(d).slice(0, 10));
+            return it ? (it.main_net_wan ?? null) : null;
+        });
+        const alignedSuper = dates.map(d => {
+            const it = smByDate.get(String(d).slice(0, 10));
+            return it ? (it.super_net_wan ?? null) : null;
+        });
+        const alignedRetail = dates.map(d => {
+            const it = smByDate.get(String(d).slice(0, 10));
+            return it ? (it.retail_net_wan ?? null) : null;
+        });
+        subSeries = [
+            {
+                name: "主力净额(万)", type: "bar", xAxisIndex: 1, yAxisIndex: 1,
+                data: alignedMain.map(v => v == null ? null : ({ value: v, itemStyle: { color: v >= 0 ? "#e11d48" : "#059669", opacity: 0.85 } })),
+            },
+            { name: "超大单净额(万)", type: "line", xAxisIndex: 1, yAxisIndex: 1, data: alignedSuper, showSymbol: false, lineStyle: { color: "#d97706", width: 1.5 } },
+            { name: "小单净额(万)", type: "line", xAxisIndex: 1, yAxisIndex: 1, data: alignedRetail, showSymbol: false, lineStyle: { color: "#64748b", width: 1.2, type: "dashed" } },
         ];
     } else if (store.currentSubchart === "VOL") {
         subSeries = [{
@@ -914,4 +938,93 @@ export function onDateChange(date) {
 }
 
 export function onLeave() {}
+
+export async function loadStockSmartMoney(code, dateStr = null, requestId = null, force = false) {
+    const card = document.getElementById("stockSmartMoneyCard");
+    if (card && (!store.currentStockData || store.currentStockData.code !== code)) {
+        card.style.display = "none";
+    }
+    try {
+        const qs = new URLSearchParams({ code });
+        if (dateStr) qs.set("date", dateStr);
+        if (force) qs.set("force", "true");
+        const res = await fetch(`/api/stock/smart-money?${qs.toString()}`);
+        const json = await res.json();
+        if (requestId !== null && !stockGuard.isLatest(requestId)) return;
+        if ((store.selectedDate || null) !== (dateStr || null)) return;
+        if (json?.status === "success" && json.data) {
+            if (store.currentStockData && store.currentStockData.code === code) {
+                store.currentStockData.smart_money = json.data;
+                if (store.currentSubchart === "FLOW" && store.currentPeriod !== "intraday_t") {
+                    renderKlineAndSubchart(store.currentStockData);
+                }
+            }
+            renderSmartMoneyCard(json.data);
+        }
+    } catch (err) {
+        console.warn("Smart money load failed:", err);
+        if (card) {
+            card.style.display = "none";
+        }
+    }
+}
+
+export function renderSmartMoneyCard(sm) {
+    const card = document.getElementById("stockSmartMoneyCard");
+    if (!card) return;
+    if (!sm || !sm.available) {
+        card.style.display = "none";
+        card.innerHTML = "";
+        return;
+    }
+    const level = sm.alert_level || "neutral";
+    const m = sm.metrics || {};
+    const fmtWan = (v) => {
+        if (v == null || !Number.isFinite(Number(v))) return "—";
+        const n = Number(v);
+        if (Math.abs(n) >= 10000) return `${(n / 10000).toFixed(2)}亿`;
+        return `${n >= 0 ? "+" : ""}${n.toFixed(0)}万`;
+    };
+    const toneCls = (v) => (v == null ? "" : (Number(v) > 0 ? "up" : (Number(v) < 0 ? "down" : "")));
+    const evidences = (sm.evidences || []).map(ev => `
+        <div class="sm-ev-item tone-${escapeHtml(ev.tone || "neutral")}">
+            <span class="sm-ev-dim">${escapeHtml(ev.dim || "")}</span>
+            <span class="sm-ev-txt">${escapeHtml(ev.text || "")}</span>
+        </div>
+    `).join("");
+
+    const lhbRows = (sm.lhb_records || []).slice(0, 3).map(r => `
+        <div class="sm-lhb-row">
+            <span>${escapeHtml(r.date || "")}</span>
+            <span class="${Number(r.net_buy_wan || 0) >= 0 ? "up" : "down"}">机构净${Number(r.net_buy_wan || 0) >= 0 ? "买" : "卖"} ${fmtWan(r.net_buy_wan)}</span>
+            <small>买${r.buy_times || 0}/卖${r.sell_times || 0}次</small>
+        </div>
+    `).join("");
+
+    card.style.display = "block";
+    card.className = `smart-money-card level-${escapeHtml(level)}`;
+    card.innerHTML = `
+        <div class="sm-head">
+            <div class="sm-title-wrap">
+                <span class="sm-badge level-${escapeHtml(level)}">${escapeHtml(sm.state_label || "资金均衡")}</span>
+                <span class="sm-score">行为分 <b>${sm.score != null ? (Number(sm.score) >= 0 ? "+" : "") + Number(sm.score).toFixed(1) : "0.0"}</b></span>
+                ${sm.is_replay && sm.asof_date ? `<span class="sm-replay-tag">⏪ 截至 ${escapeHtml(sm.asof_date)}</span>` : ""}
+            </div>
+            <span class="sm-sub-note">四维交叉验证（分档大单流 + 量价结构 + 龙虎榜机构 + 大宗交易）</span>
+        </div>
+        <div class="sm-headline">${escapeHtml(sm.headline || "")}</div>
+        <div class="sm-action-hint">💡 应对提示：${escapeHtml(sm.action_hint || "")}</div>
+        <div class="sm-metrics-grid">
+            <div class="sm-metric"><span>今日主力净额</span><b class="${toneCls(m.main_net_1d_wan)}">${fmtWan(m.main_net_1d_wan)}</b></div>
+            <div class="sm-metric"><span>5日主力累计</span><b class="${toneCls(m.main_net_5d_wan)}">${fmtWan(m.main_net_5d_wan)} (${m.main_ratio_5d_pct != null ? Number(m.main_ratio_5d_pct).toFixed(2) + "%" : "—"})</b></div>
+            <div class="sm-metric"><span>20日主力累计</span><b class="${toneCls(m.main_net_20d_wan)}">${fmtWan(m.main_net_20d_wan)}</b></div>
+            <div class="sm-metric"><span>5日散户小单</span><b class="${toneCls(m.retail_net_5d_wan)}">${fmtWan(m.retail_net_5d_wan)}</b></div>
+            <div class="sm-metric"><span>30日龙虎榜机构</span><b class="${toneCls(m.lhb_org_net_30d_wan)}">${fmtWan(m.lhb_org_net_30d_wan)}</b></div>
+            <div class="sm-metric"><span>120日价格位置</span><b>${m.pos_120_pct != null ? Number(m.pos_120_pct).toFixed(0) + "%" : "—"}</b></div>
+        </div>
+        ${evidences ? `<div class="sm-evidences">${evidences}</div>` : ""}
+        ${lhbRows ? `<div class="sm-lhb-box"><div class="sm-lhb-tit">🏛️ 近30日官方龙虎榜「机构专用」席位明细</div>${lhbRows}</div>` : ""}
+        <div class="sm-disclaimer">${escapeHtml(sm.disclaimer || "")}</div>
+    `;
+}
 

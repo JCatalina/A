@@ -72,6 +72,7 @@ export const stockTemplate = `
                         <button class="sub-btn" data-sub="DMI">DMI趋势</button>
                         <button class="sub-btn" data-sub="MFI">MFI资金</button>
                         <button class="sub-btn" data-sub="OBV">OBV能量</button>
+                        <button class="sub-btn" data-sub="FLOW">🏦 机构资金</button>
                         <button class="sub-btn" data-sub="VOL">成交量</button>
                     </div>
                 </div>
@@ -89,6 +90,9 @@ export const stockTemplate = `
 
                 <!-- 分时做T因果信号流水（仅 ⚡ 分时做T 模式显示） -->
                 <div class="intraday-t-signals-card" id="intradayTSignalsCard" style="display: none;"></div>
+
+                <!-- 机构资金建仓 / 出逃分析警示卡 -->
+                <div class="smart-money-card" id="stockSmartMoneyCard" style="display: none;"></div>
 
                 <!-- 关键支撑/压力带共振明细表 -->
                 <div class="levels-detail-card">

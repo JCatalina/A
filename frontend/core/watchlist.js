@@ -221,14 +221,28 @@ function checkAndTriggerAlerts(items) {
     const today = new Date().toISOString().slice(0, 10);
     let played = false;
     (items || []).forEach((it) => {
-        if (!ALERT_TOAST_CODES.has(it.alert_status)) return;
-        const key = `${DEDUP_PREFIX}${today}:${it.code}:${it.alert_status}`;
-        if (safeGetStorage(key)) return;
-        safeSetStorage(key, "1");
-        showWatchlistToast(it);
-        if (!played && isSoundEnabled()) {
-            played = true;
-            playGentleChime();
+        if (ALERT_TOAST_CODES.has(it.alert_status)) {
+            const key = `${DEDUP_PREFIX}${today}:${it.code}:${it.alert_status}`;
+            if (!safeGetStorage(key)) {
+                safeSetStorage(key, "1");
+                showWatchlistToast(it);
+                if (!played && isSoundEnabled()) {
+                    played = true;
+                    playGentleChime();
+                }
+            }
+        }
+        const sm = it.smart_money;
+        if (sm && sm.state === "HEAVY_EXIT") {
+            const smKey = `${DEDUP_PREFIX}${today}:${it.code}:HEAVY_EXIT`;
+            if (!safeGetStorage(smKey)) {
+                safeSetStorage(smKey, "1");
+                showWatchlistToast({
+                    ...it,
+                    alert_status: "broken_defense",
+                    alert_label: sm.state_label || "🚨 机构大幅出逃",
+                });
+            }
         }
     });
 }
@@ -257,6 +271,8 @@ function renderWatchlistDrawer() {
             <span class="wl-as-pill dip">🎯 进低吸区 ${sum.in_dip || 0}</span>
             <span class="wl-as-pill target">📈 触目标 ${sum.hit_target || 0}</span>
             <span class="wl-as-pill warn">⚠️ 贴防守 ${sum.near_defense || 0}</span>
+            <span class="wl-as-pill danger">🏦 机构出逃 ${sum.org_exit_count || 0}</span>
+            <span class="wl-as-pill target">🟢 机构建仓 ${sum.org_accum_count || 0}</span>
         `;
     }
 
@@ -289,6 +305,7 @@ function renderWatchlistDrawer() {
                 </div>
                 <div class="wl-ic-mid">
                     <span class="wl-alert-tag status-${escapeHtml(it.alert_status || "normal")}">${escapeHtml(it.alert_label || "正常跟踪")}</span>
+                    ${it.smart_money && it.smart_money.state && it.smart_money.state !== "NEUTRAL" ? `<span class="wl-sm-tag level-${escapeHtml(it.smart_money.alert_level || "neutral")}" title="5日主力净占比 ${it.smart_money.main_ratio_5d_pct ?? "--"}%">${escapeHtml(it.smart_money.state_label || "")}</span>` : ""}
                     <span class="wl-lvl-meta">低吸 ${escapeHtml(dipStr)} · 防守 ${it.defense_price != null ? Number(it.defense_price).toFixed(2) : "--"} · 目标 ${it.target_price != null ? Number(it.target_price).toFixed(2) : "--"}</span>
                 </div>
                 ${it.note ? `<div class="wl-ic-note">${escapeHtml(it.note)}</div>` : ""}

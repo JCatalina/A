@@ -23,6 +23,7 @@ from prediction_journal import PredictionJournalEngine
 from rebound_picks_engine import ReboundPicksEngine
 from resonance_engine import ResonanceEngine
 from scanner_engine import ScannerEngine
+from smart_money_engine import SmartMoneyEngine
 from us_index_engine import USIndexEngine
 from volume_pulse_engine import VolumePulseEngine
 from watchlist_engine import WatchlistEngine
@@ -64,6 +65,9 @@ class ServiceContainer:
             data_fetcher=self.data_fetcher,
         )
         self.watchlist_engine = WatchlistEngine()
+        self.smart_money_engine = SmartMoneyEngine(data_fetcher=self.data_fetcher)
+        self.watchlist_engine.smart_money_engine = self.smart_money_engine
+        self.intraday_engine.smart_money_engine = self.smart_money_engine
         self.intraday_t_engine = IntradayTEngine(
             data_fetcher=self.data_fetcher,
             scanner_engine=self.scanner_engine,
@@ -123,6 +127,7 @@ def start_prewarm_threads(
         ("intraday-prewarm", container.intraday_engine.build_intraday),
         ("volume-pulse-prewarm", container.volume_pulse_engine.build),
         ("resonance-prewarm", container.resonance_engine.build),
+        ("smart-money-lhb-prewarm", container.smart_money_engine.get_market_org_leaderboard),
     ]
     tier3: List[Tuple[str, Callable[[], None]]] = [
         ("ice-prewarm", container.ice_engine.warm_all),
@@ -131,6 +136,7 @@ def start_prewarm_threads(
         ("rebound-picks-prewarm", container.rebound_picks_engine.build),
         ("atlas-prewarm", container.atlas_picker_engine.build),
         ("bottom-signal-prewarm", container.bottom_signal_engine.build),
+        ("smart-money-core-flow-prewarm", container.smart_money_engine.get_market_core_flow),
         ("factor-prewarm", _warm_factor),
     ]
 

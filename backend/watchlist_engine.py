@@ -19,6 +19,7 @@ import os
 import re
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -119,8 +120,9 @@ def evaluate_watchlist_alert(item: Dict[str, Any], quote: Optional[Dict[str, Any
 class WatchlistEngine:
     """个人自选盯盘池管理与实时预警引擎"""
 
-    def __init__(self, store_path: str = DEFAULT_WATCHLIST_PATH) -> None:
+    def __init__(self, store_path: str = DEFAULT_WATCHLIST_PATH, smart_money_engine=None) -> None:
         self.store_path = store_path
+        self.smart_money_engine = smart_money_engine
         self._lock = threading.RLock()
         self._session = requests.Session()
         self._session.trust_env = False
@@ -298,9 +300,22 @@ class WatchlistEngine:
         store = self._read_store()
         raw_items = list(store["items"])
         quotes = self._fetch_quotes_batch([it.get("code", "") for it in raw_items]) if (with_quotes and raw_items) else {}
+        sm_map: Dict[str, Optional[Dict[str, Any]]] = {}
+        if with_quotes and raw_items and self.smart_money_engine is not None:
+            codes_sm = [_norm_code(it.get("code")) for it in raw_items if _norm_code(it.get("code"))]
+            if codes_sm:
+                def _fetch_sm(c: str) -> Tuple[str, Optional[Dict[str, Any]]]:
+                    try:
+                        return c, self.smart_money_engine.get_watchlist_badge(c)
+                    except Exception:
+                        return c, None
+                with ThreadPoolExecutor(max_workers=min(4, len(codes_sm))) as ex:
+                    for c, badge in ex.map(_fetch_sm, codes_sm):
+                        sm_map[c] = badge
 
         enriched: List[Dict[str, Any]] = []
         broken = in_dip = hit_target = near_defense = 0
+        org_exit_count = org_accum_count = 0
         for it in raw_items:
             code = _norm_code(it.get("code"))
             q = quotes.get(code) or {}
@@ -315,6 +330,14 @@ class WatchlistEngine:
             elif st == "near_defense":
                 near_defense += 1
 
+            sm_badge = sm_map.get(code)
+            if sm_badge:
+                sm_state = sm_badge.get("state")
+                if sm_state in ("HEAVY_EXIT", "DISTRIBUTION_WARN"):
+                    org_exit_count += 1
+                elif sm_state in ("ACCUM_CONFIRMED", "STEALTH_ACCUM"):
+                    org_accum_count += 1
+
             row = dict(it)
             if q.get("name") and (not row.get("name") or str(row["name"]).startswith("标的")):
                 row["name"] = q["name"]
@@ -323,6 +346,7 @@ class WatchlistEngine:
                 "pct": q.get("pct"),
                 "low": q.get("low"),
                 "amount_yi": q.get("amount_yi"),
+                "smart_money": sm_badge,
             })
             row.update(alert)
             enriched.append(row)
@@ -339,6 +363,8 @@ class WatchlistEngine:
                 "in_dip": in_dip,
                 "hit_target": hit_target,
                 "near_defense": near_defense,
+                "org_exit_count": org_exit_count,
+                "org_accum_count": org_accum_count,
             },
             "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         }

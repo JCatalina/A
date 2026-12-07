@@ -191,8 +191,8 @@ async function main() {
     assert.ok(allCss.includes("@media (max-width: 768px)"));
 
     const shellHtml = fs.readFileSync(path.join(__dirname, "index.html"), "utf8");
-    assert.ok(shellHtml.includes('/static/styles/main.css?v=4.7.1'));
-    assert.ok(shellHtml.includes('type="module" src="/static/main.js?v=4.7.1"'));
+    assert.ok(shellHtml.includes('/static/styles/main.css?v=4.9.0'));
+    assert.ok(shellHtml.includes('type="module" src="/static/main.js?v=4.9.0"'));
     assert.ok(shellHtml.includes('id="tabAtlasView"'));
     assert.ok(shellHtml.includes('id="globalDateBar"'));
     assert.ok(shellHtml.includes('id="globalDateBtn"'));
@@ -1172,6 +1172,81 @@ async function main() {
     mrdiPageMod.renderMrdiLevels({ supports: [], resistances: [] }, flatK);
     assert.match(element("mrdiSupportList").innerHTML, /暂无有效支撑带/);
     assert.match(element("mrdiResistanceList").innerHTML, /暂无有效压力带/);
+
+    // v4.8.0: 机构资金建仓/出逃警示卡、FLOW 副图按钮与盘中龙虎榜机构榜契约
+    const stockPageMod = await import("./pages/stock/index.js");
+    const intradayPageMod = await import("./pages/intraday/index.js");
+    assert.ok(stockTemplate.includes('data-sub="FLOW"'), "缺少个股机构资金 FLOW 副图按钮");
+    assert.ok(stockTemplate.includes('id="stockSmartMoneyCard"'), "缺少个股机构资金警示卡容器");
+    assert.ok(intradayTemplate.includes('id="intradayOrgLeaderboardSection"'), "缺少盘中龙虎榜机构席位榜单容器");
+
+    stockPageMod.renderSmartMoneyCard({
+        available: true,
+        state: "HEAVY_EXIT",
+        state_label: "🚨 机构大幅出逃",
+        alert_level: "danger",
+        score: -58.5,
+        is_replay: false,
+        headline: "高位大单持续撤离，存在机构大幅出逃风险",
+        action_hint: "严控仓位，借反弹逢高减仓",
+        evidences: [{ dim: "资金剪刀差", tone: "danger", text: "近5日主力净流出 -3200万" }],
+        metrics: { main_net_1d_wan: -1200, main_net_5d_wan: -3200, main_ratio_5d_pct: -4.2, main_net_20d_wan: -5500, retail_net_5d_wan: 2600, lhb_org_net_30d_wan: -4500, pos_120_pct: 88 },
+        lhb_records: [{ date: "2026-12-04", net_buy_wan: -4500, buy_times: 1, sell_times: 4 }],
+        disclaimer: "口径声明：分档大单属代理估算。",
+    });
+    assert.equal(element("stockSmartMoneyCard").style.display, "block");
+    assert.match(element("stockSmartMoneyCard").innerHTML, /机构大幅出逃/);
+    assert.doesNotMatch(element("stockSmartMoneyCard").innerHTML, /undefined|NaN|高胜率|多头期望/);
+
+    intradayPageMod.renderIntradayOrgLeaderboard({
+        available: true,
+        trade_date: "2026-12-04",
+        total_org_net_yi: 1.83,
+        single_day_org_net_yi: -0.7,
+        buy_count: 23,
+        sell_count: 23,
+        single_day_buy_count: 16,
+        single_day_sell_count: 13,
+        org_buy_top: [{ code: "300750", name: "宁德时代", change_pct: 6.5, net_buy_wan: 15000, buy_times: 3, sell_times: 1, is_multi_day: true }],
+        org_sell_top: [{ code: "300308", name: "中际旭创", change_pct: -4.2, net_buy_wan: -9000, buy_times: 1, sell_times: 3, is_multi_day: false }],
+    });
+    assert.match(element("intradayOrgBuyTable").innerHTML, /宁德时代/);
+    assert.match(element("intradayOrgBuyTable").innerHTML, /多日/);
+    assert.match(element("intradayOrgSellTable").innerHTML, /中际旭创/);
+    assert.doesNotMatch(element("intradayOrgBuyTable").innerHTML + element("intradayOrgSellTable").innerHTML, /undefined|NaN|高胜率|多头期望/);
+
+    // v4.9.0: 全A主战场240股资金流雷达与日内45°出逃预警断言
+    assert.ok(intradayTemplate.includes('id="intradayCoreFlowSection"'), "缺少全A主战场240股资金雷达容器");
+    intradayPageMod.renderIntradayCoreFlow({
+        available: true,
+        trade_date: "2026-12-04",
+        is_replay: true,
+        sample_count: 240,
+        total_amt_yi: 9111.0,
+        main_net_yi: -128.9,
+        super_net_yi: -23.8,
+        median_main_wan: -12933,
+        inflow_count: 77,
+        outflow_count: 163,
+        inflow_breadth_pct: 32.1,
+        avg_change_pct: -3.34,
+        market_state: "UNILATERAL_EXIT",
+        market_state_label: "🚨 主战场放量单边出逃",
+        market_alert_level: "danger",
+        headline: "核心 240 股主力净流出 -128.9 亿",
+        intraday_shape: { available: true, slope_45_exit: true, shape_label: "📉 日内 45° 阶梯单边下砸出逃" },
+        top_inflow: [{ code: "600519", name: "贵州茅台", change_pct: 2.15, main_net_wan: 204148, total_amt_yi: 85.2 }],
+        top_outflow: [{ code: "300308", name: "中际旭创", change_pct: -9.12, main_net_wan: -152482, total_amt_yi: 253.0 }],
+        daily_series: [
+            { date: "2026-11-27", main_net_yi: 1213.3, inflow_count: 219, outflow_count: 21, median_main_wan: 38386, avg_change_pct: 11.12 },
+            { date: "2026-12-04", main_net_yi: -128.9, inflow_count: 77, outflow_count: 163, median_main_wan: -12933, avg_change_pct: -3.34 },
+        ],
+    });
+    assert.match(element("intradayCoreFlowHero").innerHTML, /45°/);
+    assert.match(element("intradayCoreFlowHero").innerHTML, /1213亿/);
+    assert.match(element("intradayCoreInflowTable").innerHTML, /贵州茅台/);
+    assert.match(element("intradayCoreOutflowTable").innerHTML, /中际旭创/);
+    assert.doesNotMatch(element("intradayCoreFlowHero").innerHTML + element("intradayCoreOutflowTable").innerHTML, /undefined|NaN|高胜率|多头期望/);
 
     console.log("PASS: ESM architecture, hash router, active-tab poller, modular CSS, score/ICE/factor/screener/news/intraday/journal/guide/resonance/rebound-picks/volume-pulse/atlas display regressions");
     process.exit(0);

@@ -56,6 +56,8 @@ export async function loadIntradaySentiment(opts = {}) {
         if (dateStr) intradayCacheByDate.set(dateStr, js.data);
         store.intradayData = js.data;
         renderIntradaySentiment(store.intradayData);
+        loadIntradayCoreFlow(dateStr, reqId, force);
+        loadIntradayOrgLeaderboard(dateStr, reqId, force);
         if (timeEl) {
             timeEl.textContent = js.data.is_replay || js.data.phase === "replay"
                 ? `历史回放 ${store.intradayData.date || dateStr}`
@@ -722,4 +724,207 @@ export function onDateChange(date) {
 }
 
 export function onLeave() {}
+
+export async function loadIntradayCoreFlow(dateStr = null, reqId = null, force = false) {
+    try {
+        const qs = new URLSearchParams();
+        if (dateStr) qs.set("date", dateStr);
+        if (force) qs.set("force", "true");
+        const q = qs.toString();
+        const res = await fetch(`/api/market/core-flow${q ? `?${q}` : ""}`);
+        const js = await res.json();
+        if (reqId !== null && !intradayGuard.isLatest(reqId)) return;
+        if ((store.selectedDate || null) !== (dateStr || null)) return;
+        if (js?.status === "success" && js.data) {
+            renderIntradayCoreFlow(js.data);
+        }
+    } catch (err) {
+        console.warn("Core market flow load failed:", err);
+    }
+}
+
+export function renderIntradayCoreFlow(cf) {
+    const sumEl = document.getElementById("intradayCoreFlowSummary");
+    const heroEl = document.getElementById("intradayCoreFlowHero");
+    const inEl = document.getElementById("intradayCoreInflowTable");
+    const outEl = document.getElementById("intradayCoreOutflowTable");
+    if (!heroEl || !inEl || !outEl) return;
+
+    if (!cf || !cf.available) {
+        if (sumEl) sumEl.textContent = cf?.reason || "暂无核心主战场资金流数据";
+        heroEl.innerHTML = `<div class="report-empty">${escapeHtml(cf?.reason || "暂无核心 240 股分档主力资金汇总数据")}</div>`;
+        inEl.innerHTML = `<div class="report-empty">暂无主战场净流入数据</div>`;
+        outEl.innerHTML = `<div class="report-empty">暂无主战场净流出数据</div>`;
+        return;
+    }
+
+    const netYi = Number(cf.main_net_yi || 0);
+    const superYi = Number(cf.super_net_yi || 0);
+    const medWan = Number(cf.median_main_wan || 0);
+    const medTxt = Math.abs(medWan) >= 10000 ? `${medWan >= 0 ? "+" : ""}${(medWan / 10000).toFixed(2)}亿` : `${medWan >= 0 ? "+" : ""}${medWan.toFixed(0)}万`;
+    const breadth = Number(cf.inflow_breadth_pct || 0);
+    const shape = cf.intraday_shape || {};
+    const series = cf.daily_series || [];
+
+    if (sumEl) {
+        sumEl.innerHTML = `统计日 ${escapeHtml(cf.trade_date || "--")} · 样本 ${cf.sample_count || 0} 只 · 成交 ${cf.total_amt_yi != null ? Number(cf.total_amt_yi).toFixed(0) : "—"} 亿 · <b>${escapeHtml(cf.market_state_label || "—")}</b>`;
+    }
+
+    const stripHtml = series.length ? `
+        <div class="core-flow-10d-wrap">
+            <div class="core-flow-10d-title">近 ${series.length} 个交易日主战场节奏（红吸筹 / 绿出逃）：</div>
+            <div class="core-flow-10d-strip">
+                ${series.map(pt => {
+                    const v = Number(pt.main_net_yi || 0);
+                    const cls = v >= 100 ? "cf-hot-up" : (v >= 0 ? "cf-up" : (v <= -100 ? "cf-hot-down" : "cf-down"));
+                    return `
+                        <div class="core-flow-day-chip ${cls}" title="日期 ${escapeHtml(pt.date)}｜均涨 ${pt.avg_change_pct != null ? pt.avg_change_pct + "%" : "--"}｜流入${pt.inflow_count}/流出${pt.outflow_count}｜中位${Number(pt.median_main_wan || 0).toFixed(0)}万">
+                            <span class="cf-d">${escapeHtml(String(pt.date || "").slice(5))}</span>
+                            <b class="cf-v">${v >= 0 ? "+" : ""}${v.toFixed(0)}亿</b>
+                            <small class="cf-b">${pt.inflow_count}/${pt.outflow_count}</small>
+                        </div>
+                    `;
+                }).join("")}
+            </div>
+        </div>
+    ` : "";
+
+    heroEl.innerHTML = `
+        <div class="core-flow-banner level-${escapeHtml(cf.market_alert_level || "neutral")}">
+            <div class="core-flow-banner-top">
+                <span class="core-flow-badge">${escapeHtml(cf.market_state_label || "资金分析")}</span>
+                ${shape.available ? `<span class="core-flow-shape ${shape.slope_45_exit ? "is-exit" : (shape.slope_45_rally ? "is-rally" : "")}">${escapeHtml(shape.shape_label || "")}</span>` : ""}
+                <small class="muted">${cf.is_replay ? "⏪ 历史严格截断回放" : "⚡ 核心主战场实时/收盘聚合"}</small>
+            </div>
+            <p class="core-flow-headline">${escapeHtml(cf.headline || "")}</p>
+            <div class="core-flow-kpis">
+                <div class="cf-kpi"><span>主力净流入 (${cf.sample_count || 0}股)</span><b class="rpt-pct ${netYi >= 0 ? "up" : "down"}">${netYi >= 0 ? "+" : ""}${netYi.toFixed(1)}亿</b></div>
+                <div class="cf-kpi"><span>超大单净额</span><b class="rpt-pct ${superYi >= 0 ? "up" : "down"}">${superYi >= 0 ? "+" : ""}${superYi.toFixed(1)}亿</b></div>
+                <div class="cf-kpi"><span>单股主力中位数</span><b class="rpt-pct ${medWan >= 0 ? "up" : "down"}">${medTxt}</b></div>
+                <div class="cf-kpi"><span>流入 / 流出家数</span><b><span class="rpt-pct up">${cf.inflow_count || 0}</span> / <span class="rpt-pct down">${cf.outflow_count || 0}</span> (${breadth.toFixed(1)}%)</b></div>
+                <div class="cf-kpi"><span>样本均值涨跌</span><b class="rpt-pct ${Number(cf.avg_change_pct || 0) >= 0 ? "up" : "down"}">${cf.avg_change_pct != null ? `${Number(cf.avg_change_pct) >= 0 ? "+" : ""}${Number(cf.avg_change_pct).toFixed(2)}%` : "—"}</b></div>
+            </div>
+            ${stripHtml}
+        </div>
+    `;
+
+    const renderCoreTable = (rows, isIn) => {
+        if (!rows || !rows.length) {
+            return `<div class="report-empty">${isIn ? "暂无主战场流入排行" : "暂无主战场出逃排行"}</div>`;
+        }
+        return `
+            <div class="intraday-panel-head">
+                <strong>${isIn ? "🟢 核心权重资金扫货 TOP8" : "🚨 核心权重主力出逃 TOP8"}</strong>
+                <small>${isIn ? "全A主战场主力净流入前8" : "全A主战场主力净流出前8"}</small>
+            </div>
+            <table class="report-table">
+                <thead>
+                    <tr><th>标的</th><th>涨跌幅</th><th>主力净额</th><th>当日成交</th></tr>
+                </thead>
+                <tbody>
+                    ${rows.map(r => {
+                        const chg = r.change_pct;
+                        const netW = Number(r.main_net_wan || 0);
+                        const netTxt = Math.abs(netW) >= 10000 ? `${netW >= 0 ? "+" : ""}${(netW / 10000).toFixed(2)}亿` : `${netW >= 0 ? "+" : ""}${netW.toFixed(0)}万`;
+                        return `
+                            <tr>
+                                <td>
+                                    <button type="button" class="link-stock-btn" data-jump-stock="${escapeHtml(r.code || "")}">${escapeHtml(r.name || r.code)}</button>
+                                    <small class="mono-code">${escapeHtml(r.code || "")}</small>
+                                </td>
+                                <td class="rpt-pct ${chg != null ? (chg >= 0 ? "up" : "down") : ""}">${chg != null ? `${chg >= 0 ? "+" : ""}${Number(chg).toFixed(2)}%` : "—"}</td>
+                                <td class="rpt-pct ${netW >= 0 ? "up" : "down"}"><b>${netTxt}</b></td>
+                                <td>${r.total_amt_yi != null ? `${Number(r.total_amt_yi).toFixed(1)}亿` : "—"}</td>
+                            </tr>
+                        `;
+                    }).join("")}
+                </tbody>
+            </table>
+        `;
+    };
+
+    inEl.innerHTML = renderCoreTable(cf.top_inflow, true);
+    outEl.innerHTML = renderCoreTable(cf.top_outflow, false);
+}
+
+export async function loadIntradayOrgLeaderboard(dateStr = null, reqId = null, force = false) {
+    try {
+        const qs = new URLSearchParams();
+        if (dateStr) qs.set("date", dateStr);
+        if (force) qs.set("force", "true");
+        const q = qs.toString();
+        const res = await fetch(`/api/market/org-leaderboard${q ? `?${q}` : ""}`);
+        const js = await res.json();
+        if (reqId !== null && !intradayGuard.isLatest(reqId)) return;
+        if ((store.selectedDate || null) !== (dateStr || null)) return;
+        if (js?.status === "success" && js.data) {
+            renderIntradayOrgLeaderboard(js.data);
+        }
+    } catch (err) {
+        console.warn("Org leaderboard load failed:", err);
+    }
+}
+
+export function renderIntradayOrgLeaderboard(lb) {
+    const sumEl = document.getElementById("intradayOrgSummary");
+    const buyEl = document.getElementById("intradayOrgBuyTable");
+    const sellEl = document.getElementById("intradayOrgSellTable");
+    if (!buyEl || !sellEl) return;
+
+    if (!lb || !lb.available) {
+        if (sumEl) sumEl.textContent = lb?.reason || "暂无龙虎榜机构席位披露数据";
+        buyEl.innerHTML = `<div class="report-empty">暂无机构净买入数据</div>`;
+        sellEl.innerHTML = `<div class="report-empty">暂无机构净卖出数据</div>`;
+        return;
+    }
+
+    const netYi = Number(lb.total_org_net_yi || 0);
+    const hasSd = lb.single_day_org_net_yi != null;
+    const sdYi = Number(lb.single_day_org_net_yi || 0);
+    if (sumEl) {
+        const sdHtml = hasSd
+            ? `纯单日异动 <b class="${sdYi >= 0 ? "rpt-pct up" : "rpt-pct down"}">${sdYi >= 0 ? "+" : ""}${sdYi.toFixed(2)}亿</b>(${lb.single_day_buy_count || 0}买/${lb.single_day_sell_count || 0}卖) · `
+            : "";
+        sumEl.innerHTML = `披露日 ${escapeHtml(lb.trade_date || "--")} · ${sdHtml}全量去重 <b class="${netYi >= 0 ? "rpt-pct up" : "rpt-pct down"}">${netYi >= 0 ? "+" : ""}${netYi.toFixed(2)}亿</b>（买${lb.buy_count || 0}/卖${lb.sell_count || 0}只）`;
+    }
+
+    const renderList = (rows, isBuy) => {
+        if (!rows || !rows.length) {
+            return `<div class="report-empty">${isBuy ? "当日无机构净买入上榜标的" : "当日无机构净卖出上榜标的"}</div>`;
+        }
+        return `
+            <div class="intraday-panel-head">
+                <strong>${isBuy ? "🟢 机构重仓扫货 TOP10" : "🚨 机构大幅出逃 TOP10"}</strong>
+                <small>${isBuy ? "按龙虎榜机构净买额降序（已去重）" : "按龙虎榜机构净卖额降序（已去重）"}</small>
+            </div>
+            <table class="report-table">
+                <thead>
+                    <tr><th>标的</th><th>涨跌幅</th><th>机构净额</th><th>席位次数</th></tr>
+                </thead>
+                <tbody>
+                    ${rows.map(r => {
+                        const chg = r.change_pct;
+                        const netW = Number(r.net_buy_wan || 0);
+                        const netTxt = Math.abs(netW) >= 10000 ? `${netW >= 0 ? "+" : ""}${(netW / 10000).toFixed(2)}亿` : `${netW >= 0 ? "+" : ""}${netW.toFixed(0)}万`;
+                        const multiTag = r.is_multi_day ? `<span class="lhb-multi-tag" title="${escapeHtml(r.reason || "多日累计上榜")}">多日</span>` : "";
+                        return `
+                            <tr>
+                                <td>
+                                    <button type="button" class="link-stock-btn" data-jump-stock="${escapeHtml(r.code || "")}">${escapeHtml(r.name || r.code)}</button>
+                                    <small class="mono-code">${escapeHtml(r.code || "")}</small>${multiTag}
+                                </td>
+                                <td class="rpt-pct ${chg != null ? (chg >= 0 ? "up" : "down") : ""}">${chg != null ? `${chg >= 0 ? "+" : ""}${Number(chg).toFixed(2)}%` : "—"}</td>
+                                <td class="rpt-pct ${netW >= 0 ? "up" : "down"}"><b>${netTxt}</b></td>
+                                <td>买${r.buy_times || 0} / 卖${r.sell_times || 0}</td>
+                            </tr>
+                        `;
+                    }).join("")}
+                </tbody>
+            </table>
+        `;
+    };
+
+    buyEl.innerHTML = renderList(lb.org_buy_top, true);
+    sellEl.innerHTML = renderList(lb.org_sell_top, false);
+}
 
