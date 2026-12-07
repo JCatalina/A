@@ -36,6 +36,7 @@ backend/eval_reports/eval_*
 
 # IDE & OS
 .idea/
+.openidea/
 .vscode/
 *.swp
 *.swo

@@ -65,6 +65,7 @@ async def lifespan(_app: FastAPI):
         atlas_picker_engine=services.atlas_picker_engine,
         bottom_signal_engine=services.bottom_signal_engine,
         smart_money_engine=services.smart_money_engine,
+        signal_journal=services.signal_journal,
     )
     _scheduler.start()
     yield

@@ -4,11 +4,13 @@
 保留全部盘中/非交易时段/盘后定时行为，消除各引擎重复 try/except 样板。
 """
 import logging
+import os
 import threading
 import time
 from datetime import date, datetime, time as dtime
-from typing import Callable, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
+from core.cache_maintenance import prune_expired_snapshots
 from core.cn_calendar import CN_HOLIDAYS, is_cn_trading_day, now_cn, to_cn_naive
 
 logger = logging.getLogger(__name__)
@@ -36,7 +38,8 @@ class RefreshScheduler(threading.Thread):
                  factor_engine=None, news_engine=None, market_report=None, intraday_engine=None,
                  prediction_journal=None, resonance_engine=None, rebound_picks_engine=None,
                  volume_pulse_engine=None, atlas_picker_engine=None, startup_grace_seconds: float = 90.0,
-                 bottom_signal_engine=None, smart_money_engine=None):
+                 bottom_signal_engine=None, smart_money_engine=None,
+                 signal_journal=None, cache_root: Optional[str] = None):
         super().__init__(daemon=True, name="refresh-scheduler")
         self.fetcher = data_fetcher
         self.scanner = scanner_engine
@@ -53,6 +56,8 @@ class RefreshScheduler(threading.Thread):
         self.atlas_picker = atlas_picker_engine
         self.bottom_signal = bottom_signal_engine
         self.smart_money = smart_money_engine
+        self.signal_journal = signal_journal
+        self.cache_root = cache_root or os.path.join(os.path.dirname(os.path.abspath(__file__)), "cache")
         self.startup_grace_seconds = max(0.0, float(startup_grace_seconds))
         self._started_at = time.monotonic()
         self._last_intraday_ts = 0.0
@@ -62,6 +67,7 @@ class RefreshScheduler(threading.Thread):
         self._calib_date: Optional[date] = None
         self._report_date: Optional[date] = None
         self._smart_money_date: Optional[date] = None
+        self._maintenance_date: Optional[date] = None
         self._preopen_journal_date: Optional[date] = None
         self._calib_fail_ts = 0.0
         self._stop = threading.Event()
@@ -151,6 +157,13 @@ class RefreshScheduler(threading.Thread):
                 self._launch_postclose_report(today)
             if self._smart_money_date != today:
                 self._launch_postclose_smart_money(today)
+            if self.report is None and self.signal_journal is not None and self._maintenance_date != today:
+                self._maintenance_date = today
+                threading.Thread(
+                    target=lambda d=today: self._run_postclose_maintenance(d),
+                    name="postclose-maintenance",
+                    daemon=True,
+                ).start()
 
         session = self._session(now)
         if session:
@@ -329,6 +342,7 @@ class RefreshScheduler(threading.Thread):
                         self.volume_pulse.archive_daily_snapshot(force=True)
                     if self.journal is not None:
                         self.journal.sync_and_verify_all()
+                    self._run_postclose_maintenance(report_day)
                     logger.info("Post-close market report finished")
                 except Exception as e:
                     logger.warning(f"Market report build failed: {e}")
@@ -372,3 +386,84 @@ class RefreshScheduler(threading.Thread):
                     self._smart_money_date = None
 
         threading.Thread(target=_run, name="postclose-smart-money", daemon=True).start()
+
+    def _run_postclose_maintenance(self, trade_day: date) -> Dict[str, Any]:
+        """盘后信号台账自动归档、历史信号回填验真与过期缓存快照清理"""
+        day_str = trade_day.isoformat()
+        self._maintenance_date = trade_day
+        recorded = 0
+        verify_res: Dict[str, Any] = {"checked": 0, "updated": 0, "completed": 0}
+        prune_res: Dict[str, Any] = {"removed_count": 0}
+
+        if self.signal_journal is not None:
+            batch: List[Dict[str, Any]] = []
+            # 1) 从内存已就绪的图谱选股结果收集主图谱命中信号（零额外网络请求）
+            if self.atlas_picker is not None and hasattr(self.atlas_picker, "_get_cached_base"):
+                try:
+                    base = self.atlas_picker._get_cached_base()
+                    if isinstance(base, dict):
+                        sig_date = str(base.get("target_date") or day_str)[:10]
+                        for c in (base.get("pool") or []):
+                            pat = c.get("primary_pattern")
+                            if pat and c.get("code"):
+                                batch.append({
+                                    "signal_date": sig_date,
+                                    "module": "atlas",
+                                    "code": str(c["code"]),
+                                    "name": str(c.get("name") or c["code"]),
+                                    "signal_type": str(pat),
+                                    "score": c.get("score"),
+                                    "entry_price": c.get("price"),
+                                    "meta": {"board": c.get("board_name")},
+                                })
+                                if len(batch) >= 30:
+                                    break
+                except Exception as e:
+                    logger.debug("Collect atlas signals failed: %s", e)
+
+            # 2) 从选股雷达收集非演示的策略命中标的
+            if self.scanner is not None and isinstance(getattr(self.scanner, "last_results", None), dict):
+                try:
+                    scan_items = [
+                        r for r in (self.scanner.last_results.get("ALL") or [])
+                        if isinstance(r, dict) and not r.get("is_demo") and (r.get("matched_strategies") or [])
+                    ]
+                    for r in scan_items[:30]:
+                        pred = r.get("prediction") or {}
+                        batch.append({
+                            "signal_date": day_str,
+                            "module": "scanner",
+                            "code": str(r.get("code") or ""),
+                            "name": str(r.get("name") or r.get("code") or ""),
+                            "signal_type": str(r["matched_strategies"][0]),
+                            "score": pred.get("bullish_score"),
+                            "entry_price": r.get("price"),
+                            "meta": {"strategies": r.get("matched_strategies")},
+                        })
+                except Exception as e:
+                    logger.debug("Collect scanner signals failed: %s", e)
+
+            if batch:
+                try:
+                    recorded = self.signal_journal.record_signals(batch)
+                except Exception as e:
+                    logger.warning("Signal journal record failed: %s", e)
+
+            if self.fetcher is not None:
+                try:
+                    verify_res = self.signal_journal.verify_pending(
+                        lambda c: self.fetcher.get_kline(c, period="daily", count=60),
+                        max_items=200,
+                    )
+                except Exception as e:
+                    logger.warning("Signal journal verify failed: %s", e)
+
+        if self.cache_root and os.path.isdir(self.cache_root):
+            try:
+                prune_res = prune_expired_snapshots(self.cache_root, retention_days=180)
+                if prune_res.get("removed_count"):
+                    logger.info("Pruned %s expired cache snapshots", prune_res["removed_count"])
+            except Exception as e:
+                logger.warning("Cache maintenance failed: %s", e)
+
+        return {"recorded": recorded, "verify": verify_res, "prune": prune_res}

@@ -1,0 +1,17 @@
+services:
+  quant-app:
+    build: .
+    container_name: a-stock-quant
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8000:8000"
+    environment:
+      TZ: Asia/Shanghai
+      APP_HOST: 0.0.0.0
+      APP_PORT: 8000
+      APP_AUTH_USER: ${APP_AUTH_USER:-lwj}
+      APP_AUTH_PASS_SALT: ${APP_AUTH_PASS_SALT:-}
+      APP_AUTH_PASSWORD: ${APP_AUTH_PASSWORD:-}
+      APP_AUTH_SECRET: ${APP_AUTH_SECRET:-}
+    volumes:
+      - ./backend/cache:/app/backend/cache
