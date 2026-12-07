@@ -1,0 +1,56 @@
+:root {
+    /* 优雅明亮现代金融主色调 (Modern Clean Light Financial Theme) */
+    --bg-main: #f4f6fa;
+    --bg-card: #ffffff;
+    --bg-card-hover: #f8fafc;
+    --bg-subtle: #f1f5f9;
+    
+    --border-color: #e2e8f0;
+    --border-highlight: #0284c7;
+    
+    /* 核心深度高对比度文字颜色体系 (完全杜绝文字发白发虚) */
+    --color-text-main: #0f172a;       /* 标题/高亮数值/主加粗文字: 曜石黑 */
+    --color-text-body: #1e293b;       /* 核心正文/说明文本 */
+    --color-text-muted: #334155;      /* 次级标签/属性说明 */
+    --color-text-dim: #64748b;        /* 辅助微文字/时间戳/说明提示 */
+    
+    /* 经典金融专业红绿与功能高亮色 (专业且对比度充足) */
+    --neon-green: #059669;            /* 涨/支撑 (专业翡翠绿) */
+    --neon-green-glow: rgba(5, 150, 105, 0.2);
+    --neon-red: #dc2626;              /* 跌/压力 (专业亮红) */
+    --neon-red-glow: rgba(220, 38, 38, 0.2);
+    --neon-cyan: #0284c7;             /* 科技蓝/选中高亮 */
+    --neon-cyan-glow: rgba(2, 132, 199, 0.2);
+    --neon-gold: #d97706;             /* 警示/胜率金橙 */
+    --neon-gold-glow: rgba(217, 119, 6, 0.2);
+    
+    --font-mono: 'JetBrains Mono', monospace;
+    --font-sans: 'Plus Jakarta Sans', 'Noto Sans SC', sans-serif;
+    
+    --radius-sm: 6px;
+    --radius-md: 10px;
+    --radius-lg: 14px;
+    --shadow-card: 0 4px 20px -2px rgba(15, 23, 42, 0.05), 0 2px 6px -1px rgba(15, 23, 42, 0.03);
+    --shadow-hover: 0 10px 25px -5px rgba(15, 23, 42, 0.08), 0 8px 10px -6px rgba(15, 23, 42, 0.04);
+}
+
+* {
+    box-sizing: border-box;
+    margin: 0;
+    padding: 0;
+}
+
+body {
+    background-color: var(--bg-main);
+    background-image: 
+        radial-gradient(at 0% 0%, rgba(2, 132, 199, 0.04) 0px, transparent 50%),
+        radial-gradient(at 100% 0%, rgba(5, 150, 105, 0.04) 0px, transparent 50%),
+        radial-gradient(at 50% 100%, rgba(217, 119, 6, 0.03) 0px, transparent 50%);
+    color: var(--color-text-main);
+    font-family: var(--font-sans);
+    min-height: 100vh;
+    overflow-x: hidden;
+    line-height: 1.6;
+    letter-spacing: 0.2px;
+}
+

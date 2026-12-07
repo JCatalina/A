@@ -1,0 +1,554 @@
+{
+  "available": true,
+  "status": "ok",
+  "rules_rev": "v4.6.0-6f4346a1",
+  "panel_source": "full",
+  "universe_size": 794,
+  "sample_days": 2529,
+  "signal_days": 2489,
+  "trigger_days": 399,
+  "sample_from": "2016-07-06",
+  "sample_to": "2026-12-03",
+  "signal_from": "2016-08-11",
+  "signal_to": "2026-11-13",
+  "cost_pct": 0.25,
+  "cost_sensitivity_note": "基准按中大盘高流动股双边 0.25% 扣费；若按 0.50%/1.00% 保守成本评估，表内中位收益需相应扣减 0.25%/0.75%。",
+  "strategies": [
+    {
+      "key": "1-1",
+      "label": "🔥 1-1 破冰首阳（高容量中大盘）",
+      "status": "ok",
+      "n": 4648,
+      "t1_avg_pct": -0.13,
+      "t1_win_pct": 42.6,
+      "t3_avg_pct": -0.07,
+      "t3_win_pct": 46.0,
+      "t5_avg_pct": 0.04,
+      "t5_win_pct": 48.0,
+      "mfe3_avg_pct": 4.8,
+      "t3_alpha_pct": 0.26
+    },
+    {
+      "key": "2-2",
+      "label": "🚀 2-2 双阳接力（高容量中大盘）",
+      "status": "ok",
+      "n": 1459,
+      "t1_avg_pct": -0.38,
+      "t1_win_pct": 40.1,
+      "t3_avg_pct": -0.04,
+      "t3_win_pct": 46.4,
+      "t5_avg_pct": 0.1,
+      "t5_win_pct": 48.9,
+      "mfe3_avg_pct": 5.16,
+      "t3_alpha_pct": 0.29
+    },
+    {
+      "key": "benchmark",
+      "label": "📊 同期高容量活跃股等权基准",
+      "status": "ok",
+      "n": 55088,
+      "t1_avg_pct": -0.29,
+      "t1_win_pct": 43.0,
+      "t3_avg_pct": -0.33,
+      "t3_win_pct": 45.2,
+      "t5_avg_pct": -0.32,
+      "t5_win_pct": 45.8,
+      "mfe3_avg_pct": 4.65,
+      "t3_alpha_pct": null
+    }
+  ],
+  "dual_comparison": {
+    "all": {
+      "1-1": {
+        "pattern": "1-1",
+        "label": "🔥 1-1 破冰首阳",
+        "chase_next_open": {
+          "status": "ok",
+          "n": 18060,
+          "attempts": 18060,
+          "fill_rate_pct": null,
+          "ret_3d_median": -0.33,
+          "ret_5d_median": -0.54,
+          "ret_10d_median": -0.64,
+          "ret_5d_mean": 0.48,
+          "pos_rate_5d_pct": 46.8,
+          "max_dd_5d_median": -4.22,
+          "stop_trigger_rate_pct": 21.2,
+          "stopped_ret_5d_median": -0.74
+        },
+        "dip_3d_entry": {
+          "status": "ok",
+          "n": 10676,
+          "attempts": 18083,
+          "fill_rate_pct": 59.0,
+          "ret_3d_median": -0.6,
+          "ret_5d_median": -0.88,
+          "ret_10d_median": -1.27,
+          "ret_5d_mean": -0.04,
+          "pos_rate_5d_pct": 44.8,
+          "max_dd_5d_median": -4.37,
+          "stop_trigger_rate_pct": 36.1,
+          "stopped_ret_5d_median": -1.5
+        }
+      },
+      "2-2": {
+        "pattern": "2-2",
+        "label": "🚀 2-2 双阳接力",
+        "chase_next_open": {
+          "status": "ok",
+          "n": 8617,
+          "attempts": 8617,
+          "fill_rate_pct": null,
+          "ret_3d_median": -0.5,
+          "ret_5d_median": -0.27,
+          "ret_10d_median": -0.55,
+          "ret_5d_mean": 0.59,
+          "pos_rate_5d_pct": 48.4,
+          "max_dd_5d_median": -4.62,
+          "stop_trigger_rate_pct": 9.7,
+          "stopped_ret_5d_median": -0.34
+        },
+        "dip_3d_entry": {
+          "status": "ok",
+          "n": 5583,
+          "attempts": 8633,
+          "fill_rate_pct": 64.7,
+          "ret_3d_median": -0.37,
+          "ret_5d_median": -0.35,
+          "ret_10d_median": -0.88,
+          "ret_5d_mean": 0.46,
+          "pos_rate_5d_pct": 48.2,
+          "max_dd_5d_median": -4.64,
+          "stop_trigger_rate_pct": 15.5,
+          "stopped_ret_5d_median": -0.46
+        }
+      },
+      "REVERSAL": {
+        "pattern": "REVERSAL",
+        "label": "⚔️ 强阳反包",
+        "chase_next_open": {
+          "status": "ok",
+          "n": 12581,
+          "attempts": 12581,
+          "fill_rate_pct": null,
+          "ret_3d_median": -0.47,
+          "ret_5d_median": -0.6,
+          "ret_10d_median": -0.71,
+          "ret_5d_mean": 0.52,
+          "pos_rate_5d_pct": 46.6,
+          "max_dd_5d_median": -4.52,
+          "stop_trigger_rate_pct": 23.0,
+          "stopped_ret_5d_median": -0.89
+        },
+        "dip_3d_entry": {
+          "status": "ok",
+          "n": 7772,
+          "attempts": 12595,
+          "fill_rate_pct": 61.7,
+          "ret_3d_median": -0.81,
+          "ret_5d_median": -1.05,
+          "ret_10d_median": -1.46,
+          "ret_5d_mean": -0.07,
+          "pos_rate_5d_pct": 44.3,
+          "max_dd_5d_median": -4.83,
+          "stop_trigger_rate_pct": 37.1,
+          "stopped_ret_5d_median": -1.86
+        }
+      },
+      "BREAKOUT": {
+        "pattern": "BREAKOUT",
+        "label": "📈 平台首阳突破",
+        "chase_next_open": {
+          "status": "ok",
+          "n": 9536,
+          "attempts": 9536,
+          "fill_rate_pct": null,
+          "ret_3d_median": -0.56,
+          "ret_5d_median": -0.58,
+          "ret_10d_median": -0.73,
+          "ret_5d_mean": 0.32,
+          "pos_rate_5d_pct": 45.8,
+          "max_dd_5d_median": -3.99,
+          "stop_trigger_rate_pct": 15.9,
+          "stopped_ret_5d_median": -0.69
+        },
+        "dip_3d_entry": {
+          "status": "ok",
+          "n": 5557,
+          "attempts": 9551,
+          "fill_rate_pct": 58.2,
+          "ret_3d_median": -0.49,
+          "ret_5d_median": -0.68,
+          "ret_10d_median": -0.88,
+          "ret_5d_mean": 0.04,
+          "pos_rate_5d_pct": 45.6,
+          "max_dd_5d_median": -3.85,
+          "stop_trigger_rate_pct": 28.1,
+          "stopped_ret_5d_median": -0.99
+        }
+      },
+      "ACCUM": {
+        "pattern": "ACCUM",
+        "label": "🧲 聪明资金潜伏",
+        "chase_next_open": {
+          "status": "ok",
+          "n": 12874,
+          "attempts": 12874,
+          "fill_rate_pct": null,
+          "ret_3d_median": -0.52,
+          "ret_5d_median": -0.6,
+          "ret_10d_median": -0.76,
+          "ret_5d_mean": 0.27,
+          "pos_rate_5d_pct": 46.8,
+          "max_dd_5d_median": -4.92,
+          "stop_trigger_rate_pct": 24.0,
+          "stopped_ret_5d_median": -0.98
+        },
+        "dip_3d_entry": {
+          "status": "ok",
+          "n": 10259,
+          "attempts": 12889,
+          "fill_rate_pct": 79.6,
+          "ret_3d_median": -0.42,
+          "ret_5d_median": -0.6,
+          "ret_10d_median": -0.82,
+          "ret_5d_mean": 0.17,
+          "pos_rate_5d_pct": 46.9,
+          "max_dd_5d_median": -4.9,
+          "stop_trigger_rate_pct": 30.2,
+          "stopped_ret_5d_median": -1.21
+        }
+      }
+    },
+    "rebound_window": {
+      "1-1": {
+        "pattern": "1-1",
+        "label": "🔥 1-1 破冰首阳",
+        "chase_next_open": {
+          "status": "ok",
+          "n": 4643,
+          "attempts": 4643,
+          "fill_rate_pct": null,
+          "ret_3d_median": -0.27,
+          "ret_5d_median": -0.52,
+          "ret_10d_median": -0.78,
+          "ret_5d_mean": 0.12,
+          "pos_rate_5d_pct": 46.8,
+          "max_dd_5d_median": -4.14,
+          "stop_trigger_rate_pct": 20.8,
+          "stopped_ret_5d_median": -0.69
+        },
+        "dip_3d_entry": {
+          "status": "ok",
+          "n": 2660,
+          "attempts": 4648,
+          "fill_rate_pct": 57.2,
+          "ret_3d_median": -0.59,
+          "ret_5d_median": -0.97,
+          "ret_10d_median": -1.39,
+          "ret_5d_mean": -0.42,
+          "pos_rate_5d_pct": 44.3,
+          "max_dd_5d_median": -4.55,
+          "stop_trigger_rate_pct": 35.6,
+          "stopped_ret_5d_median": -1.49
+        }
+      },
+      "2-2": {
+        "pattern": "2-2",
+        "label": "🚀 2-2 双阳接力",
+        "chase_next_open": {
+          "status": "ok",
+          "n": 1457,
+          "attempts": 1457,
+          "fill_rate_pct": null,
+          "ret_3d_median": -0.19,
+          "ret_5d_median": -0.19,
+          "ret_10d_median": 0.26,
+          "ret_5d_mean": 0.47,
+          "pos_rate_5d_pct": 48.7,
+          "max_dd_5d_median": -4.07,
+          "stop_trigger_rate_pct": 8.6,
+          "stopped_ret_5d_median": -0.2
+        },
+        "dip_3d_entry": {
+          "status": "ok",
+          "n": 920,
+          "attempts": 1459,
+          "fill_rate_pct": 63.1,
+          "ret_3d_median": -0.14,
+          "ret_5d_median": -0.61,
+          "ret_10d_median": -0.88,
+          "ret_5d_mean": 0.02,
+          "pos_rate_5d_pct": 46.7,
+          "max_dd_5d_median": -4.43,
+          "stop_trigger_rate_pct": 15.1,
+          "stopped_ret_5d_median": -0.66
+        }
+      },
+      "REVERSAL": {
+        "pattern": "REVERSAL",
+        "label": "⚔️ 强阳反包",
+        "chase_next_open": {
+          "status": "ok",
+          "n": 3400,
+          "attempts": 3400,
+          "fill_rate_pct": null,
+          "ret_3d_median": -0.38,
+          "ret_5d_median": -0.49,
+          "ret_10d_median": -0.83,
+          "ret_5d_mean": 0.16,
+          "pos_rate_5d_pct": 47.3,
+          "max_dd_5d_median": -4.36,
+          "stop_trigger_rate_pct": 22.5,
+          "stopped_ret_5d_median": -0.77
+        },
+        "dip_3d_entry": {
+          "status": "ok",
+          "n": 2054,
+          "attempts": 3401,
+          "fill_rate_pct": 60.4,
+          "ret_3d_median": -0.67,
+          "ret_5d_median": -0.91,
+          "ret_10d_median": -1.25,
+          "ret_5d_mean": -0.24,
+          "pos_rate_5d_pct": 45.3,
+          "max_dd_5d_median": -4.81,
+          "stop_trigger_rate_pct": 36.2,
+          "stopped_ret_5d_median": -1.63
+        }
+      },
+      "BREAKOUT": {
+        "pattern": "BREAKOUT",
+        "label": "📈 平台首阳突破",
+        "chase_next_open": {
+          "status": "ok",
+          "n": 1383,
+          "attempts": 1383,
+          "fill_rate_pct": null,
+          "ret_3d_median": -0.58,
+          "ret_5d_median": -0.65,
+          "ret_10d_median": -1.48,
+          "ret_5d_mean": -0.33,
+          "pos_rate_5d_pct": 44.8,
+          "max_dd_5d_median": -3.87,
+          "stop_trigger_rate_pct": 15.8,
+          "stopped_ret_5d_median": -0.75
+        },
+        "dip_3d_entry": {
+          "status": "ok",
+          "n": 779,
+          "attempts": 1384,
+          "fill_rate_pct": 56.3,
+          "ret_3d_median": -0.6,
+          "ret_5d_median": -0.85,
+          "ret_10d_median": -1.87,
+          "ret_5d_mean": -0.63,
+          "pos_rate_5d_pct": 42.9,
+          "max_dd_5d_median": -3.86,
+          "stop_trigger_rate_pct": 28.5,
+          "stopped_ret_5d_median": -1.09
+        }
+      },
+      "ACCUM": {
+        "pattern": "ACCUM",
+        "label": "🧲 聪明资金潜伏",
+        "chase_next_open": {
+          "status": "ok",
+          "n": 2582,
+          "attempts": 2582,
+          "fill_rate_pct": null,
+          "ret_3d_median": -0.03,
+          "ret_5d_median": -0.14,
+          "ret_10d_median": 0.22,
+          "ret_5d_mean": 0.34,
+          "pos_rate_5d_pct": 49.4,
+          "max_dd_5d_median": -4.41,
+          "stop_trigger_rate_pct": 21.9,
+          "stopped_ret_5d_median": -0.49
+        },
+        "dip_3d_entry": {
+          "status": "ok",
+          "n": 1965,
+          "attempts": 2586,
+          "fill_rate_pct": 76.0,
+          "ret_3d_median": 0.03,
+          "ret_5d_median": -0.13,
+          "ret_10d_median": 0.25,
+          "ret_5d_mean": 0.32,
+          "pos_rate_5d_pct": 49.0,
+          "max_dd_5d_median": -4.46,
+          "stop_trigger_rate_pct": 28.8,
+          "stopped_ret_5d_median": -0.68
+        }
+      }
+    },
+    "normal_window": {
+      "1-1": {
+        "pattern": "1-1",
+        "label": "🔥 1-1 破冰首阳",
+        "chase_next_open": {
+          "status": "ok",
+          "n": 13417,
+          "attempts": 13417,
+          "fill_rate_pct": null,
+          "ret_3d_median": -0.35,
+          "ret_5d_median": -0.55,
+          "ret_10d_median": -0.58,
+          "ret_5d_mean": 0.6,
+          "pos_rate_5d_pct": 46.8,
+          "max_dd_5d_median": -4.24,
+          "stop_trigger_rate_pct": 21.4,
+          "stopped_ret_5d_median": -0.75
+        },
+        "dip_3d_entry": {
+          "status": "ok",
+          "n": 8016,
+          "attempts": 13435,
+          "fill_rate_pct": 59.7,
+          "ret_3d_median": -0.6,
+          "ret_5d_median": -0.86,
+          "ret_10d_median": -1.23,
+          "ret_5d_mean": 0.09,
+          "pos_rate_5d_pct": 45.0,
+          "max_dd_5d_median": -4.34,
+          "stop_trigger_rate_pct": 36.3,
+          "stopped_ret_5d_median": -1.51
+        }
+      },
+      "2-2": {
+        "pattern": "2-2",
+        "label": "🚀 2-2 双阳接力",
+        "chase_next_open": {
+          "status": "ok",
+          "n": 7160,
+          "attempts": 7160,
+          "fill_rate_pct": null,
+          "ret_3d_median": -0.54,
+          "ret_5d_median": -0.29,
+          "ret_10d_median": -0.7,
+          "ret_5d_mean": 0.62,
+          "pos_rate_5d_pct": 48.3,
+          "max_dd_5d_median": -4.72,
+          "stop_trigger_rate_pct": 9.9,
+          "stopped_ret_5d_median": -0.37
+        },
+        "dip_3d_entry": {
+          "status": "ok",
+          "n": 4663,
+          "attempts": 7174,
+          "fill_rate_pct": 65.0,
+          "ret_3d_median": -0.4,
+          "ret_5d_median": -0.28,
+          "ret_10d_median": -0.89,
+          "ret_5d_mean": 0.54,
+          "pos_rate_5d_pct": 48.4,
+          "max_dd_5d_median": -4.67,
+          "stop_trigger_rate_pct": 15.6,
+          "stopped_ret_5d_median": -0.4
+        }
+      },
+      "REVERSAL": {
+        "pattern": "REVERSAL",
+        "label": "⚔️ 强阳反包",
+        "chase_next_open": {
+          "status": "ok",
+          "n": 9181,
+          "attempts": 9181,
+          "fill_rate_pct": null,
+          "ret_3d_median": -0.51,
+          "ret_5d_median": -0.62,
+          "ret_10d_median": -0.66,
+          "ret_5d_mean": 0.65,
+          "pos_rate_5d_pct": 46.3,
+          "max_dd_5d_median": -4.6,
+          "stop_trigger_rate_pct": 23.2,
+          "stopped_ret_5d_median": -0.93
+        },
+        "dip_3d_entry": {
+          "status": "ok",
+          "n": 5718,
+          "attempts": 9194,
+          "fill_rate_pct": 62.2,
+          "ret_3d_median": -0.88,
+          "ret_5d_median": -1.1,
+          "ret_10d_median": -1.61,
+          "ret_5d_mean": -0.01,
+          "pos_rate_5d_pct": 43.9,
+          "max_dd_5d_median": -4.83,
+          "stop_trigger_rate_pct": 37.4,
+          "stopped_ret_5d_median": -1.95
+        }
+      },
+      "BREAKOUT": {
+        "pattern": "BREAKOUT",
+        "label": "📈 平台首阳突破",
+        "chase_next_open": {
+          "status": "ok",
+          "n": 8153,
+          "attempts": 8153,
+          "fill_rate_pct": null,
+          "ret_3d_median": -0.56,
+          "ret_5d_median": -0.57,
+          "ret_10d_median": -0.57,
+          "ret_5d_mean": 0.43,
+          "pos_rate_5d_pct": 46.0,
+          "max_dd_5d_median": -4.0,
+          "stop_trigger_rate_pct": 15.9,
+          "stopped_ret_5d_median": -0.69
+        },
+        "dip_3d_entry": {
+          "status": "ok",
+          "n": 4778,
+          "attempts": 8167,
+          "fill_rate_pct": 58.5,
+          "ret_3d_median": -0.47,
+          "ret_5d_median": -0.63,
+          "ret_10d_median": -0.74,
+          "ret_5d_mean": 0.15,
+          "pos_rate_5d_pct": 46.0,
+          "max_dd_5d_median": -3.85,
+          "stop_trigger_rate_pct": 28.0,
+          "stopped_ret_5d_median": -0.98
+        }
+      },
+      "ACCUM": {
+        "pattern": "ACCUM",
+        "label": "🧲 聪明资金潜伏",
+        "chase_next_open": {
+          "status": "ok",
+          "n": 10292,
+          "attempts": 10292,
+          "fill_rate_pct": null,
+          "ret_3d_median": -0.62,
+          "ret_5d_median": -0.71,
+          "ret_10d_median": -1.07,
+          "ret_5d_mean": 0.25,
+          "pos_rate_5d_pct": 46.2,
+          "max_dd_5d_median": -5.03,
+          "stop_trigger_rate_pct": 24.5,
+          "stopped_ret_5d_median": -1.11
+        },
+        "dip_3d_entry": {
+          "status": "ok",
+          "n": 8294,
+          "attempts": 10303,
+          "fill_rate_pct": 80.5,
+          "ret_3d_median": -0.53,
+          "ret_5d_median": -0.66,
+          "ret_10d_median": -1.09,
+          "ret_5d_mean": 0.13,
+          "pos_rate_5d_pct": 46.4,
+          "max_dd_5d_median": -4.96,
+          "stop_trigger_rate_pct": 30.5,
+          "stopped_ret_5d_median": -1.33
+        }
+      }
+    }
+  },
+  "caveats": [
+    "面板总区间 2016-07-06 ~ 2026-12-03（共 2529 个交易日 × 794 只活跃股），有效信号评估区间 2016-08-11 ~ 2026-11-13（2489 个交易日，成交额前30%且≥5亿模拟中大盘容量）；所有收益已扣除 0.25% 双边交易成本（若按 0.50%/1.00% 保守换手成本评估，表内中位数需再扣 0.25%/0.75%）。",
+    "与实盘 detect_attack_patterns 100% 共用信号规则函数并分板参数化 10%/20%/30% 涨跌停限制；严格遵守 A 股 T+1 卖出与一字涨停买不进/跌停卖不出限制。",
+    "「5日中位(未止损)」统计全部成交样本第5日收盘收益，「止损后5日中位」则纳入了买入次日起5日内收盘跌破结构防守线立即退出的真实路径收益。",
+    "历史面板以当期活跃股为样本，存在幸存者偏差，历史正收益占比与中位数仅作策略结构横向对照，不代表未来收益承诺。"
+  ]
+}

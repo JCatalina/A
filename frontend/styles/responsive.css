@@ -1,0 +1,116 @@
+/* ==========================================================================
+   全局响应式与平板/手机端自适应兜底规则 (保证于所有页面样式之后生效)
+   ========================================================================== */
+@media (max-width: 1024px) {
+    .mrdi-workspace { padding: 12px 14px 30px; }
+    .mrdi-cockpit-grid { grid-template-columns: 1fr; }
+    .mrdi-cockpit-grid > div:first-child { border-right: none; }
+    .mrdi-score-grid, .mrdi-maturity-grid { grid-template-columns: 1fr; }
+    .mrdi-operation-card, .mrdi-direction-card, .mrdi-confirm-card { grid-template-columns: 1fr; }
+    .mrdi-operation-side, .mrdi-direction-evidence, .mrdi-confirm-next {
+        border-left: none; border-top: 1px solid var(--border-color);
+    }
+    .mrdi-levels-grid { grid-template-columns: 1fr; }
+    .mrdi-page-intro { flex-direction: column; }
+
+    html, body { overflow-x: hidden; }
+    .main-workspace > section,
+    .main-workspace > aside,
+    .left-chart-panel > *,
+    .right-decision-panel > *,
+    .charts-master-container > *,
+    .index-macro-workspace > * { min-width: 0; }
+    .kline-viewport, .chips-viewport { overflow: hidden; }
+
+    .app-header { position: static; flex-wrap: wrap; padding: 10px 12px; gap: 10px; }
+    .header-top-row { flex-direction: column; align-items: stretch; gap: 10px; }
+    .header-left { width: 100%; min-width: 0; flex-wrap: wrap; gap: 10px; }
+    .brand-subtitle { display: none; }
+    .nav-view-switch { width: 100%; max-width: 100%; flex-wrap: wrap; gap: 4px; padding: 4px; }
+    .nav-tab { flex: 1 1 auto; justify-content: center; padding: 6px 8px; font-size: 12px; white-space: nowrap; }
+    .global-style-bar { padding: 5px 8px; gap: 6px; align-items: flex-start; }
+    .gsb-content { flex-wrap: wrap; row-gap: 6px; overflow: visible; }
+    .gsb-group { width: 100%; flex-wrap: wrap; max-width: 100%; }
+    .gsb-chips { width: 100%; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 4px; }
+    .gsb-chip { justify-content: space-between; padding: 3px 5px; font-size: 10.5px; min-width: 0; }
+    .gsb-chip-tag { display: none; }
+    .gsb-divider { display: none; }
+    .market-ticker { width: 100%; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; padding: 0; overflow: visible; }
+    .ticker-item { justify-content: space-between; padding: 6px 8px; gap: 4px; font-size: 11.5px; min-width: 0; }
+    .ticker-chg { font-size: 11px; padding: 1px 4px; }
+    .header-right { width: 100%; flex-wrap: wrap; gap: 8px; }
+    .global-date-bar { flex: 1 1 auto; }
+    .global-date-btn { width: 100%; justify-content: space-between; }
+    .global-date-dropdown { left: 0; right: auto; width: min(320px, calc(100vw - 24px)); }
+    .global-replay-notice { padding: 8px 12px; flex-wrap: wrap; }
+    .search-box-wrapper { flex: 1 1 220px; min-width: 0; }
+    .search-box-wrapper input, .search-box-wrapper input:focus { flex: 1; width: auto; min-width: 0; font-size: 16px; }
+    .search-btn, .scan-action-btn { white-space: nowrap; }
+
+    .main-workspace { grid-template-columns: 1fr; padding: 12px; gap: 14px; }
+    .index-macro-workspace { padding: 12px; gap: 14px; }
+    .us-ticker { flex-wrap: nowrap; overflow-x: auto; padding: 8px 10px; gap: 8px; }
+    .us-ticker-item { padding: 6px 10px; font-size: 12px; }
+    .us-ticker-time { margin-left: 8px; white-space: nowrap; }
+    .us-scope-note { padding: 10px 12px; font-size: 11px; line-height: 1.65; }
+    .right-decision-panel { gap: 12px; }
+    .glass-card { padding: 14px; }
+
+    .stock-summary-bar { flex-wrap: wrap; padding: 12px 14px; gap: 10px; }
+    .stock-title { font-size: 19px; }
+    .current-price { font-size: 24px; }
+    .stock-price-box { margin-left: auto; }
+    .stock-metrics-group { width: 100%; display: grid; grid-template-columns: repeat(2, 1fr); gap: 8px 14px; padding-top: 10px; border-top: 1px dashed #e2e8f0; }
+    .metric-item { flex-direction: row; align-items: baseline; justify-content: space-between; }
+    .chart-toolbar { flex-wrap: wrap; gap: 8px; padding: 8px 10px; }
+    .period-toggle-group, .indicator-layers-group, .subchart-toggle-group { flex-wrap: wrap; gap: 6px; }
+    .charts-master-container { grid-template-columns: 1fr 80px; height: 400px; }
+    .screener-tabs { flex-wrap: wrap; }
+
+    .levels-grid { grid-template-columns: 1fr; }
+    .card-header-sm { flex-wrap: wrap; }
+    .level-item-header { flex-wrap: wrap; row-gap: 4px; }
+    .level-label { flex: 1 1 100%; white-space: nowrap; }
+    .level-price { white-space: nowrap; }
+    .level-stars { margin-left: auto; }
+
+    .macro-index-nav { flex-direction: column; align-items: stretch; padding: 12px 14px; gap: 10px; }
+    .index-status-summary-tag { flex-wrap: wrap; gap: 8px; }
+    .idx-name { font-size: 16px; }
+    .idx-price { font-size: 19px; }
+    .macro-conclusion-card { padding: 14px 16px; }
+    .conclusion-points-grid { grid-template-columns: 1fr; }
+    .macro-levels-banner { grid-template-columns: 1fr; }
+    .macro-lvl-row { flex-wrap: wrap; justify-content: flex-start; gap: 4px 10px; }
+    .macro-lvl-tag, .macro-lvl-price { white-space: nowrap; }
+    .macro-lvl-src { width: 100%; text-align: left; }
+    .periods-quad-grid, .periods-trio-grid { grid-template-columns: 1fr; }
+    .period-quad-card { padding: 14px; }
+    .p-card-title { font-size: 16px; }
+    .section-title-bar { flex-wrap: wrap; }
+    .section-title-bar h2 { font-size: 16px; }
+    .section-title-bar .title-sub { font-size: 11px; }
+    .macro-chart-box { padding: 12px 14px; }
+    .macro-chart-toolbar { flex-wrap: wrap; gap: 8px; }
+    .macro-kline-container { height: 340px !important; min-height: 340px !important; }
+    .mrdi-tech-chart-wrap { height: 360px !important; min-height: 360px !important; }
+}
+
+@media (min-width: 1025px) and (max-width: 1140px) {
+    .main-workspace { grid-template-columns: 1fr; }
+    .main-workspace > section,
+    .main-workspace > aside,
+    .left-chart-panel > *,
+    .right-decision-panel > *,
+    .charts-master-container > * { min-width: 0; }
+}
+
+@media (max-width: 480px) {
+    .brand-title { font-size: 15px; }
+    .nav-tab { font-size: 11px; padding: 5px 6px; gap: 4px; }
+    .scan-action-btn { width: 100%; justify-content: center; }
+    .charts-master-container { grid-template-columns: 1fr 64px; height: 360px; }
+    .macro-kline-container { height: 300px !important; min-height: 300px !important; }
+    .mrdi-tech-chart-wrap { height: 320px !important; min-height: 320px !important; }
+}
+

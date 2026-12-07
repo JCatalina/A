@@ -1,51 +1,59 @@
 {
   "symbol": "sz399001",
-  "generated_at": "2026-09-15 16:29:56",
-  "model_version": "ice-vol-exceedance-v1",
-  "asof_date": "2026-09-15",
-  "training_last_signal_date": "2026-09-01",
-  "kline_source": "tencent_fallback",
+  "generated_at": "2026-11-27 16:55:15",
+  "model_version": "ice-vol-exceedance-v2-fhs-bands",
+  "asof_date": "2026-11-27",
+  "training_last_signal_date": "2026-11-13",
+  "kline_source": "sina_fallback",
   "vol_model": {
     "spec": "sigma_d^2 = 0.4*Parkinson20^2 + 0.3*EWMA(0.94)^2 + 0.3*Std250^2; P = 1 - Phi(2.5 / (sigma_d*sqrt(10)))",
     "fitted_parameters": 0,
     "drift_assumption": "zero",
-    "sample_days": 1741,
+    "band_method": "pit_empirical_quantile_fhs (fallback: normal quantile when history < 250 matured days)",
+    "sample_days": 3740,
     "validation": {
       "method": "pointwise_purged_all_partitions",
-      "n": 1611,
-      "n_eff_overlap_adj": 146,
+      "n": 3610,
+      "n_eff_overlap_adj": 328,
       "min_required": 60,
       "horizon": 10,
-      "brier": 0.19237285598381285,
-      "baseline_brier": 0.2017023604229052,
-      "brier_skill": 0.04625381884243385,
-      "bootstrap_p_value": 0.0025,
-      "partition_skill_min": 0.022150475702414685,
-      "partition_skill_max": 0.0825094790975518,
-      "log_loss": 0.5701551759319584,
-      "baseline_log_loss": 0.5937654520587768,
+      "brier": 0.19739769961175488,
+      "baseline_brier": 0.20523970315736426,
+      "brier_skill": 0.03820899867311078,
+      "bootstrap_p_value": 0.0,
+      "partition_skill_min": 0.02914503402821511,
+      "partition_skill_max": 0.04705633620016103,
+      "log_loss": 0.5816400641046007,
+      "baseline_log_loss": 0.6024033729477748,
       "status": "validated_oos_skill",
       "reliability": [
         {
+          "bucket": "0.00-0.15",
+          "n": 55,
+          "mean_pred_pct": 13.2,
+          "realized_pct": 7.3,
+          "n_eff_overlap_adj": 5
+        },
+        {
           "bucket": "0.15-0.25",
-          "n": 607,
-          "mean_pred_pct": 21.9,
-          "realized_pct": 16.3,
-          "n_eff_overlap_adj": 55
+          "n": 1109,
+          "mean_pred_pct": 21.5,
+          "realized_pct": 19.7,
+          "n_eff_overlap_adj": 100
         },
         {
           "bucket": "0.25-0.35",
-          "n": 954,
+          "n": 2172,
           "mean_pred_pct": 28.8,
-          "realized_pct": 33.3,
-          "n_eff_overlap_adj": 86
+          "realized_pct": 31.8,
+          "n_eff_overlap_adj": 197
         },
         {
           "bucket": "0.35-0.45",
-          "n": 50,
-          "mean_pred_pct": 36.7,
-          "realized_pct": 46.0,
-          "n_eff_overlap_adj": 4
+          "n": 274,
+          "mean_pred_pct": 37.7,
+          "realized_pct": 39.1,
+          "n_eff_overlap_adj": 24
         }
       ],
       "partitions_positive": 11,
@@ -54,13 +62,54 @@
     "band_coverage": {
       "band_68": {
         "nominal_pct": 68.3,
-        "realized_pct": 69.2,
-        "n": 1611
+        "realized_pct": 69.1,
+        "n": 3610,
+        "method": "normal_quantile_legacy"
       },
       "band_90": {
         "nominal_pct": 90.0,
-        "realized_pct": 89.4,
-        "n": 1611
+        "realized_pct": 88.4,
+        "n": 3610,
+        "method": "normal_quantile_legacy"
+      },
+      "band_68_empirical": {
+        "nominal_pct": 68.0,
+        "realized_pct": 68.1,
+        "n": 3481,
+        "method": "pit_empirical_quantile_fhs"
+      },
+      "band_90_empirical": {
+        "nominal_pct": 90.0,
+        "realized_pct": 88.7,
+        "n": 3481,
+        "method": "pit_empirical_quantile_fhs"
+      },
+      "standardized_return_shape": {
+        "mean_z2": 1.431,
+        "kurtosis": 12.83,
+        "skew": 1.052,
+        "implied_t_df": 4.6,
+        "n": 3610
+      }
+    },
+    "challengers": {
+      "har_rv_gk_normal": {
+        "n_common": 3536,
+        "brier_skill": 0.018768444552919372,
+        "champion_brier_skill_same_days": 0.03500059224098717,
+        "skill_diff_vs_champion": -0.0162,
+        "log_loss": 0.5859510948841432,
+        "status": "no_oos_edge",
+        "note": "HAR-RV(Corsi 2009) on Garman-Klass variance, expanding OLS, target-maturity purged; diagnostic only, not used for the displayed probability."
+      },
+      "har_rv_gk_scaled_normal": {
+        "n_common": 3407,
+        "brier_skill": 0.037871471626623965,
+        "champion_brier_skill_same_days": 0.03854888918515664,
+        "skill_diff_vs_champion": -0.0007,
+        "log_loss": 0.5829665308897661,
+        "status": "validated_oos_skill",
+        "note": "HAR-RV(Corsi 2009) on Garman-Klass variance, expanding OLS, target-maturity purged; diagnostic only, not used for the displayed probability."
       }
     },
     "symmetry_note": "零漂移正态下 P(涨≥2.5%) 与 P(跌≥2.5%) 相等: 该概率描述波动幅度而非方向"
@@ -68,110 +117,110 @@
   "ice_bin_reference": {
     "validation": {
       "method": "expanding_purged_nonoverlapping",
-      "n": 153,
+      "n": 335,
       "min_required": 60,
       "horizon": 10,
       "prior_strength": 20.0,
-      "brier": 0.19035697562330733,
-      "baseline_brier": 0.18959355843227094,
-      "brier_skill": -0.004026598779774071,
-      "log_loss": 0.5685489541215608,
-      "baseline_log_loss": 0.5674640406274036,
+      "brier": 0.20373765265994073,
+      "baseline_brier": 0.2005782436294444,
+      "brier_skill": -0.015751504117929915,
+      "log_loss": 0.5991392315174696,
+      "baseline_log_loss": 0.5918380493581437,
       "status": "no_oos_edge"
     },
     "bins": [
       {
         "bin": "0-20",
-        "n": 166,
-        "n_eff_overlap_adj": 16,
-        "hit_rate_10d": 34.9,
-        "ci_low": 28.1,
-        "ci_high": 42.5,
-        "ci_eff_low": 16.7,
-        "ci_eff_high": 59.0,
-        "mean_fwd10_pct": 1.32,
-        "mean_trade_ret_pct": 1.27,
-        "calibrated_prob": 34.2,
+        "n": 350,
+        "n_eff_overlap_adj": 35,
+        "hit_rate_10d": 38.6,
+        "ci_low": 33.6,
+        "ci_high": 43.8,
+        "ci_eff_low": 24.4,
+        "ci_eff_high": 55.1,
+        "mean_fwd10_pct": 1.69,
+        "mean_trade_ret_pct": 1.65,
+        "calibrated_prob": 38.0,
         "probability_status": "historical_estimate"
       },
       {
         "bin": "20-40",
-        "n": 495,
-        "n_eff_overlap_adj": 49,
-        "hit_rate_10d": 30.7,
-        "ci_low": 26.8,
-        "ci_high": 34.9,
-        "ci_eff_low": 19.6,
-        "ci_eff_high": 44.6,
-        "mean_fwd10_pct": 0.17,
-        "mean_trade_ret_pct": 0.2,
-        "calibrated_prob": 30.6,
+        "n": 1072,
+        "n_eff_overlap_adj": 107,
+        "hit_rate_10d": 27.6,
+        "ci_low": 25.0,
+        "ci_high": 30.4,
+        "ci_eff_low": 20.0,
+        "ci_eff_high": 36.7,
+        "mean_fwd10_pct": 0.23,
+        "mean_trade_ret_pct": 0.25,
+        "calibrated_prob": 27.6,
         "probability_status": "historical_estimate"
       },
       {
         "bin": "40-60",
-        "n": 622,
-        "n_eff_overlap_adj": 62,
+        "n": 1194,
+        "n_eff_overlap_adj": 119,
         "hit_rate_10d": 24.6,
-        "ci_low": 21.4,
-        "ci_high": 28.1,
-        "ci_eff_low": 15.6,
-        "ci_eff_high": 36.6,
-        "mean_fwd10_pct": 0.03,
-        "mean_trade_ret_pct": 0.09,
+        "ci_low": 22.3,
+        "ci_high": 27.1,
+        "ci_eff_low": 17.8,
+        "ci_eff_high": 33.1,
+        "mean_fwd10_pct": -0.27,
+        "mean_trade_ret_pct": -0.21,
         "calibrated_prob": 24.7,
         "probability_status": "historical_estimate"
       },
       {
         "bin": "60-80",
-        "n": 436,
-        "n_eff_overlap_adj": 43,
-        "hit_rate_10d": 25.5,
-        "ci_low": 21.6,
-        "ci_high": 29.7,
-        "ci_eff_low": 14.8,
-        "ci_eff_high": 40.1,
-        "mean_fwd10_pct": 0.18,
-        "mean_trade_ret_pct": 0.26,
-        "calibrated_prob": 25.6,
+        "n": 961,
+        "n_eff_overlap_adj": 96,
+        "hit_rate_10d": 25.2,
+        "ci_low": 22.5,
+        "ci_high": 28.0,
+        "ci_eff_low": 17.6,
+        "ci_eff_high": 34.7,
+        "mean_fwd10_pct": -0.33,
+        "mean_trade_ret_pct": -0.2,
+        "calibrated_prob": 25.2,
         "probability_status": "historical_estimate"
       },
       {
         "bin": "80-100",
-        "n": 93,
-        "n_eff_overlap_adj": 9,
-        "hit_rate_10d": 36.6,
-        "ci_low": 27.5,
-        "ci_high": 46.7,
-        "ci_eff_low": 13.9,
-        "ci_eff_high": 67.2,
-        "mean_fwd10_pct": 1.27,
-        "mean_trade_ret_pct": 1.17,
-        "calibrated_prob": 35.1,
+        "n": 234,
+        "n_eff_overlap_adj": 23,
+        "hit_rate_10d": 33.8,
+        "ci_low": 28.0,
+        "ci_high": 40.0,
+        "ci_eff_low": 18.0,
+        "ci_eff_high": 54.1,
+        "mean_fwd10_pct": 0.4,
+        "mean_trade_ret_pct": 0.5,
+        "calibrated_prob": 33.3,
         "probability_status": "historical_estimate"
       }
     ],
     "note": "冰点分分箱是描述性对照, 不再产出面板概率"
   },
-  "sample_days": 1812,
-  "baseline_rebound_hit_10d_pct": 28.0,
-  "baseline_mean_fwd10_pct": 0.29,
+  "sample_days": 3811,
+  "baseline_rebound_hit_10d_pct": 27.4,
+  "baseline_mean_fwd10_pct": 0.08,
   "rebound_threshold_pct": 2.5,
   "fwd_window": 10,
   "regime": {
     "bull_above_ma200": {
-      "n": 1086,
-      "rebound_hit_pct": 30.3,
+      "n": 1764,
+      "rebound_hit_pct": 29.0,
       "baseline_bin_hit_diff": null,
-      "extreme_n": 219,
-      "extreme_hit_pct": 36.1
+      "extreme_n": 296,
+      "extreme_hit_pct": 34.1
     },
     "bear_below_ma200": {
-      "n": 706,
-      "rebound_hit_pct": 24.1,
+      "n": 2027,
+      "rebound_hit_pct": 26.3,
       "baseline_bin_hit_diff": null,
-      "extreme_n": 310,
-      "extreme_hit_pct": 21.3
+      "extreme_n": 891,
+      "extreme_hit_pct": 24.6
     }
   },
   "feature_definition": {

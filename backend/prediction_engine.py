@@ -224,6 +224,23 @@ class PredictionEngine:
         bullish_prob = max(15.0, min(92.0, bullish_score))
         bearish_prob = round(100.0 - bullish_prob, 1)
 
+        # 客观破位检测：由于 ClusterEngine 将 < current_price 的价格带归为支撑，
+        # s_dist_pct 恒为 >= 0；真实破位需基于昨日收盘在均线/前低之上而今日有效跌破。
+        prev_d = df_daily_calc.iloc[-2] if len(df_daily_calc) >= 2 else last_d
+        prev_close = float(prev_d.get("close", current_price))
+        cur_ma20 = float(last_d.get("ma_20")) if pd.notna(last_d.get("ma_20")) else None
+        cur_ma60 = float(last_d.get("ma_60")) if pd.notna(last_d.get("ma_60")) else None
+        prev_low20 = float(df_daily_calc["low"].iloc[-21:-1].min()) if len(df_daily_calc) >= 21 else None
+        broke_ma20 = cur_ma20 is not None and prev_close > cur_ma20 and current_price < cur_ma20 * 0.995
+        broke_ma60 = cur_ma60 is not None and prev_close > cur_ma60 and current_price < cur_ma60 * 0.995
+        broke_low20 = (
+            prev_low20 is not None
+            and current_price < prev_low20
+            and current_price < float(last_d.get("open", current_price))
+            and (cur_ma20 is None or current_price < cur_ma20)
+        )
+        is_structural_breakdown = (s_dist_pct < 0) or broke_ma20 or broke_ma60 or broke_low20
+
         # 原有阈值原样保留；权重归一化后尚未重新验证，不是校准概率阈值。
         if bullish_score >= 75 and (s_dist_pct <= 3.0 or divergences.get("bullish_divergence")):
             signal_type = "BUY_SUPPORT_PULLBACK"
@@ -240,11 +257,11 @@ class PredictionEngine:
             signal_title = "⚠️ 触及强压力·减仓预警"
             signal_color = "#FF5252"
             signal_action = "风险预警：临近强阻力带且动能背离/超买，面临波段回落压力，建议逢高止盈锁定利润。"
-        elif bearish_score >= 65 and s_dist_pct < 0:
+        elif bearish_score >= 65 and is_structural_breakdown:
             signal_type = "SELL_BREAKDOWN"
             signal_title = "⛔ 破位止损·离场观望"
             signal_color = "#FF3366"
-            signal_action = "坚决止损：已有效跌破核心支撑带，短期均线空头排列，需严格执行纪律离场。"
+            signal_action = "坚决止损：已有效跌破关键均线或前低支撑结构，短期均线空头排列，需严格执行纪律离场。"
         else:
             signal_type = "HOLD_WATCH"
             signal_title = "⏳ 震荡蓄势·持股/观望"
@@ -254,14 +271,13 @@ class PredictionEngine:
         # -------------------------------------------------------------
         # 4. 生成结构化量化交易计划卡片 (Trade Plan) — 改进：ATR动态止损
         # -------------------------------------------------------------
-        atr_val = float(last_d.get("atr", current_price * 0.02))
+        raw_atr = last_d.get("atr", None)
+        atr_val = float(raw_atr) if (raw_atr is not None and pd.notna(raw_atr) and np.isfinite(float(raw_atr)) and float(raw_atr) > 0) else current_price * 0.02
 
         # 入场价格区间与止损
         # v2.5 (点时间评估 §14 止损扫描): 任何止损都会降低均值收益，且越紧越差；
-        # 原 max(S1×0.975, entry−2×ATR) 实际由 S1 腿主导，等效固定 -3%~-5%，10日触发率 60~70%，
-        # 每笔损失 1~1.6pp 期望且几乎不截断左尾 (跳空/跌停直接穿越)。
-        # 现规则: 止损下限为 entry − 3×ATR (10日触发率 ~11%，均值损失 ~0.17pp)，S1 腿只能把止损放得更宽，
-        # 不能收得更紧；单笔最大风险再以 -12% 兜底。
+        # 现规则: 止损下限为 entry − 3×ATR，S1 腿只能把止损放得更宽，不能收得更紧；
+        # 单笔最大风险以 -12% 兜底，且锚定 min(current_price, entry_low) 并确保止损严格低于 entry_low。
         if nearest_s:
             entry_low = round(nearest_s["center_price"] * 0.992, 2)
             entry_high = round(max(current_price * 1.003, nearest_s["center_price"] * 1.015), 2)
@@ -272,7 +288,11 @@ class PredictionEngine:
             entry_low = round(current_price * 0.985, 2)
             entry_high = round(current_price * 1.005, 2)
             stop_loss = current_price - PredictionEngine.SL_ATR_MULT * atr_val
-        stop_loss = round(max(stop_loss, current_price * (1 - PredictionEngine.SL_MAX_RISK_PCT / 100)), 2)
+        risk_anchor = min(current_price, entry_low)
+        stop_loss = max(stop_loss, risk_anchor * (1 - PredictionEngine.SL_MAX_RISK_PCT / 100))
+        if stop_loss >= entry_low:
+            stop_loss = entry_low * 0.98
+        stop_loss = round(stop_loss, 2)
 
         # 目标止盈价格 (第一目标位与第二目标位)
         # 成本经济学下限: 双向成本1%, 距现价<3%的目标净收益<2%, 而止损侧风险普遍>=3%,
@@ -311,10 +331,10 @@ class PredictionEngine:
         trade_plan = {
             "entry_range": [entry_low, entry_high],
             "target_tp1": tp_1,
-            "target_tp1_gain": f"+{expected_gain_pct:.1f}%",
+            "target_tp1_gain": f"{expected_gain_pct:+.1f}%",
             "target_tp2": tp_2,
             "stop_loss": stop_loss,
-            "stop_loss_risk": f"-{expected_loss_pct:.1f}%",
+            "stop_loss_risk": f"{-expected_loss_pct:+.1f}%" if expected_loss_pct < 0 else f"-{expected_loss_pct:.1f}%",
             "rr_ratio": rr_ratio,
             "rr_quality": "异常（止损位≥现价或无盈利空间，禁止入场）" if rr_ratio <= 0 else ("极佳 (≥3:1)" if rr_ratio >= 3.0 else ("良好 (≥2:1)" if rr_ratio >= 2.0 else "一般 (<2:1)")),
             "holding_period": "3 ~ 8 个交易日 (短线波段)" if bullish_score >= 70 else "1 ~ 3 个月 (中线波段)",
@@ -373,10 +393,11 @@ class PredictionEngine:
         # 判断市场体制
         last = df_daily.iloc[-1]
         c = float(last['close'])
-        ma20 = float(last.get('ma_20', c))
-        ma60 = float(last.get('ma_60', c))
-        atr = float(last.get('atr', c * 0.02))
-        kdj_j = float(last.get('kdj_j', 50))
+        ma20 = float(last['ma_20']) if 'ma_20' in last and pd.notna(last['ma_20']) else c
+        ma60 = float(last['ma_60']) if 'ma_60' in last and pd.notna(last['ma_60']) else c
+        raw_atr = last.get('atr', None)
+        atr = float(raw_atr) if (raw_atr is not None and pd.notna(raw_atr) and np.isfinite(float(raw_atr))) else c * 0.02
+        kdj_j = float(last['kdj_j']) if 'kdj_j' in last and pd.notna(last['kdj_j']) else 50.0
 
         # 周线趋势强度
         weekly_bullish = False
@@ -386,10 +407,11 @@ class PredictionEngine:
             if not df_w.empty:
                 w_last = df_w.iloc[-1]
                 w_c = float(w_last['close'])
-                w_ma20 = float(w_last.get('ma_20', w_c))
-                w_ma60 = float(w_last.get('ma_60', w_c))
-                weekly_bullish = w_c > w_ma20 > w_ma60
-                weekly_bearish = w_c < w_ma20 < w_ma60
+                w_ma20 = float(w_last['ma_20']) if 'ma_20' in w_last and pd.notna(w_last['ma_20']) else None
+                w_ma60 = float(w_last['ma_60']) if 'ma_60' in w_last and pd.notna(w_last['ma_60']) else None
+                if w_ma20 is not None and w_ma60 is not None:
+                    weekly_bullish = w_c > w_ma20 > w_ma60
+                    weekly_bearish = w_c < w_ma20 < w_ma60
 
         # 波动率体制 (ATR/Close): 高波动=趋势市, 低波动=震荡市
         atr_ratio = atr / (c + 1e-9)
@@ -461,11 +483,15 @@ class PredictionEngine:
             }
 
         df = df.copy()
+        opens = df['open'].values if 'open' in df.columns else df['close'].values
+        highs = df['high'].values if 'high' in df.columns else df['close'].values
         closes = df['close'].values
         lows = df['low'].values
         ma20 = df['ma_20'].values
+        ma60 = df['ma_60'].values if 'ma_60' in df.columns else np.full(len(df), np.nan)
         kdj_j = df['kdj_j'].values
         atrs = df['atr'].values if 'atr' in df.columns else np.full(len(df), 0.0)
+        is_ld = df['is_limit_down'].values if 'is_limit_down' in df.columns else np.zeros(len(df), dtype=bool)
 
         n = len(df)
         samples = []
@@ -477,35 +503,46 @@ class PredictionEngine:
         for i in range(30, n - 20):
             p = closes[i]
             m20 = ma20[i]
+            m60 = ma60[i]
             j_val = kdj_j[i]
 
-            # 匹配相似条件
+            # 匹配相似条件（NaN 指标显式判不匹配，杜绝早期窗口静默放行）
             match = True
             if is_near_support:
-                # 历史条件：价格在MA20附近（±2.5%）或跌破后反弹
-                if not (0.975 * m20 <= p <= 1.03 * m20):
+                if pd.isna(m20) or m20 <= 0 or not (0.975 * m20 <= p <= 1.03 * m20):
                     match = False
             if is_oversold:
-                if j_val > 45:
+                if pd.isna(j_val) or j_val > 45:
                     match = False
             if is_uptrend:
-                if df['ma_60'].iloc[i] > df['ma_20'].iloc[i]:
+                if pd.isna(m60) or pd.isna(m20) or m60 > m20:
                     match = False
 
             if match and (i - last_sample_i) >= MIN_SAMPLE_GAP:
-                # v2.2 路径依赖止损模拟: 持仓期间若盘中最低价触碰动态止损线则视为止损出局
+                # v2.2 路径依赖止损模拟: 考虑跳空低开滑点与一字跌停封板顺延
                 atr_i = float(atrs[i]) if pd.notna(atrs[i]) and atrs[i] > 0 else p * 0.02
                 stop_loss_price = p - PredictionEngine.SL_ATR_MULT * atr_i   # 与交易计划止损口径一致
 
                 def _path_aware_gain(horizon: int) -> float:
-                    """路径依赖收益: 先检查持仓期间是否触碰止损，再按终点结算"""
+                    """路径依赖收益: 检查持仓期间是否触碰止损（含跳空低开与一字跌停不可卖顺延），再按终点结算"""
+                    pending_stop = False
                     for t in range(1, horizon + 1):
-                        if i + t >= n:
+                        idx = i + t
+                        if idx >= n:
                             break
-                        if lows[i + t] <= stop_loss_price:
-                            # 盘中触碰止损线，以止损价结算 (实际滑点可能更差)
-                            return (stop_loss_price - p) / p * 100 - cost
-                    # 未触碰止损，按终点收盘价结算
+                        locked_down = bool(is_ld[idx]) and abs(float(highs[idx]) - float(lows[idx])) < 1e-6
+                        if pending_stop:
+                            if not locked_down:
+                                return (float(closes[idx]) - p) / p * 100 - cost
+                            continue
+                        if lows[idx] <= stop_loss_price:
+                            if locked_down:
+                                pending_stop = True
+                                continue
+                            # 若当日跳空低于止损位，按实际开盘价结算，避免低估跳空亏损
+                            exec_px = min(float(opens[idx]), stop_loss_price)
+                            return (exec_px - p) / p * 100 - cost
+                    # 未触碰止损或一直封板跌停至到期，按终点收盘价结算
                     end_idx = min(i + horizon, n - 1)
                     return (closes[end_idx] - p) / p * 100 - cost
 

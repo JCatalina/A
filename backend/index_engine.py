@@ -10,6 +10,8 @@ from typing import Dict, List, Any, Optional
 
 from indicator_engine import IndicatorEngine
 from cluster_engine import ClusterEngine
+from wave_engine import WaveEngine
+from core.http_client import throttled_request
 
 logger = logging.getLogger(__name__)
 
@@ -69,8 +71,9 @@ class IndexEngine:
         # 使用完整接口而非简化接口，获取完整OHLC
         url = f"http://qt.gtimg.cn/q={symbol}"
         try:
-            with self._http_lock:
-                resp = self.session.get(url, timeout=4)
+            with throttled_request(url):
+                with self._http_lock:
+                    resp = self.session.get(url, timeout=4)
             resp.encoding = "gbk"
             parts = resp.text.strip().split("~")
             if len(parts) >= 35:
@@ -99,42 +102,41 @@ class IndexEngine:
                     "volume": vol,
                     "amount": amount
                 }
-            elif len(parts) >= 6:
-                # 降级到简化接口格式
-                price = float(parts[3]) if parts[3] else 0.0
-                chg = float(parts[5]) if parts[5] else 0.0
-                vol = float(parts[6]) * 100 if parts[6] else 0.0
-                amount = float(parts[7]) * 10000 if len(parts) > 7 and parts[7] else 0.0
-                today_str = datetime.now().strftime("%Y-%m-%d")
-                return {
-                    "date": today_str,
-                    "open": price,
-                    "close": price,
-                    "high": price,
-                    "low": price,
-                    "change_pct": chg,
-                    "volume": vol,
-                    "amount": amount
-                }
+            # 完整接口响应段数不足 35 说明报文截断或异常，绝不按 s_ 简化接口错位解析
+            logger.warning(f"Index realtime quote malformed for {symbol}: len={len(parts)}")
         except Exception as e:
             logger.warning(f"Fetch index realtime quote error {symbol}: {e}")
         return None
 
-    def fetch_index_kline(self, symbol: str, scale: str, count: int = 150) -> pd.DataFrame:
+    def fetch_index_kline(
+        self,
+        symbol: str,
+        scale: str,
+        count: int = 150,
+        include_realtime: bool = True,
+        asof_date: Optional[str] = None,
+    ) -> pd.DataFrame:
         """
         获取指定周期的指数K线 (自动合并当日最新实时数据; v2.7 原始K线 TTL 缓存: 分时20s/日K60s/周K300s)
         scale: 30(30分钟), 60(60分钟), 240(日K), 1200(周K)
+        asof_date: 非空时禁用实时合并并严格截断至 <= asof_date (YYYY-MM-DD)
         """
-        key = (symbol, str(scale), count)
+        cutoff = str(asof_date).strip()[:10] if asof_date else None
+        merge_rt = bool(include_realtime and not cutoff)
+        key = (symbol, str(scale), count, merge_rt)
         cached = self._kline_cache.get(key)
         if cached and (time.time() - cached[0]) < self.KLINE_TTL.get(str(scale), 60):
-            return cached[1]
+            df_cached = cached[1]
+            if cutoff and not df_cached.empty:
+                return df_cached[df_cached["date"].astype(str).str[:10] <= cutoff].reset_index(drop=True).copy()
+            return df_cached.copy()
 
         url = f"http://money.finance.sina.com.cn/quotes_service/api/json_v2.php/CN_MarketData.getKLineData?symbol={symbol}&scale={scale}&ma=no&datalen={count}"
         df = pd.DataFrame()
         try:
-            with self._http_lock:
-                resp = self.session.get(url, timeout=6)
+            with throttled_request(url):
+                with self._http_lock:
+                    resp = self.session.get(url, timeout=6)
             if resp.status_code == 200:
                 raw_data = resp.json()
                 if raw_data and isinstance(raw_data, list):
@@ -168,8 +170,8 @@ class IndexEngine:
         except Exception as e:
             logger.error(f"Fetch index klines error {symbol} scale {scale}: {e}")
 
-        # 动态合并当日实时数据 (改进：使用完整OHLC)
-        if scale == "240" and not df.empty:
+        # 动态合并当日实时数据 (改进：使用完整OHLC；历史回放或禁用实时时跳过)
+        if merge_rt and scale == "240" and not df.empty:
             rt = self.fetch_index_realtime(symbol)
             if rt and rt["close"] > 0:
                 last_d = str(df["date"].iloc[-1]).split(" ")[0]
@@ -191,10 +193,16 @@ class IndexEngine:
                         df.loc[df.index[-1], "high"] = max(df["high"].iloc[-1], rt["high"])
                     if "low" in rt and rt["low"] > 0:
                         df.loc[df.index[-1], "low"] = min(df["low"].iloc[-1], rt["low"])
+                    if rt.get("volume", 0) > 0:
+                        df.loc[df.index[-1], "volume"] = rt["volume"]
+                    if "change_pct" in rt and rt["change_pct"] is not None:
+                        df.loc[df.index[-1], "change_pct"] = rt["change_pct"]
 
         if not df.empty:
-            self._kline_cache[key] = (time.time(), df)
-        return df
+            self._kline_cache[key] = (time.time(), df.copy())
+        if cutoff and not df.empty:
+            df = df[df["date"].astype(str).str[:10] <= cutoff].reset_index(drop=True)
+        return df.copy()
 
     def analyze_single_period(self, df: pd.DataFrame, period_name: str) -> Dict[str, Any]:
         """
@@ -221,16 +229,26 @@ class IndexEngine:
         prev_row = df_calc.iloc[-2] if len(df_calc) >= 2 else last_row
 
         c = float(last_row["close"])
-        ma20 = float(last_row.get("ma_20", c))
-        ma60 = float(last_row.get("ma_60", c))
-        dif = float(last_row.get("macd_dif", 0))
-        dea = float(last_row.get("macd_dea", 0))
-        hist = float(last_row.get("macd_hist", 0))
-        kdj_j = float(last_row.get("kdj_j", 50))
-        atr = float(last_row.get("atr", 10.0))
+        ma20_raw = last_row.get("ma_20", np.nan)
+        ma60_raw = last_row.get("ma_60", np.nan)
+        has_ma20 = pd.notna(ma20_raw) and np.isfinite(float(ma20_raw))
+        has_ma60 = pd.notna(ma60_raw) and np.isfinite(float(ma60_raw))
+        ma20 = float(ma20_raw) if has_ma20 else c
+        ma60 = float(ma60_raw) if has_ma60 else ma20
+        dif = float(last_row["macd_dif"]) if pd.notna(last_row.get("macd_dif")) else 0.0
+        dea = float(last_row["macd_dea"]) if pd.notna(last_row.get("macd_dea")) else 0.0
+        hist = float(last_row["macd_hist"]) if pd.notna(last_row.get("macd_hist")) else 0.0
+        kdj_j = float(last_row["kdj_j"]) if pd.notna(last_row.get("kdj_j")) else 50.0
+        atr_raw = last_row.get("atr", np.nan)
+        atr = float(atr_raw) if (pd.notna(atr_raw) and np.isfinite(float(atr_raw)) and float(atr_raw) > 0) else max(c * 0.01, 1e-6)
         vol = float(last_row["volume"])
-        vol_ma5 = float(last_row.get("vol_ma5", vol))
-        vol_ratio = round(vol / (vol_ma5 + 1e-9), 2)
+        # v3.0 口径统一: 量比 = 当根量 / 前5根均量(不含当根), 与 IndicatorEngine.vol_ratio 一致。
+        # 原实现分母含当根(vol/vol_ma5), 放量日被自身稀释、缩量日被自身抬高, 且与个股面板口径不同。
+        vr = last_row.get("vol_ratio", np.nan)
+        if pd.isna(vr):
+            vol_ma5_prev = float(last_row.get("vol_ma5_prev", np.nan))
+            vr = vol / vol_ma5_prev if np.isfinite(vol_ma5_prev) and vol_ma5_prev > 0 else 1.0
+        vol_ratio = round(float(vr), 2)
 
         # 1. 计算价格斜率 (ATR / 根)
         delta_p = (c - float(df_calc["close"].iloc[-5])) / 4.0 if len(df_calc) >= 5 else 0.0
@@ -241,13 +259,16 @@ class IndexEngine:
         # 2. 计算方向分 G (-1.0 到 +1.0)
         # v2.2: 将MA20/MA60位置判定从离散阶跃改为ATR标准化的连续平滑函数
         # 消除价格在均线附近窄幅波动时方向分抖动±0.60的问题
-        prev_hist = float(prev_row.get("macd_hist", 0) or 0)
+        prev_hist_raw = prev_row.get("macd_hist", 0.0)
+        prev_hist = float(prev_hist_raw) if pd.notna(prev_hist_raw) else 0.0
         g_score = 0.0
         atr_smooth = max(atr, c * 0.005)  # 防零保护
-        # MA20: 连续平滑评分 [-0.30, +0.30], 远离MA20时趋近满分
-        g_score += 0.30 * float(np.tanh((c - ma20) / (0.5 * atr_smooth)))
-        # MA60: 连续平滑评分 [-0.20, +0.20]
-        g_score += 0.20 * float(np.tanh((ma20 - ma60) / (0.5 * atr_smooth)))
+        # 样本 <60 根时 ma_60 为 NaN；若直接参与 tanh 会将 g_score 污染为 NaN 进而被 min(0.95, nan) 钳位为 +0.95
+        if has_ma20 and has_ma60:
+            g_score += 0.30 * float(np.tanh((c - ma20) / (0.5 * atr_smooth)))
+            g_score += 0.20 * float(np.tanh((ma20 - ma60) / (0.5 * atr_smooth)))
+        elif has_ma20:
+            g_score += 0.50 * float(np.tanh((c - ma20) / (0.5 * atr_smooth)))
         # MACD 项: hist = 2×(DIF−DEA)，"红柱"与"DIF>DEA"是同一条件，只能计一次。
         # 用红柱/绿柱的方向变化(发散/收敛)区分强弱，正负对称，量程 [-0.35, +0.35]
         if hist > 0:
@@ -257,6 +278,8 @@ class IndexEngine:
         if kdj_j < 30: g_score += 0.1 # 超卖酝酿
         elif kdj_j > 90: g_score -= 0.15 # 超买
 
+        if not np.isfinite(g_score):
+            g_score = 0.0
         g_score = max(-0.95, min(0.95, g_score))
         g_sign = "+" if g_score >= 0 else ""
         g_text = f"{g_sign}{g_score:.2f}"
@@ -376,10 +399,19 @@ class IndexEngine:
 
     @staticmethod
     def _format_kline_chart_data(df: pd.DataFrame, count: int = 90) -> List[Dict[str, Any]]:
-        """将K线DataFrame及其指标转换为前端ECharts图表格式"""
+        """将K线DataFrame及其指标转换为前端ECharts图表格式（含 BBI 与 7 类副图指标）"""
         if df.empty:
             return []
         chart_df = df.iloc[-count:].copy()
+
+        def _num(val: Any, ndigits: int = 2) -> Optional[float]:
+            if pd.notna(val):
+                try:
+                    return round(float(val), ndigits)
+                except (TypeError, ValueError):
+                    return None
+            return None
+
         kline_data = []
         for _, r in chart_df.iterrows():
             kline_data.append({
@@ -389,27 +421,57 @@ class IndexEngine:
                 "low": round(float(r["low"]), 2),
                 "high": round(float(r["high"]), 2),
                 "volume": round(float(r["volume"]), 0),
-                "ma5": round(float(r.get("ma_5", 0)), 2) if pd.notna(r.get("ma_5")) else None,
-                "ma20": round(float(r.get("ma_20", 0)), 2) if pd.notna(r.get("ma_20")) else None,
-                "ma60": round(float(r.get("ma_60", 0)), 2) if pd.notna(r.get("ma_60")) else None,
-                "boll_upper": round(float(r.get("boll_upper", 0)), 2) if pd.notna(r.get("boll_upper")) else None,
-                "boll_lower": round(float(r.get("boll_lower", 0)), 2) if pd.notna(r.get("boll_lower")) else None,
-                "macd_dif": round(float(r.get("macd_dif", 0)), 3) if pd.notna(r.get("macd_dif")) else 0,
-                "macd_dea": round(float(r.get("macd_dea", 0)), 3) if pd.notna(r.get("macd_dea")) else 0,
-                "macd_hist": round(float(r.get("macd_hist", 0)), 3) if pd.notna(r.get("macd_hist")) else 0
+                "ma5": _num(r.get("ma_5"), 2),
+                "ma20": _num(r.get("ma_20"), 2),
+                "ma60": _num(r.get("ma_60"), 2),
+                "bbi": _num(r.get("bbi"), 2),
+                "boll_upper": _num(r.get("boll_upper"), 2),
+                "boll_lower": _num(r.get("boll_lower"), 2),
+                "macd_dif": _num(r.get("macd_dif"), 3) or 0,
+                "macd_dea": _num(r.get("macd_dea"), 3) or 0,
+                "macd_hist": _num(r.get("macd_hist"), 3) or 0,
+                "kdj_k": _num(r.get("kdj_k"), 2),
+                "kdj_d": _num(r.get("kdj_d"), 2),
+                "kdj_j": _num(r.get("kdj_j"), 2),
+                "skdj_k": _num(r.get("skdj_k"), 2),
+                "skdj_d": _num(r.get("skdj_d"), 2),
+                "dmi_pdi": _num(r.get("dmi_pdi"), 2),
+                "dmi_mdi": _num(r.get("dmi_mdi"), 2),
+                "dmi_adx": _num(r.get("dmi_adx"), 2),
+                "dmi_adxr": _num(r.get("dmi_adxr"), 2),
+                "mfi": _num(r.get("mfi"), 2),
+                "obv": _num(r.get("obv"), 0),
             })
         return kline_data
 
-    def analyze_index_macro(self, symbol: str = "sh000001", scale: str = "240") -> Dict[str, Any]:
+    def analyze_index_macro(
+        self,
+        symbol: str = "sh000001",
+        scale: str = "240",
+        asof_date: Optional[str] = None,
+    ) -> Dict[str, Any]:
         """
         大盘研判总入口 (v2.7 stale-while-revalidate):
         - 结果 TTL 内直接返回; 过期先立即返回旧结果, 后台线程刷新 (切 tab 不阻塞);
         - 原始K线另有分级 TTL 缓存, 指标计算永远在缓存之上实时进行 (数据抓取与计算分离)。
+        - asof_date (YYYY-MM-DD) 非空时进行历史交易日点时间回放，单独按键缓存，不污染实时缓存。
         """
         symbol = symbol.strip().lower()
         if symbol not in self.META_MAP:
             symbol = self.DEFAULT_SYMBOL
         scale = str(scale)
+        asof = str(asof_date).strip()[:10] if asof_date else None
+
+        if asof:
+            cache_key = f"{symbol}:{scale}:asof:{asof}"
+            cached = self._macro_cache.get(cache_key)
+            if cached and (time.time() - cached[0]) < 3600:
+                return cached[1]
+            res = self._analyze_sync(symbol, scale, asof_date=asof)
+            if res:
+                self._macro_cache[cache_key] = (time.time(), res)
+            return res
+
         cache_ttl = self.KLINE_TTL.get(scale, 60)
         cache_key = f"{symbol}:{scale}"
 
@@ -446,27 +508,42 @@ class IndexEngine:
 
         threading.Thread(target=_run, name=f"macro-refresh-{cache_key}", daemon=True).start()
 
-    def _analyze_sync(self, symbol: str, scale: str) -> Dict[str, Any]:
-        """同步计算大盘研判 (无缓存逻辑): 拉取四大周期K线 + 指标/聚类/结论"""
+    def _analyze_sync(self, symbol: str, scale: str, asof_date: Optional[str] = None) -> Dict[str, Any]:
+        """同步计算大盘研判 (无缓存逻辑): 拉取四大周期K线 + 指标/聚类/结论；asof_date 非空时严格截至该日收盘。"""
         meta = self.META_MAP[symbol]
+        asof = str(asof_date).strip()[:10] if asof_date else None
 
         # 1. 获取四大周期K线 (v2.6: 60分100→130根、周K120→260根, 保证MA120/MA250为真实窗口而非expanding伪值)
-        counts = self.PERIOD_COUNTS
-        df_30m = self.fetch_index_kline(symbol, scale="30", count=counts["30"])
-        df_60m = self.fetch_index_kline(symbol, scale="60", count=counts["60"])
-        df_daily = self.fetch_index_kline(symbol, scale="240", count=counts["240"])
-        df_weekly = self.fetch_index_kline(symbol, scale="1200", count=counts["1200"])
+        counts = dict(self.PERIOD_COUNTS)
+        if asof:
+            counts["30"] = max(counts.get("30", 120), 320)
+            counts["60"] = max(counts.get("60", 130), 260)
+            counts["240"] = max(counts.get("240", 250), 400)
+            counts["1200"] = max(counts.get("1200", 260), 300)
+            df_30m = self.fetch_index_kline(symbol, scale="30", count=counts["30"], include_realtime=False, asof_date=asof)
+            df_60m = self.fetch_index_kline(symbol, scale="60", count=counts["60"], include_realtime=False, asof_date=asof)
+            df_daily = self.fetch_index_kline(symbol, scale="240", count=counts["240"], include_realtime=False, asof_date=asof)
+            df_weekly = self.fetch_index_kline(symbol, scale="1200", count=counts["1200"], include_realtime=False, asof_date=asof)
+        else:
+            df_30m = self.fetch_index_kline(symbol, scale="30", count=counts["30"])
+            df_60m = self.fetch_index_kline(symbol, scale="60", count=counts["60"])
+            df_daily = self.fetch_index_kline(symbol, scale="240", count=counts["240"])
+            df_weekly = self.fetch_index_kline(symbol, scale="1200", count=counts["1200"])
 
         if df_daily.empty:
             return {}
 
-        rt = self.fetch_index_realtime(symbol)
-        if rt and rt["close"] > 0:
-            current_price = float(rt["close"])
-            change_pct = float(rt["change_pct"])
-        else:
+        if asof:
             current_price = float(df_daily["close"].iloc[-1])
             change_pct = round(float(df_daily["change_pct"].iloc[-1]), 2)
+        else:
+            rt = self.fetch_index_realtime(symbol)
+            if rt and rt["close"] > 0:
+                current_price = float(rt["close"])
+                change_pct = float(rt["change_pct"])
+            else:
+                current_price = float(df_daily["close"].iloc[-1])
+                change_pct = round(float(df_daily["change_pct"].iloc[-1]), 2)
 
         # 2. 计算各周期全套指标与支撑/压力价格带 (v2.3: 引入 60分钟分时波段共振)
         ind_daily = IndicatorEngine.calculate_all_indicators(df_daily)
@@ -552,7 +629,7 @@ class IndexEngine:
             },
             "compare_prev": {
                 "title": "相较上一收盘对比",
-                "content": f"今日收盘 {current_price:.2f} 点 ({'+' if change_pct >= 0 else ''}{change_pct}%)。"
+                "content": f"{f'{asof} 收盘' if asof else '今日收盘'} {current_price:.2f} 点 ({'+' if change_pct >= 0 else ''}{change_pct}%)。"
                            f"日线方向分变化为 {period_daily['direction_score']}，斜率 {period_daily['slope_text']}，短线动能{'有所改善' if change_pct >= 0 else '出现回踩'}。"
             },
             "next_step": {
@@ -562,6 +639,15 @@ class IndexEngine:
                            f"3. 保持'大周期定仓位、小周期找节拍'的纪律，不盲目追涨杀跌。"
             }
         }
+
+        if asof:
+            for pname, df_p, p_dict in (
+                ("30分钟", df_30m, period_30m),
+                ("60分钟", df_60m, period_60m),
+            ):
+                if df_p.empty or len(df_p) < 15:
+                    p_dict["status_tag"] = "历史分时超窗"
+                    p_dict["status_desc"] = f"{pname}超出约30日分时回溯窗口，日线与周线完整有效"
 
         # 5. 格式化四大周期图表数据
         all_kline_data = {
@@ -574,6 +660,13 @@ class IndexEngine:
         selected_kline_data = all_kline_data.get(scale, all_kline_data["240"])
         if not selected_kline_data:
             selected_kline_data = all_kline_data["240"]
+
+        # 5b. 各周期艾略特波浪结构与 ABC 点位测算 (纯基于对应图表 K 线窗口，供前端按需开关展示)
+        all_wave_data = {
+            k: WaveEngine.analyze_waves(rows, price_decimals=2, scale_hint=k)
+            for k, rows in all_kline_data.items()
+        }
+        selected_wave_data = all_wave_data.get(scale) or all_wave_data["240"]
 
         # 6. 多周期方向摘要 (供前端 MRDI 决策矩阵直接使用，避免前端按错误结构解析 periods 数组)
         df_daily_ind = ind_daily.get("df", df_daily)
@@ -590,6 +683,7 @@ class IndexEngine:
                     "status_tag": period_30m["status_tag"], "detail": period_30m["status_desc"]},
         }
 
+        actual_asof = str(df_daily["date"].iloc[-1])[:10]
         res = {
             # 完整日K (约250根)，供 MRDI 等需要长窗口的指标/分位数计算使用；kline_data 仅为图表截断的90根
             "daily_kline_full": self._format_kline_chart_data(df_daily_ind, len(df_daily_ind)),
@@ -599,12 +693,16 @@ class IndexEngine:
             "desc": meta["desc"],
             "current_price": current_price,
             "change_pct": change_pct,
-            "update_time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "update_time": f"{actual_asof} 收盘回放" if asof else datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "asof_date": actual_asof,
+            "is_replay": bool(asof),
             "conclusion": conclusion,
             "periods": [period_30m, period_60m, period_daily, period_weekly],
             "clustered_levels": clustered_levels,
             "kline_data": selected_kline_data,
             "all_kline_data": all_kline_data,
+            "wave_data": selected_wave_data,
+            "all_wave_data": all_wave_data,
             "scale": scale
         }
         return res

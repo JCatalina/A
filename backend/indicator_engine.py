@@ -5,7 +5,8 @@ from typing import Dict, List, Tuple, Any, Optional
 class IndicatorEngine:
     """
     多维技术指标与特征计算引擎
-    涵盖：筹码分布、形态几何与斐波那契、动态均线与通道、量价动量与背离
+    涵盖：筹码分布、形态几何与斐波那契、动态均线与通道、BBI/SKDJ 多空快慢线、
+    DMI/ADX 趋势强度、OBV/MFI 量价动量与背离
     """
 
     @staticmethod
@@ -25,6 +26,14 @@ class IndicatorEngine:
         df['ema_12'] = df['close'].ewm(span=12, adjust=False).mean()
         df['ema_26'] = df['close'].ewm(span=26, adjust=False).mean()
 
+        # 1b. BBI 多空指标 (3, 6, 12, 24): 四均线算术合成一条多空线, 主图叠加辅助判断牛熊
+        df['bbi'] = (
+            df['close'].rolling(window=3).mean()
+            + df['close'].rolling(window=6).mean()
+            + df['close'].rolling(window=12).mean()
+            + df['close'].rolling(window=24).mean()
+        ) / 4.0
+
         # 2. 布林带 (Bollinger Bands, 20, 2)
         df['boll_mid'] = df['ma_20']
         df['boll_std'] = df['close'].rolling(window=20).std()
@@ -37,11 +46,11 @@ class IndicatorEngine:
         df['macd_dea'] = df['macd_dif'].ewm(span=9, adjust=False).mean()
         df['macd_hist'] = (df['macd_dif'] - df['macd_dea']) * 2
 
-        # 4. KDJ 计算 (9, 3, 3)
+        # 4. KDJ 计算 (9, 3, 3) — 零振幅(一字板/平盘)退回中性 50，避免误判极度超卖
         low_min = df['low'].rolling(window=9).min()
         high_max = df['high'].rolling(window=9).max()
-        rsv = (df['close'] - low_min) / (high_max - low_min + 1e-9) * 100
-        rsv = rsv.fillna(50)
+        hl_span = (high_max - low_min).replace(0.0, np.nan)
+        rsv = ((df['close'] - low_min) / hl_span * 100).fillna(50.0)
         
         k_list = []
         d_list = []
@@ -57,13 +66,25 @@ class IndicatorEngine:
         df['kdj_d'] = d_list
         df['kdj_j'] = [3 * k_val - 2 * d_val for k_val, d_val in zip(k_list, d_list)]
 
+        # 4b. SKDJ 慢速随机指标 (通达信口径 N=9, M=3): RSV 与 K 均经 EMA(3) 双重平滑, D=MA(K,3)
+        # 相比 KDJ 的 2/3-1/3 递推更稳更慢, 短线假信号少, 适合波段持仓观察; J 线为通用扩展仅作展示
+        raw_skdj = ((df['close'] - low_min) / hl_span * 100).fillna(50.0)
+        skdj_k = raw_skdj.ewm(span=3, adjust=False).mean().ewm(span=3, adjust=False).mean()
+        df['skdj_k'] = skdj_k
+        df['skdj_d'] = skdj_k.rolling(window=3).mean()
+        df['skdj_j'] = 3.0 * df['skdj_k'] - 2.0 * df['skdj_d']
+
         # 5. RSI 计算 (6, 12, 24)
+        # v3.0 口径修正: 原实现为 Cutler RSI (简单均值), 与 Wilder 原始定义及通达信/同花顺
+        # RSI = SMA(MAX(C-LC,0),N,1) / SMA(ABS(C-LC),N,1) * 100 不一致 (SMA(X,N,1) 即 alpha=1/N 的
+        # 递推平滑)。两者在极值附近可差 5~10 点, 直接影响 rsi6_lt20 等阈值条件。
+        delta = df['close'].diff()
+        gain_raw = delta.clip(lower=0)
+        loss_raw = (-delta).clip(lower=0)
         for n in [6, 12, 24]:
-            delta = df['close'].diff()
-            gain = (delta.where(delta > 0, 0)).rolling(window=n).mean()
-            loss = (-delta.where(delta < 0, 0)).rolling(window=n).mean()
-            rs = gain / (loss + 1e-9)
-            df[f'rsi_{n}'] = 100 - (100 / (1 + rs))
+            gain = gain_raw.ewm(alpha=1.0 / n, adjust=False, min_periods=n).mean()
+            loss = loss_raw.ewm(alpha=1.0 / n, adjust=False, min_periods=n).mean()
+            df[f'rsi_{n}'] = 100.0 * gain / (gain + loss + 1e-12)
 
         # 6. ATR 真实波幅 (14)
         prev_close = df['close'].shift(1)
@@ -73,12 +94,45 @@ class IndicatorEngine:
         tr = pd.concat([tr1, tr2, tr3], axis=1).max(axis=1)
         df['atr'] = tr.rolling(window=14).mean().fillna(tr)
 
+        # 6b. DMI 趋势强度 (通达信口径 N=14, M=6): +DI/-DI 方向线与 ADX/ADXR 趋势强度
+        # Wilder 递推平滑 ewm(alpha=1/N) 与全系统 RSI 口径一致; ADX 量化趋势强度, 区分
+        # 趋势市(ADX 高位)与震荡市(ADX 低位), ADXR 为 ADX 的 6 日位移折中
+        up_move = df['high'].diff()
+        down_move = -df['low'].diff()
+        pdm = up_move.where((up_move > 0) & (up_move > down_move), 0.0)
+        mdm = down_move.where((down_move > 0) & (down_move > up_move), 0.0)
+        tr14 = tr.ewm(alpha=1.0 / 14, adjust=False).mean()
+        pdm14 = pdm.ewm(alpha=1.0 / 14, adjust=False).mean()
+        mdm14 = mdm.ewm(alpha=1.0 / 14, adjust=False).mean()
+        df['dmi_pdi'] = (100.0 * pdm14 / tr14.replace(0, np.nan)).fillna(0.0)
+        df['dmi_mdi'] = (100.0 * mdm14 / tr14.replace(0, np.nan)).fillna(0.0)
+        dx_sum = (df['dmi_pdi'] + df['dmi_mdi']).replace(0, np.nan)
+        dx = 100.0 * (df['dmi_pdi'] - df['dmi_mdi']).abs() / dx_sum
+        df['dmi_adx'] = dx.ewm(alpha=1.0 / 6, adjust=False).mean().fillna(0.0)
+        df['dmi_adxr'] = (df['dmi_adx'] + df['dmi_adx'].shift(6)) / 2.0
+
         # 7. 成交量均线
         df['vol_ma5'] = df['volume'].rolling(window=5).mean()
         df['vol_ma10'] = df['volume'].rolling(window=10).mean()
-        # 量比口径: 当日成交量 / 前5日均量(不含当日)，避免当日量稀释分母
+        # 量比口径: 当日成交量 / 前5日均量(不含当日)，分母为0(停牌复牌)时回退1.0防止1e16爆表
         df['vol_ma5_prev'] = df['vol_ma5'].shift(1)
-        df['vol_ratio'] = (df['volume'] / (df['vol_ma5_prev'] + 1e-9)).fillna(1.0)
+        df['vol_ratio'] = (df['volume'] / df['vol_ma5_prev'].replace(0.0, np.nan)).fillna(1.0)
+
+        # 7b. OBV 能量潮与 MFI 资金流量指标 (通达信口径 N=14)
+        # OBV: 按收盘涨跌方向累加成交量, 观察量价配合与背离; 绝对值随源数据单位(手/股)
+        # 缩放, 只看形态趋势不看绝对数值
+        df['obv'] = (np.sign(df['close'].diff().fillna(0.0)) * df['volume']).cumsum()
+        # MFI: 典型价格正/负资金流 14 日滚动和之比, 0-100, 50 为中性;
+        # 相对 RSI 加入成交量加权, 对放量滞涨/缩量回调更敏感
+        tp = (df['high'] + df['low'] + df['close']) / 3.0
+        tp_prev = tp.shift(1)
+        pos_flow = tp.where(tp > tp_prev, 0.0) * df['volume']
+        neg_flow = tp.where(tp < tp_prev, 0.0) * df['volume']
+        pos14 = pos_flow.rolling(window=14).sum()
+        neg14 = neg_flow.rolling(window=14).sum()
+        # neg14=0 且 pos14>0 → 100 (无可比负流); 两侧均无流或窗口不足 → 中性 50
+        mfi = 100.0 - 100.0 / (1.0 + pos14 / neg14.replace(0.0, np.nan))
+        df['mfi'] = mfi.fillna(pd.Series(np.where(pos14.values > 0, 100.0, 50.0), index=pos14.index))
 
         # 8. 背离检测 (Divergence) — 改进：同时检测DIF极值点
         divergences = IndicatorEngine.detect_macd_divergence(df)
@@ -358,18 +412,19 @@ class IndicatorEngine:
         bearish_detail = ""
 
         # v2.2: 统一的极值点检测，包含左侧单边确认（解决前视偏误）
+        MAX_DIV_RECENCY = 8  # 第二极值点必须在最近8根K线内，防止30日前过期背离持续触发
+
         def _find_pivots_min(values):
             """找局部极小值：完整确认(前后各3根) + 末端左侧单边确认"""
             pivots = []
-            # 完整双侧确认区域: [2, n-3)
-            for i in range(2, n_sub - 2):
-                if values[i] <= min(values[max(0, i-3):i+4]):
+            # 完整双侧确认区域: [3, n-3)
+            for i in range(3, max(3, n_sub - 3)):
+                if values[i] <= min(values[i - 3:i + 4]):
                     pivots.append((i, True))  # (index, is_confirmed)
-            # v2.2 末端左侧单边确认: 最后2根K线仅用左侧3根验证
-            for i in range(max(2, n_sub - 2), n_sub):
-                left_window = values[max(0, i-3):i]
+            # v2.2 末端左侧单边确认: 最后3根K线仅用左侧3根验证
+            for i in range(max(3, n_sub - 3), n_sub):
+                left_window = values[max(0, i - 3):i]
                 if len(left_window) > 0 and values[i] <= min(left_window):
-                    # 确保不与已确认极值重复
                     if not pivots or pivots[-1][0] != i:
                         pivots.append((i, False))  # 未完全确认
             return pivots
@@ -377,11 +432,11 @@ class IndicatorEngine:
         def _find_pivots_max(values):
             """找局部极大值：完整确认(前后各3根) + 末端左侧单边确认"""
             pivots = []
-            for i in range(2, n_sub - 2):
-                if values[i] >= max(values[max(0, i-3):i+4]):
+            for i in range(3, max(3, n_sub - 3)):
+                if values[i] >= max(values[i - 3:i + 4]):
                     pivots.append((i, True))
-            for i in range(max(2, n_sub - 2), n_sub):
-                left_window = values[max(0, i-3):i]
+            for i in range(max(3, n_sub - 3), n_sub):
+                left_window = values[max(0, i - 3):i]
                 if len(left_window) > 0 and values[i] >= max(left_window):
                     if not pivots or pivots[-1][0] != i:
                         pivots.append((i, False))
@@ -391,44 +446,46 @@ class IndicatorEngine:
         price_min_pivots = _find_pivots_min(closes)
         if len(price_min_pivots) >= 2:
             i2, i2_confirmed = price_min_pivots[-1]
-            i1_candidates = [(idx, conf) for idx, conf in price_min_pivots[:-1]
-                             if i2 - idx >= MIN_PIVOT_GAP]
-            if i1_candidates:
-                i1, _ = i1_candidates[-1]
-                dif_at_p1 = min(difs[max(0, i1-3):min(n_sub, i1+4)])
-                # 对末端未确认极值，DIF搜索范围仅用左侧
-                if i2_confirmed:
-                    dif_at_p2 = min(difs[max(0, i2-3):min(n_sub, i2+4)])
-                else:
-                    dif_at_p2 = min(difs[max(0, i2-3):i2+1])
-                # 未确认极值使用更严格的阈值（×1.5），降低假阳性
-                effective_eps = dif_eps * 1.5 if not i2_confirmed else dif_eps
-                if closes[i2] <= closes[i1] * 1.01 and dif_at_p2 > dif_at_p1 + effective_eps:
-                    bullish_div = True
-                    confirm_tag = "" if i2_confirmed else "（待确认）"
-                    bullish_detail = (f"日K底背离{confirm_tag}：{dates[i2]} 价格探底 {closes[i2]:.2f} "
-                                      f"与 {dates[i1]} ({closes[i1]:.2f}) 形成双底，"
-                                      f"DIF动量背离走强 ({dif_at_p2:.3f} > {dif_at_p1:.3f})")
+            if (n_sub - 1 - i2) <= MAX_DIV_RECENCY:
+                i1_candidates = [(idx, conf) for idx, conf in price_min_pivots[:-1]
+                                 if i2 - idx >= MIN_PIVOT_GAP]
+                if i1_candidates:
+                    i1, _ = i1_candidates[-1]
+                    dif_at_p1 = min(difs[max(0, i1-3):min(n_sub, i1+4)])
+                    # 对末端未确认极值，DIF搜索范围仅用左侧
+                    if i2_confirmed:
+                        dif_at_p2 = min(difs[max(0, i2-3):min(n_sub, i2+4)])
+                    else:
+                        dif_at_p2 = min(difs[max(0, i2-3):i2+1])
+                    # 未确认极值使用更严格的阈值（×1.5），降低假阳性
+                    effective_eps = dif_eps * 1.5 if not i2_confirmed else dif_eps
+                    if closes[i2] <= closes[i1] * 1.01 and dif_at_p2 > dif_at_p1 + effective_eps:
+                        bullish_div = True
+                        confirm_tag = "" if i2_confirmed else "（待确认）"
+                        bullish_detail = (f"日K底背离{confirm_tag}：{dates[i2]} 价格探底 {closes[i2]:.2f} "
+                                          f"与 {dates[i1]} ({closes[i1]:.2f}) 形成双底，"
+                                          f"DIF动量背离走强 ({dif_at_p2:.3f} > {dif_at_p1:.3f})")
 
         # 顶背离检测
         price_max_pivots = _find_pivots_max(closes)
         if len(price_max_pivots) >= 2:
             j2, j2_confirmed = price_max_pivots[-1]
-            j1_candidates = [(idx, conf) for idx, conf in price_max_pivots[:-1]
-                             if j2 - idx >= MIN_PIVOT_GAP]
-            if j1_candidates:
-                j1, _ = j1_candidates[-1]
-                dif_at_j1 = max(difs[max(0, j1-3):min(n_sub, j1+4)])
-                if j2_confirmed:
-                    dif_at_j2 = max(difs[max(0, j2-3):min(n_sub, j2+4)])
-                else:
-                    dif_at_j2 = max(difs[max(0, j2-3):j2+1])
-                effective_eps = dif_eps * 1.5 if not j2_confirmed else dif_eps
-                if closes[j2] >= closes[j1] * 0.99 and dif_at_j2 < dif_at_j1 - effective_eps:
-                    bearish_div = True
-                    confirm_tag = "" if j2_confirmed else "（待确认）"
-                    bearish_detail = (f"日K顶背离{confirm_tag}：{dates[j2]} 价格冲高 {closes[j2]:.2f} "
-                                      f"但DIF动能衰减 ({dif_at_j2:.3f} < {dif_at_j1:.3f})")
+            if (n_sub - 1 - j2) <= MAX_DIV_RECENCY:
+                j1_candidates = [(idx, conf) for idx, conf in price_max_pivots[:-1]
+                                 if j2 - idx >= MIN_PIVOT_GAP]
+                if j1_candidates:
+                    j1, _ = j1_candidates[-1]
+                    dif_at_j1 = max(difs[max(0, j1-3):min(n_sub, j1+4)])
+                    if j2_confirmed:
+                        dif_at_j2 = max(difs[max(0, j2-3):min(n_sub, j2+4)])
+                    else:
+                        dif_at_j2 = max(difs[max(0, j2-3):j2+1])
+                    effective_eps = dif_eps * 1.5 if not j2_confirmed else dif_eps
+                    if closes[j2] >= closes[j1] * 0.99 and dif_at_j2 < dif_at_j1 - effective_eps:
+                        bearish_div = True
+                        confirm_tag = "" if j2_confirmed else "（待确认）"
+                        bearish_detail = (f"日K顶背离{confirm_tag}：{dates[j2]} 价格冲高 {closes[j2]:.2f} "
+                                          f"但DIF动能衰减 ({dif_at_j2:.3f} < {dif_at_j1:.3f})")
 
         return {
             "bullish_divergence": bullish_div,
@@ -506,7 +563,8 @@ class IndicatorEngine:
         chg = float(last.get('change_pct', 0))
 
         # 量比口径: vol_ratio 已在指标计算中定义为 当日量/前5日均量(不含当日)
-        vol_ratio = float(last.get('vol_ratio', 1.0) or 1.0)
+        raw_vr = last.get('vol_ratio', 1.0)
+        vol_ratio = float(raw_vr) if pd.notna(raw_vr) else 1.0
 
         # 放量突破: Vol >= 1.8 × 前5日均量 且涨幅 > 2%
         is_volume_breakout = vol_ratio >= 1.8 and chg > 2.0
@@ -523,17 +581,18 @@ class IndicatorEngine:
             vol_first = float(recent['volume'].iloc[0])
             vol_last = float(recent['volume'].iloc[-1])
 
-            price_up = close_last > close_first
-            vol_down = vol_last < vol_first * 0.75
-            price_down = close_last < close_first
-            vol_up = vol_last > vol_first * 1.3
+            if vol_first > 0 and vol_last >= 0:
+                price_up = close_last > close_first
+                vol_down = vol_last < vol_first * 0.75
+                price_down = close_last < close_first
+                vol_up = vol_last > vol_first * 1.3
 
-            if price_up and vol_down:
-                volume_price_divergence = "bearish_vp_divergence"  # 放量滞涨→警惕
-            elif price_down and vol_up:
-                volume_price_divergence = "panic_selling"  # 放量下跌→恐慌抛售
-            elif price_down and vol_down:
-                volume_price_divergence = "bullish_vp_divergence"  # 缩量下跌→卖压耗尽
+                if price_up and vol_down:
+                    volume_price_divergence = "bearish_vp_divergence"  # 放量滞涨→警惕
+                elif price_down and vol_up:
+                    volume_price_divergence = "panic_selling"  # 放量下跌→恐慌抛售
+                elif price_down and vol_down:
+                    volume_price_divergence = "bullish_vp_divergence"  # 缩量下跌→卖压耗尽
 
         # 连续放量天数 (vol_ratio 已排除当日口径，>1.5 计为放量)
         consecutive_heavy_vol = 0

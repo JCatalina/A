@@ -1,44 +1,77 @@
-import os
-import logging
-import threading
-from contextlib import asynccontextmanager
-from typing import Optional, Literal
-from fastapi import FastAPI, Query, BackgroundTasks
-from fastapi.middleware.cors import CORSMiddleware
-from fastapi.staticfiles import StaticFiles
-from fastapi.responses import FileResponse, JSONResponse
+"""
+FastAPI 应用主入口与模块化装配层 (v4.0.0)
+"""
+from __future__ import annotations
 
-from data_fetcher import DataFetcher
-from scanner_engine import ScannerEngine
-from index_engine import IndexEngine
-from us_index_engine import USIndexEngine
-from ice_engine import IceEngine
+import logging
+import os
+from contextlib import asynccontextmanager
+
+from fastapi import FastAPI, Request
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
+from fastapi.staticfiles import StaticFiles
+
+from core.auth import SESSION_COOKIE_NAME, verify_session_token
+from core.runtime import FRONTEND_DIR, services, start_prewarm_threads
+from routers.auth_router import router as auth_router
+from routers.intraday_router import router as intraday_router
+from routers.macro_router import router as macro_router
+from routers.news_router import router as news_router
+from routers.report_router import router as report_router
+from routers.stock_router import router as stock_router
+from routers.watchlist_router import router as watchlist_router
 from scheduler import RefreshScheduler
+
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(name)s - %(levelname)s - %(message)s")
 logger = logging.getLogger("A-Stock-Quant-Server")
+
+# 向后兼容别名引用
+data_fetcher = services.data_fetcher
+factor_engine = services.factor_engine
+scanner_engine = services.scanner_engine
+index_engine = services.index_engine
+us_index_engine = services.us_index_engine
+ice_engine = services.ice_engine
+news_engine = services.news_engine
+market_report = services.market_report
+intraday_engine = services.intraday_engine
+prediction_journal = services.prediction_journal
+resonance_engine = services.resonance_engine
+rebound_picks_engine = services.rebound_picks_engine
+volume_pulse_engine = services.volume_pulse_engine
+bottom_signal_engine = services.bottom_signal_engine
 
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    # v2.6: 演示数据预填充转后台线程, 避免首个 /api/screener/results 请求同步阻塞数十秒
-    threading.Thread(target=scanner_engine.ensure_demo_results, daemon=True, name="demo-prewarm").start()
-    # v2.6: 冰点反弹校准表预热 (四个指数各自独立校准, 磁盘有缓存则秒级)
-    threading.Thread(target=ice_engine.warm_all, daemon=True, name="ice-prewarm").start()
-    # v2.7: 大盘四大指数 x 四大周期原始K线预热, 首次切换 index tab 即命中缓存
-    threading.Thread(target=index_engine.warm_all, daemon=True, name="index-prewarm").start()
-    # v2.9: 美股四大指数 x 日/周/月三周期预热, 首次切换 us tab 即命中缓存
-    threading.Thread(target=us_index_engine.warm_all, daemon=True, name="us-index-prewarm").start()
-    # v2.8: 常驻后台调度器 — 盘中分钟级保活 + 盘后自动扫描/校准, 服务不重启数据也常新
-    _scheduler = RefreshScheduler(data_fetcher, scanner_engine, index_engine, ice_engine)
+    start_prewarm_threads(services)
+    _scheduler = RefreshScheduler(
+        services.data_fetcher,
+        services.scanner_engine,
+        services.index_engine,
+        services.ice_engine,
+        services.factor_engine,
+        services.news_engine,
+        services.market_report,
+        intraday_engine=services.intraday_engine,
+        prediction_journal=services.prediction_journal,
+        resonance_engine=services.resonance_engine,
+        rebound_picks_engine=services.rebound_picks_engine,
+        volume_pulse_engine=services.volume_pulse_engine,
+        atlas_picker_engine=services.atlas_picker_engine,
+        bottom_signal_engine=services.bottom_signal_engine,
+        smart_money_engine=services.smart_money_engine,
+    )
     _scheduler.start()
     yield
     _scheduler.stop()
 
 
 app = FastAPI(
-    title="A股高胜率技术指标与多维支撑压力位量化分析系统",
-    version="2.8.0",
-    lifespan=lifespan
+    title="A股规则筛选技术指标与多维支撑压力位量化分析系统",
+    version="4.9.1",
+    lifespan=lifespan,
 )
 
 # 允许跨域 (allow_origins=["*"] 与 credentials 不兼容，本地单机部署关闭凭证)
@@ -50,160 +83,57 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-data_fetcher = DataFetcher()
-scanner_engine = ScannerEngine(data_fetcher)
-index_engine = IndexEngine()
-us_index_engine = USIndexEngine()
-ice_engine = IceEngine()
+app.include_router(auth_router)
+app.include_router(macro_router)
+app.include_router(stock_router)
+app.include_router(news_router)
+app.include_router(report_router)
+app.include_router(intraday_router)
+app.include_router(watchlist_router)
 
-@app.get("/api/index/analysis")
-def get_index_macro_analysis(
-    symbol: str = Query("sh000001", description="指数代码: sh000001, sz399001, sz399006, sh000688"),
-    scale: Literal["30", "60", "240", "1200"] = Query("240", description="K线周期: 30, 60, 240, 1200")
-):
-    """获取大盘指数多周期深度研判数据（含30分/60分/日K/周K、支撑压力、核心结论）"""
-    res = index_engine.analyze_index_macro(symbol, scale=scale)
-    if not res:
-        return JSONResponse(status_code=404, content={"status": "error", "message": f"未获取到指数 {symbol} 的多周期行情数据"})
-    return {"status": "success", "data": res}
-
-@app.get("/api/index/ice")
-def get_index_ice_rebound(
-    symbol: Literal["sh000001", "sz399001", "sz399006", "sh000688"] = Query(
-        "sh000001", description="指数代码: 每个指数使用各自独立的历史校准表")
-):
-    """大盘冰点反弹概率: 该指数自身历史的分箱校准(近250日相对冰度) + 当日情绪面快照"""
-    return ice_engine.predict(symbol)
+_PUBLIC_PATHS = {"/login", "/api/auth/login", "/api/auth/logout", "/api/auth/status", "/favicon.ico"}
 
 
-USIndexSymbol = Literal["usdji", "usinx", "usixic", "usndx"]
+@app.middleware("http")
+async def auth_gate_middleware(request: Request, call_next):
+    path = request.url.path
+    if request.method == "OPTIONS" or path in _PUBLIC_PATHS:
+        return await call_next(request)
+    token = request.cookies.get(SESSION_COOKIE_NAME)
+    if verify_session_token(token):
+        return await call_next(request)
+    if path.startswith(("/api/", "/static/", "/docs", "/redoc", "/openapi.json")):
+        return JSONResponse(status_code=401, content={"status": "error", "message": "Unauthorized"})
+    return RedirectResponse(url="/login", status_code=302)
 
 
-@app.get("/api/us/index/analysis")
-def get_us_index_macro_analysis(
-    symbol: USIndexSymbol = Query("usdji", description="美股指数: usdji(道指), usinx(标普500), usixic(纳指综合), usndx(纳指100)"),
-    scale: Literal["day", "week", "month"] = Query("day", description="K线周期: day(日K), week(周K), month(月K)")
-):
-    """
-    美股大盘多周期研判 (日K/周K/月K)。
-    腾讯美股行情无 30/60 分钟K线接口, 故不提供分时级别; 改为向上取真实月K,
-    形成"月线定战略 / 周线定波段 / 日线定节拍"的三周期结构。
-    """
-    res = us_index_engine.analyze_index_macro(symbol, scale=scale)
-    if not res:
-        return JSONResponse(status_code=404, content={"status": "error", "message": f"未获取到美股指数 {symbol} 的多周期行情数据"})
-    return {"status": "success", "data": res}
-
-
-@app.get("/api/us/market/indices")
-def get_us_indices():
-    """美股四大核心指数行情条快照"""
-    return {"status": "success", "data": us_index_engine.get_us_indices()}
-
-
-# 静态前端路径
-FRONTEND_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "frontend"))
-
-@app.get("/api/market/indices")
-def get_indices():
-    """获取大盘指数数据"""
-    indices = data_fetcher.get_market_indices()
-    return {"status": "success", "data": indices}
-
-@app.get("/api/stock/list")
-def get_stocks(query: Optional[str] = Query(None, description="搜索关键词：代码/名称")):
-    """获取或搜索股票列表"""
-    stocks = data_fetcher.get_stock_list()
-    if query:
-        q = query.strip().upper()
-        stocks = [
-            s for s in stocks 
-            if q in s["code"] or q in s["name"] or q in s["industry"]
-        ]
-    return {"status": "success", "total": len(stocks), "data": stocks[:60]}
-
-@app.get("/api/stock/analysis")
-def get_stock_analysis(
-    code: str = Query(..., description="股票代码，如 600519 或 000001"),
-    period: Literal["daily", "weekly"] = Query("daily", description="K线周期: daily 或 weekly")
-):
-    """获取指定股票的完整多维指标、支撑/压力带与量化交易计划"""
-    result = scanner_engine.analyze_single_stock(code, period=period)
-    if not result:
-        return JSONResponse(status_code=404, content={"status": "error", "message": f"未找到股票 {code} 的行情数据或K线数据不足"})
-    
-    return {"status": "success", "data": result}
-
-StrategyName = Literal["ALL", "SUPPORT_PULLBACK", "BREAKOUT_PRESSURE", "MAIN_WAVE_TREND", "OVERSOLD_DIVERGENCE"]
-
-
-@app.post("/api/screener/run")
-def trigger_screener(
-    background_tasks: BackgroundTasks,
-    strategy: StrategyName = Query("ALL", description="策略类别: ALL, SUPPORT_PULLBACK, BREAKOUT_PRESSURE, MAIN_WAVE_TREND, OVERSOLD_DIVERGENCE"),
-    limit: int = Query(120, description="扫描股票数量")
-):
-    """启动后台全市场/活跃池批量扫描选股"""
-    if scanner_engine.is_scanning:
-        return {"status": "running", "message": "已有扫描任务正在执行中", "progress": scanner_engine.scan_progress}
-    
-    # 异步执行扫描
-    background_tasks.add_task(scanner_engine.scan_market, strategy, limit)
-    return {"status": "started", "message": f"已启动策略 {strategy} 的全市场扫描任务", "progress": 0}
-
-@app.get("/api/screener/status")
-def get_screener_status():
-    """获取当前扫描进度状态"""
-    return {
-        "status": "success",
-        "is_scanning": scanner_engine.is_scanning,
-        "progress": scanner_engine.scan_progress
-    }
-
-@app.get("/api/screener/results")
-def get_screener_results(strategy: StrategyName = Query("ALL")):
-    """
-    获取最新选股结果。
-    联动约定：扫描结果只存于 last_results["ALL"]（全量命中），本接口按策略实时过滤，
-    保证"全部/单策略"各视图与最新一次扫描严格一致；无任何结果时填充演示数据(带 is_demo 标记)。
-    """
-    all_res = scanner_engine.last_results.get("ALL", [])
-    if not all_res:
-        # 线程安全 + 与真实扫描互斥：扫描中/已完成时内部直接返回，不会触发演示分析
-        all_res = scanner_engine.ensure_demo_results()
-
-    if strategy == "ALL":
-        res = all_res
-    else:
-        res = [r for r in all_res if strategy in r.get("matched_strategies", [])]
-
-    return {
-        "status": "success",
-        "strategy": strategy,
-        "total": len(res),
-        "data": res
-    }
-
-EVAL_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "eval_reports")
-
-@app.get("/api/eval/latest")
-def get_latest_eval():
-    """读取最近一次点时间评估报告 (由 `python run_eval.py` 离线生成)"""
-    path = os.path.join(EVAL_DIR, "latest.json")
-    if not os.path.exists(path):
-        return JSONResponse(status_code=404, content={"status": "error",
-                            "message": "尚无评估报告，请在 backend 目录执行 python run_eval.py"})
-    import json
-    with open(path, "r", encoding="utf-8") as fh:
-        return {"status": "success", "data": json.load(fh)}
-
-# 挂载前端静态页面
 if os.path.exists(FRONTEND_DIR):
     app.mount("/static", StaticFiles(directory=FRONTEND_DIR), name="static")
 
+    @app.get("/login")
+    def serve_login(request: Request):
+        if verify_session_token(request.cookies.get(SESSION_COOKIE_NAME)):
+            return RedirectResponse(url="/", status_code=302)
+        return FileResponse(
+            os.path.join(FRONTEND_DIR, "login.html"),
+            headers={
+                "Cache-Control": "no-cache, no-store, must-revalidate",
+                "Pragma": "no-cache",
+                "Expires": "0",
+            },
+        )
+
     @app.get("/")
     def serve_index():
-        return FileResponse(os.path.join(FRONTEND_DIR, "index.html"))
+        return FileResponse(
+            os.path.join(FRONTEND_DIR, "index.html"),
+            headers={
+                "Cache-Control": "no-cache, no-store, must-revalidate",
+                "Pragma": "no-cache",
+                "Expires": "0",
+            },
+        )
+
 
 if __name__ == "__main__":
     import uvicorn

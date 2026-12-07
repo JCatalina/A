@@ -1,0 +1,436 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Sign In</title>
+    <style>
+        *, *::before, *::after { box-sizing: border-box; }
+        :root {
+            --bg-0: #050811;
+            --bg-1: #0b1120;
+            --card-bg: rgba(15, 23, 42, 0.72);
+            --card-border: rgba(148, 163, 184, 0.18);
+            --text-main: #f8fafc;
+            --text-dim: #94a3b8;
+            --accent-1: #38bdf8;
+            --accent-2: #818cf8;
+            --danger: #fb7185;
+        }
+        html, body {
+            margin: 0;
+            padding: 0;
+            width: 100%;
+            height: 100%;
+            background: radial-gradient(circle at 20% 20%, #0f172a 0%, var(--bg-0) 60%);
+            color: var(--text-main);
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+            overflow: hidden;
+        }
+        .ambient-bg {
+            position: fixed;
+            inset: 0;
+            z-index: 0;
+            overflow: hidden;
+            pointer-events: none;
+        }
+        .orb {
+            position: absolute;
+            border-radius: 50%;
+            filter: blur(95px);
+            opacity: 0.42;
+            animation: floatOrb 18s ease-in-out infinite alternate;
+        }
+        .orb-a {
+            width: 440px;
+            height: 440px;
+            left: -90px;
+            top: -110px;
+            background: radial-gradient(circle, rgba(56, 189, 248, 0.55), transparent 70%);
+        }
+        .orb-b {
+            width: 480px;
+            height: 480px;
+            right: -110px;
+            bottom: -130px;
+            background: radial-gradient(circle, rgba(129, 140, 248, 0.5), transparent 70%);
+            animation-delay: -9s;
+        }
+        @keyframes floatOrb {
+            0% { transform: translate3d(0, 0, 0) scale(1); }
+            100% { transform: translate3d(40px, 32px, 0) scale(1.08); }
+        }
+        #bgCanvas {
+            position: fixed;
+            inset: 0;
+            width: 100%;
+            height: 100%;
+            z-index: 1;
+            pointer-events: none;
+        }
+        .stage {
+            position: relative;
+            z-index: 2;
+            width: 100%;
+            height: 100%;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            padding: 20px;
+        }
+        .auth-card {
+            position: relative;
+            width: 100%;
+            max-width: 396px;
+            padding: 38px 32px 34px;
+            border-radius: 22px;
+            background: var(--card-bg);
+            border: 1px solid var(--card-border);
+            backdrop-filter: blur(24px) saturate(150%);
+            -webkit-backdrop-filter: blur(24px) saturate(150%);
+            box-shadow:
+                0 28px 70px -15px rgba(2, 6, 23, 0.85),
+                inset 0 1px 0 rgba(255, 255, 255, 0.14);
+            transition: opacity 0.25s ease, transform 0.25s ease;
+        }
+        .auth-card::before {
+            content: "";
+            position: absolute;
+            top: 0;
+            left: 18%;
+            right: 18%;
+            height: 1px;
+            background: linear-gradient(90deg, transparent, rgba(56, 189, 248, 0.85), rgba(129, 140, 248, 0.85), transparent);
+        }
+        .auth-card.is-shake {
+            animation: cardShake 0.36s cubic-bezier(0.36, 0.07, 0.19, 0.97) both;
+        }
+        .auth-card.is-leaving {
+            opacity: 0;
+            transform: translateY(-8px) scale(0.985);
+        }
+        @keyframes cardShake {
+            10%, 90% { transform: translateX(-2px); }
+            20%, 80% { transform: translateX(4px); }
+            30%, 50%, 70% { transform: translateX(-6px); }
+            40%, 60% { transform: translateX(6px); }
+        }
+        .crest {
+            width: 54px;
+            height: 54px;
+            margin: 0 auto 22px;
+            border-radius: 16px;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            background: linear-gradient(135deg, rgba(56, 189, 248, 0.16), rgba(129, 140, 248, 0.18));
+            border: 1px solid rgba(148, 163, 184, 0.22);
+            box-shadow: 0 8px 24px rgba(56, 189, 248, 0.16);
+        }
+        .crest svg {
+            width: 24px;
+            height: 24px;
+            color: #e2e8f0;
+        }
+        .heading {
+            margin: 0 0 26px;
+            text-align: center;
+            font-size: 20px;
+            font-weight: 700;
+            letter-spacing: 0.08em;
+            color: var(--text-main);
+        }
+        .field {
+            margin-bottom: 16px;
+        }
+        .field-label {
+            display: block;
+            margin-bottom: 7px;
+            font-size: 12px;
+            font-weight: 600;
+            letter-spacing: 0.04em;
+            color: var(--text-dim);
+        }
+        .input-shell {
+            position: relative;
+            display: flex;
+            align-items: center;
+            border-radius: 12px;
+            background: rgba(2, 6, 23, 0.56);
+            border: 1px solid rgba(148, 163, 184, 0.2);
+            transition: border-color 0.18s ease, box-shadow 0.18s ease, background 0.18s ease;
+        }
+        .input-shell:focus-within {
+            border-color: rgba(56, 189, 248, 0.72);
+            background: rgba(2, 6, 23, 0.78);
+            box-shadow: 0 0 0 3px rgba(56, 189, 248, 0.16);
+        }
+        .input-shell input {
+            width: 100%;
+            height: 44px;
+            padding: 0 14px;
+            border: none;
+            outline: none;
+            background: transparent;
+            color: var(--text-main);
+            font-size: 14px;
+            font-family: inherit;
+            letter-spacing: 0.02em;
+        }
+        .input-shell input::placeholder {
+            color: rgba(148, 163, 184, 0.42);
+        }
+        .input-shell input:-webkit-autofill {
+            -webkit-text-fill-color: var(--text-main);
+            -webkit-box-shadow: 0 0 0 1000px #060b16 inset;
+        }
+        .eye-btn {
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            width: 40px;
+            height: 40px;
+            margin-right: 4px;
+            border: none;
+            background: transparent;
+            color: var(--text-dim);
+            cursor: pointer;
+            border-radius: 8px;
+            transition: color 0.15s ease, background 0.15s ease;
+        }
+        .eye-btn:hover {
+            color: var(--text-main);
+            background: rgba(148, 163, 184, 0.1);
+        }
+        .err-msg {
+            min-height: 20px;
+            margin: 4px 0 12px;
+            font-size: 12.5px;
+            color: var(--danger);
+            text-align: center;
+            opacity: 0;
+            transition: opacity 0.18s ease;
+        }
+        .err-msg.show {
+            opacity: 1;
+        }
+        .submit-btn {
+            position: relative;
+            width: 100%;
+            height: 46px;
+            border: none;
+            border-radius: 12px;
+            background: linear-gradient(135deg, var(--accent-1) 0%, var(--accent-2) 100%);
+            color: #ffffff;
+            font-size: 14.5px;
+            font-weight: 700;
+            letter-spacing: 0.16em;
+            cursor: pointer;
+            font-family: inherit;
+            box-shadow: 0 12px 28px -8px rgba(56, 189, 248, 0.52);
+            transition: transform 0.14s ease, box-shadow 0.18s ease, opacity 0.18s ease;
+        }
+        .submit-btn:hover:not(:disabled) {
+            transform: translateY(-1px);
+            box-shadow: 0 16px 34px -8px rgba(56, 189, 248, 0.68);
+        }
+        .submit-btn:active:not(:disabled) {
+            transform: translateY(0);
+        }
+        .submit-btn:disabled {
+            opacity: 0.68;
+            cursor: wait;
+        }
+    </style>
+</head>
+<body>
+    <div class="ambient-bg" aria-hidden="true">
+        <div class="orb orb-a"></div>
+        <div class="orb orb-b"></div>
+    </div>
+    <canvas id="bgCanvas" aria-hidden="true"></canvas>
+
+    <main class="stage">
+        <section class="auth-card" id="authCard" aria-label="登录验证">
+            <div class="crest" aria-hidden="true">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                    <rect x="4" y="11" width="16" height="9" rx="2.5"></rect>
+                    <path d="M8 11V7a4 4 0 0 1 8 0v4"></path>
+                    <circle cx="12" cy="15.5" r="1.2" fill="currentColor" stroke="none"></circle>
+                </svg>
+            </div>
+            <h1 class="heading">ACCESS</h1>
+            <form id="loginForm" novalidate>
+                <div class="field">
+                    <label class="field-label" for="usernameInput">账号</label>
+                    <div class="input-shell">
+                        <input id="usernameInput" name="username" type="text" autocomplete="username" placeholder="请输入账号" required autofocus>
+                    </div>
+                </div>
+                <div class="field">
+                    <label class="field-label" for="passwordInput">密码</label>
+                    <div class="input-shell">
+                        <input id="passwordInput" name="password" type="password" autocomplete="current-password" placeholder="请输入密码" required>
+                        <button type="button" class="eye-btn" id="togglePwdBtn" aria-label="显示或隐藏密码" title="显示或隐藏密码">
+                            <svg id="eyeIcon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                                <path d="M1 12s4-7 11-7 11 7 11 7-4 7-11 7-11-7-11-7z"></path>
+                                <circle cx="12" cy="12" r="3"></circle>
+                            </svg>
+                        </button>
+                    </div>
+                </div>
+                <div class="err-msg" id="errMsg" role="alert"></div>
+                <button type="submit" class="submit-btn" id="submitBtn">登 录</button>
+            </form>
+        </section>
+    </main>
+
+    <script>
+        (function () {
+            var canvas = document.getElementById("bgCanvas");
+            var ctx = canvas && canvas.getContext ? canvas.getContext("2d") : null;
+            var particles = [];
+            var pointer = { x: -9999, y: -9999 };
+            var w = 0, h = 0;
+
+            function initParticles() {
+                if (!canvas || !ctx) return;
+                w = canvas.width = window.innerWidth;
+                h = canvas.height = window.innerHeight;
+                var count = Math.min(64, Math.max(24, Math.floor((w * h) / 24000)));
+                particles = [];
+                for (var i = 0; i < count; i++) {
+                    particles.push({
+                        x: Math.random() * w,
+                        y: Math.random() * h,
+                        vx: (Math.random() - 0.5) * 0.36,
+                        vy: (Math.random() - 0.5) * 0.36,
+                        r: 1.1 + Math.random() * 1.4
+                    });
+                }
+            }
+
+            function drawFrame() {
+                if (!ctx) return;
+                ctx.clearRect(0, 0, w, h);
+                for (var i = 0; i < particles.length; i++) {
+                    var p = particles[i];
+                    p.x += p.vx;
+                    p.y += p.vy;
+                    if (p.x < 0 || p.x > w) p.vx *= -1;
+                    if (p.y < 0 || p.y > h) p.vy *= -1;
+
+                    ctx.beginPath();
+                    ctx.arc(p.x, p.y, p.r, 0, Math.PI * 2);
+                    ctx.fillStyle = "rgba(148, 163, 184, 0.36)";
+                    ctx.fill();
+
+                    for (var j = i + 1; j < particles.length; j++) {
+                        var q = particles[j];
+                        var dx = p.x - q.x;
+                        var dy = p.y - q.y;
+                        var dist2 = dx * dx + dy * dy;
+                        if (dist2 < 17500) {
+                            var alpha = (1 - dist2 / 17500) * 0.14;
+                            ctx.beginPath();
+                            ctx.moveTo(p.x, p.y);
+                            ctx.lineTo(q.x, q.y);
+                            ctx.strokeStyle = "rgba(56, 189, 248, " + alpha.toFixed(3) + ")";
+                            ctx.lineWidth = 0.8;
+                            ctx.stroke();
+                        }
+                    }
+
+                    var mdx = p.x - pointer.x;
+                    var mdy = p.y - pointer.y;
+                    var mdist2 = mdx * mdx + mdy * mdy;
+                    if (mdist2 < 26000) {
+                        var mAlpha = (1 - mdist2 / 26000) * 0.25;
+                        ctx.beginPath();
+                        ctx.moveTo(p.x, p.y);
+                        ctx.lineTo(pointer.x, pointer.y);
+                        ctx.strokeStyle = "rgba(129, 140, 248, " + mAlpha.toFixed(3) + ")";
+                        ctx.lineWidth = 0.9;
+                        ctx.stroke();
+                    }
+                }
+                requestAnimationFrame(drawFrame);
+            }
+
+            if (ctx) {
+                initParticles();
+                window.addEventListener("resize", initParticles);
+                window.addEventListener("mousemove", function (e) {
+                    pointer.x = e.clientX;
+                    pointer.y = e.clientY;
+                });
+                window.addEventListener("mouseleave", function () {
+                    pointer.x = -9999;
+                    pointer.y = -9999;
+                });
+                requestAnimationFrame(drawFrame);
+            }
+
+            var form = document.getElementById("loginForm");
+            var card = document.getElementById("authCard");
+            var userEl = document.getElementById("usernameInput");
+            var pwdEl = document.getElementById("passwordInput");
+            var errEl = document.getElementById("errMsg");
+            var submitBtn = document.getElementById("submitBtn");
+            var togglePwdBtn = document.getElementById("togglePwdBtn");
+
+            togglePwdBtn.addEventListener("click", function () {
+                var show = pwdEl.type === "password";
+                pwdEl.type = show ? "text" : "password";
+                pwdEl.focus();
+            });
+
+            function showError(msg) {
+                errEl.textContent = msg || "账号或密码不正确";
+                errEl.classList.add("show");
+                card.classList.remove("is-shake");
+                void card.offsetWidth;
+                card.classList.add("is-shake");
+            }
+
+            form.addEventListener("submit", async function (e) {
+                e.preventDefault();
+                errEl.classList.remove("show");
+                var username = (userEl.value || "").trim();
+                var password = (pwdEl.value || "").trim();
+                if (!username || !password) {
+                    showError("请输入账号和密码");
+                    return;
+                }
+                submitBtn.disabled = true;
+                submitBtn.textContent = "验证中...";
+                try {
+                    var res = await fetch("/api/auth/login", {
+                        method: "POST",
+                        headers: { "Content-Type": "application/json" },
+                        credentials: "same-origin",
+                        body: JSON.stringify({ username: username, password: password })
+                    });
+                    var data = {};
+                    try { data = await res.json(); } catch (_) {}
+                    if (res.ok && data.status === "success") {
+                        card.classList.add("is-leaving");
+                        setTimeout(function () {
+                            window.location.replace("/");
+                        }, 180);
+                        return;
+                    }
+                    showError(data.message || "账号或密码不正确");
+                    pwdEl.select();
+                } catch (_) {
+                    showError("网络异常，请重试");
+                } finally {
+                    submitBtn.disabled = false;
+                    submitBtn.textContent = "登 录";
+                }
+            });
+        })();
+    </script>
+</body>
+</html>
+

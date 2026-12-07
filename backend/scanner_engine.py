@@ -8,6 +8,7 @@ from data_fetcher import DataFetcher
 from indicator_engine import IndicatorEngine
 from cluster_engine import ClusterEngine
 from prediction_engine import PredictionEngine
+from wave_engine import WaveEngine
 
 logger = logging.getLogger(__name__)
 
@@ -24,32 +25,52 @@ class ScannerEngine:
     全A股盘后规则筛选批量扫描与选股雷达引擎
     """
 
-    def __init__(self, data_fetcher: DataFetcher):
+    def __init__(self, data_fetcher: DataFetcher, factor_engine=None):
         self.fetcher = data_fetcher
+        self.factor_engine = factor_engine     # v3.1: 横截面因子模型 (可选, 缺失时输出 available=False)
         self.last_results = {}
         self.is_scanning = False
         self.scan_progress = 0
         self.has_scan_results = False          # 是否已产生过真实扫描结果（防止演示数据反向覆盖）
         self._demo_lock = threading.Lock()     # 演示数据填充互斥锁（避免并发请求重复分析/惊群）
+        self._scan_lock = threading.Lock()     # 扫描状态位互斥 (检查-置位原子化, 防并发重复全池扫描)
 
-    def analyze_single_stock(self, code: str, stock_info: Optional[Dict[str, Any]] = None, period: str = "daily") -> Optional[Dict[str, Any]]:
+    def analyze_single_stock(
+        self,
+        code: str,
+        stock_info: Optional[Dict[str, Any]] = None,
+        period: str = "daily",
+        asof_date: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
         """
         深度分析单只股票：获取日周K线、计算全套指标、聚类支撑压力位、生成预测与交易计划
+        asof_date: 可选历史交易日 YYYY-MM-DD，严格点时间截断至 <= asof_date
         """
         try:
+            asof = str(asof_date).strip()[:10] if asof_date else None
             # 如果未传入 stock_info，自动从股票列表检索补全
             if not stock_info:
                 all_stocks = self.fetcher.get_stock_list()
                 stock_info = next((s for s in all_stocks if s["code"] == code), None)
 
-            # 1. 获取日K线 (默认250根，内部已合并当日实时快照)
+            # 1. 获取日K线 (回放模式取500根再截断，保证截断后仍保留>=250根分析窗口)
             #    <60根(次新股)直接放弃: 趋势/回测维度无法计算，输出只会误导
-            df_daily = self.fetcher.get_kline(code, period="daily", count=250)
+            daily_count = 500 if asof else 250
+            df_daily = self.fetcher.get_kline(code, period="daily", count=daily_count)
+            if asof and not df_daily.empty:
+                daily_attrs = dict(df_daily.attrs)
+                df_daily = df_daily[df_daily["date"].astype(str).str[:10] <= asof].reset_index(drop=True)
+                df_daily.attrs.update(daily_attrs)
             if df_daily.empty or len(df_daily) < 60:
                 return None
 
-            # 2. 获取周K线 (v2.6: 80→260根, 保证周MA120/MA250为真实窗口而非expanding伪值)
-            df_weekly = self.fetcher.get_kline(code, period="weekly", count=260)
+            # 2. 获取周K线 (v2.6: 80→260根, 回放300根, 保证周MA120/MA250为真实窗口而非expanding伪值)
+            weekly_count = 300 if asof else 260
+            df_weekly = self.fetcher.get_kline(code, period="weekly", count=weekly_count)
+            if asof and not df_weekly.empty:
+                weekly_attrs = dict(df_weekly.attrs)
+                df_weekly = df_weekly[df_weekly["date"].astype(str).str[:10] <= asof].reset_index(drop=True)
+                df_weekly.attrs.update(weekly_attrs)
 
             data_quality = {"daily": dict(df_daily.attrs), "weekly": dict(df_weekly.attrs), "warnings": []}
             if df_daily.attrs.get("adjustment") != "qfq":
@@ -67,12 +88,16 @@ class ScannerEngine:
             if not df_weekly.empty and len(df_weekly) >= 10:
                 ind_weekly = IndicatorEngine.calculate_all_indicators(df_weekly)
 
-            # 日K最后一根已由数据层合并实时快照，直接取最新值，避免重复请求实时接口
+            # 日K最后一根已由数据层合并实时快照，直接取最新值，避免重复请求实时接口；回放模式严禁混入今日 stock_info 换手率
             current_price = float(df_daily['close'].iloc[-1])
             change_pct = round(float(df_daily['change_pct'].iloc[-1]), 2)
             volume = float(df_daily['volume'].iloc[-1])
-            turnover = float(df_daily['turnover'].iloc[-1]) if 'turnover' in df_daily.columns else (
-                stock_info.get("turnover", 0.0) if stock_info else 0.0)
+            if 'turnover' in df_daily.columns and pd.notna(df_daily['turnover'].iloc[-1]):
+                turnover = float(df_daily['turnover'].iloc[-1])
+            elif not asof and stock_info:
+                turnover = float(stock_info.get("turnover", 0.0) or 0.0)
+            else:
+                turnover = 0.0
 
             # 5. 支撑位与压力位价格带聚类
             clustered_levels = ClusterEngine.cluster_support_resistance(
@@ -89,6 +114,25 @@ class ScannerEngine:
                 indicators_weekly=ind_weekly,
                 clustered_levels=clustered_levels
             )
+
+            # 6b. 横截面因子分 (走前验证过的量价因子模型; 池内查表, 池外用自身日K映射到池内分位; 回放模式禁用防前视)
+            if asof:
+                factor_model = {
+                    "available": False,
+                    "reason": "历史回放模式下横截面因子池仅基于最新截面建立，为防前视偏差已暂停展示",
+                }
+            else:
+                factor_model = {"available": False, "reason": "factor engine not configured"}
+                if self.factor_engine is not None:
+                    try:
+                        df_factor = df_daily
+                        if not self.factor_engine.in_universe(code):
+                            # 池外标的: 12-1 动量/52 周高点需要 >252 根, 单独多拉一段 (池内直接查表, 无此开销)
+                            df_factor = self.fetcher.get_kline(code, period="daily", count=330)
+                        factor_model = self.factor_engine.score(code, df_factor)
+                    except Exception as e:
+                        logger.warning(f"factor score failed {code}: {e}")
+                        factor_model = {"available": False, "reason": f"error: {e}"}
 
             # 7. 提取基础信息 (字典内为权威中文名称，字典外回退实时列表名称)
             name = self.fetcher.get_stock_name(code, fallback=(stock_info or {}).get("name"))
@@ -116,28 +160,57 @@ class ScannerEngine:
                     "macd_hist": round(float(r.get("macd_hist", 0)), 3) if pd.notna(r.get("macd_hist")) else 0,
                     "kdj_k": round(float(r.get("kdj_k", 50)), 1) if pd.notna(r.get("kdj_k")) else 50,
                     "kdj_d": round(float(r.get("kdj_d", 50)), 1) if pd.notna(r.get("kdj_d")) else 50,
-                    "kdj_j": round(float(r.get("kdj_j", 50)), 1) if pd.notna(r.get("kdj_j")) else 50
+                    "kdj_j": round(float(r.get("kdj_j", 50)), 1) if pd.notna(r.get("kdj_j")) else 50,
+                    # v4.2.0 新增指标字段 (纯展示层导出, 未参与评分与策略匹配)
+                    "bbi": round(float(r.get("bbi", 0)), 2) if pd.notna(r.get("bbi")) else None,
+                    "skdj_k": round(float(r.get("skdj_k", 50)), 1) if pd.notna(r.get("skdj_k")) else 50,
+                    "skdj_d": round(float(r.get("skdj_d", 50)), 1) if pd.notna(r.get("skdj_d")) else 50,
+                    "skdj_j": round(float(r.get("skdj_j", 50)), 1) if pd.notna(r.get("skdj_j")) else 50,
+                    "dmi_pdi": round(float(r.get("dmi_pdi", 0)), 1) if pd.notna(r.get("dmi_pdi")) else 0,
+                    "dmi_mdi": round(float(r.get("dmi_mdi", 0)), 1) if pd.notna(r.get("dmi_mdi")) else 0,
+                    "dmi_adx": round(float(r.get("dmi_adx", 0)), 1) if pd.notna(r.get("dmi_adx")) else 0,
+                    "dmi_adxr": round(float(r.get("dmi_adxr", 0)), 1) if pd.notna(r.get("dmi_adxr")) else 0,
+                    "obv": round(float(r.get("obv", 0)), 0) if pd.notna(r.get("obv")) else 0,
+                    "mfi": round(float(r.get("mfi", 50)), 1) if pd.notna(r.get("mfi")) else 50
                 })
+
+            daily_df_ind = ind_daily["df"]
+            d_last = daily_df_ind.iloc[-1]
+            d_prev = daily_df_ind.iloc[-2] if len(daily_df_ind) >= 2 else d_last
+            daily_snapshot = {
+                "open": round(float(d_last["open"]), 2),
+                "close": round(float(d_last["close"]), 2),
+                "prev_close": round(float(d_prev["close"]), 2),
+                "kdj_j": round(float(d_last["kdj_j"]), 1) if pd.notna(d_last.get("kdj_j")) else 50.0,
+                "boll_lower": round(float(d_last["boll_lower"]), 2) if pd.notna(d_last.get("boll_lower")) else None,
+            }
+
+            wave_data = WaveEngine.analyze_waves(kline_chart_data, price_decimals=2, scale_hint=period)
 
             return {
                 "code": code,
                 "name": name,
                 "industry": industry,
+                "asof_date": str(df_daily["date"].iloc[-1])[:10],
+                "is_replay": bool(asof),
                 "price": current_price,
                 "change_pct": change_pct,
                 "volume": volume,
                 "turnover": turnover,
+                "daily_snapshot": daily_snapshot,
                 "chips": ind_daily.get("chips", {}),
                 "divergences": ind_daily.get("divergences", {}),
                 "structure": ind_daily.get("structure", {}),
                 "volume_features": ind_daily.get("volume_features", {}),
                 "clustered_levels": clustered_levels,
                 "prediction": prediction,
+                "factor_model": factor_model,
                 "data_quality": data_quality,
-                "kline_chart_data": kline_chart_data
+                "kline_chart_data": kline_chart_data,
+                "wave_data": wave_data,
             }
         except Exception as e:
-            logger.error(f"Error analyzing stock {code}: {e}")
+            logger.error(f"Error analyzing stock {code}: {e}", exc_info=True)
             return None
 
     @staticmethod
@@ -165,7 +238,12 @@ class ScannerEngine:
 
         kline_data = res.get("kline_chart_data") or []
         last_kline = kline_data[-1] if kline_data else {}
-        kdj_j = last_kline.get("kdj_j", 50)
+        # 优先使用日线快照，避免前端按周K分析时 kline_chart_data 混用周线指标
+        snap = res.get("daily_snapshot") or last_kline
+        kdj_j = snap.get("kdj_j", last_kline.get("kdj_j", 50))
+        snap_open = snap.get("open")
+        snap_close = snap.get("close", res.get("price"))
+        snap_prev_close = snap.get("prev_close")
 
         matched = []
 
@@ -178,11 +256,19 @@ class ScannerEngine:
             matched.append("SUPPORT_PULLBACK")
 
         # 策略2: 短线·放量突破
-        # 放量≥1.6×前5日均量(vol_ratio口径已排除当日), 逼近R1≤2.5%, 获利盘≥70%
-        # v2.6: 允许 r_dist 小幅为负(已站上R1 1.5%以内)——原口径r_dist≤2.0永远选不中"已突破"
+        # 放量≥1.6×前5日均量(vol_ratio口径已排除当日), 逼近R1≤2.5% 或 刚放量阳线站上原阻力(转为S1且0≤s_dist≤1.5%), 获利盘≥70%
         vol_ratio = vol_features.get("vol_ratio", 1.0)
+        just_broke_to_support = (
+            nearest_s is not None
+            and 0 <= s_dist <= 1.5
+            and snap_open is not None
+            and snap_close is not None
+            and snap_close > snap_open
+            and snap_prev_close is not None
+            and snap_prev_close <= nearest_s["center_price"] * 1.005
+        )
         if (vol_ratio >= 1.6
-                and -1.5 <= r_dist <= 2.5
+                and (-1.5 <= r_dist <= 2.5 or just_broke_to_support)
                 and chips.get("profit_ratio", 0) >= 70):
             matched.append("BREAKOUT_PRESSURE")
 
@@ -199,7 +285,7 @@ class ScannerEngine:
         # 触及布林下轨(≤下轨×1.01) 或 日线MACD底背离, 且KDJ J<15 极度超卖
         # v2.6: 加缩量收敛条件(vol_ratio≤1.2)。评估显示超跌抄底类条件普遍负lift(-2~-3.2pp),
         # 均值回归在该池不成立; 缩小口径至"卖压衰竭"场景, 待扩池复测后再校准阈值
-        boll_lower = last_kline.get("boll_lower") or 0
+        boll_lower = snap.get("boll_lower") or last_kline.get("boll_lower") or 0
         near_boll_lower = boll_lower > 0 and res["price"] <= boll_lower * 1.01
         has_bullish_div = divs.get("bullish_divergence", False)
         if (near_boll_lower or has_bullish_div) and kdj_j < 15 and vol_ratio <= 1.2:
@@ -214,14 +300,16 @@ class ScannerEngine:
         结果统一以全量命中列表写入 last_results["ALL"]，读取路径按策略实时过滤，
         保证"全部/单策略"各视图与最新一次扫描严格一致（不再按 strategy 分键存储产生新旧错位）。
         """
-        if self.is_scanning:
-            return self.last_results.get("ALL", [])
-
-        self.is_scanning = True
+        with self._scan_lock:
+            if self.is_scanning:
+                logger.info("scan_market: 已有扫描进行中, 返回最近一次结果")
+                return self.last_results.get("ALL", [])
+            self.is_scanning = True
         self.scan_progress = 0
         results: List[Dict[str, Any]] = []
+        scan_completed_ok = False
         try:
-            # 获取全A股活跃池（新浪按成交额降序，过滤低价/低流动性）
+            # 获取全A股活跃池（新浪按成交额降序，过滤占位/低价/低流动性）
             stock_list = self.fetcher.get_stock_list()
             if not stock_list:
                 self.scan_progress = 100
@@ -229,9 +317,13 @@ class ScannerEngine:
 
             valid_stocks = [
                 s for s in stock_list
-                if not str(s.get("name", "")).startswith(("ST", "*ST", "退"))
+                if not s.get("is_demo")
+                and not str(s.get("name", "")).startswith(("ST", "*ST", "退"))
                 and s["price"] > 2.0 and s["amount"] > 10000000
             ]
+            if not valid_stocks:
+                self.scan_progress = 100
+                return []
             valid_stocks.sort(key=lambda x: x["amount"], reverse=True)
             target_stocks = valid_stocks[:limit_stocks]
 
@@ -264,19 +356,21 @@ class ScannerEngine:
                 ),
                 reverse=True
             )
+            scan_completed_ok = True
 
             if strategy != "ALL":
                 return [r for r in results if strategy in r.get("matched_strategies", [])]
             return results
         finally:
-            # 即使中途异常，已完成的部分结果同样有效，落盘保留
-            if results:
+            # 扫描正常结束(即使0命中也刷新，避免旧结果残留)或中途异常但已有部分结果时落盘
+            if scan_completed_ok or results:
                 # 整体替换：清除所有旧键(含演示数据)，全部视图统一以最新一次扫描为准
                 self.last_results = {"ALL": results}
                 self.has_scan_results = True
             # 无论正常结束还是异常中断，务必复位扫描状态，避免前端无限轮询、后续扫描被锁死
-            self.scan_progress = 100
-            self.is_scanning = False
+            with self._scan_lock:
+                self.scan_progress = 100
+                self.is_scanning = False
 
     def ensure_demo_results(self) -> List[Dict[str, Any]]:
         """
