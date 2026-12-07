@@ -170,6 +170,30 @@ def get_factor_model_report(top: int = Query(30, ge=0, le=200, description="附�
     }
 
 
+@router.get("/api/signals/journal")
+def get_signal_journal(
+    module: Optional[str] = Query(None, description="可选模块过滤（如 atlas / smart_money / bottom）"),
+    days: int = Query(60, ge=1, le=365, description="统计窗口天数"),
+    limit: int = Query(100, ge=1, le=500, description="返回明细条数"),
+):
+    """获取统一信号验证台账（含各模块 T+1/T+3/T+5 胜率与均收益统计）"""
+    summary = services.signal_journal.get_summary(module=module, days=days)
+    items = services.signal_journal.list_signals(module=module, limit=limit)
+    return {"status": "success", "summary": summary, "total": len(items), "data": items}
+
+
+@router.post("/api/signals/verify")
+def verify_signal_journal(
+    max_items: int = Query(200, ge=1, le=500, description="单次最大核验条数"),
+):
+    """手动触发历史信号 T+1/T+3/T+5 收益与最大回撤回填核验"""
+    res = services.signal_journal.verify_pending(
+        lambda code: services.data_fetcher.get_kline(code, period="daily", count=60),
+        max_items=max_items,
+    )
+    return {"status": "success", "data": res}
+
+
 @router.get("/api/eval/latest")
 def get_latest_eval():
     """读取最近一次点时间评估报告 (由 `python run_eval.py` 离线生成)"""

@@ -23,6 +23,7 @@ from prediction_journal import PredictionJournalEngine
 from rebound_picks_engine import ReboundPicksEngine
 from resonance_engine import ResonanceEngine
 from scanner_engine import ScannerEngine
+from signal_journal import SignalJournal
 from smart_money_engine import SmartMoneyEngine
 from us_index_engine import USIndexEngine
 from volume_pulse_engine import VolumePulseEngine
@@ -65,6 +66,7 @@ class ServiceContainer:
             data_fetcher=self.data_fetcher,
         )
         self.watchlist_engine = WatchlistEngine()
+        self.signal_journal = SignalJournal()
         self.smart_money_engine = SmartMoneyEngine(data_fetcher=self.data_fetcher)
         self.watchlist_engine.smart_money_engine = self.smart_money_engine
         self.intraday_engine.smart_money_engine = self.smart_money_engine

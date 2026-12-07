@@ -12,7 +12,10 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 
+import time
 from core.auth import SESSION_COOKIE_NAME, verify_session_token
+from core.cn_calendar import now_cn
+from core.http_client import get_http_health_snapshot
 from core.runtime import FRONTEND_DIR, services, start_prewarm_threads
 from routers.auth_router import router as auth_router
 from routers.intraday_router import router as intraday_router
@@ -91,7 +94,23 @@ app.include_router(report_router)
 app.include_router(intraday_router)
 app.include_router(watchlist_router)
 
-_PUBLIC_PATHS = {"/login", "/api/auth/login", "/api/auth/logout", "/api/auth/status", "/favicon.ico"}
+_STARTED_AT = time.monotonic()
+_PUBLIC_PATHS = {"/login", "/api/auth/login", "/api/auth/logout", "/api/auth/status", "/api/health", "/favicon.ico"}
+
+
+@app.get("/api/health", tags=["system"])
+def health_check():
+    """轻量化健康探针与外部数据源连通率看板"""
+    http_health = get_http_health_snapshot()
+    degraded = [k for k, v in http_health.items() if v.get("status") != "healthy"]
+    return {
+        "status": "degraded" if degraded else "ok",
+        "version": app.version,
+        "cn_time": now_cn().strftime("%Y-%m-%d %H:%M:%S"),
+        "uptime_seconds": round(time.monotonic() - _STARTED_AT, 1),
+        "degraded_sources": degraded,
+        "http_health": http_health,
+    }
 
 
 @app.middleware("http")

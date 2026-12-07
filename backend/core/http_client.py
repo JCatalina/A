@@ -8,8 +8,9 @@ from __future__ import annotations
 import logging
 import threading
 import time
+from collections import deque
 from contextlib import contextmanager
-from typing import Any, Dict, Iterator, Optional, Tuple
+from typing import Any, Deque, Dict, Iterator, List, Optional, Tuple
 from urllib.parse import urlparse
 
 import requests
@@ -78,18 +79,97 @@ class HostRateLimiter:
             sem.release()
 
 
+class HttpHealthTracker:
+    """线程安全的外部数据源健康度统计器（按域名桶保留最近 100 次请求延迟与成功率）"""
+
+    def __init__(self, window: int = 100) -> None:
+        self._window = max(10, int(window))
+        self._lock = threading.Lock()
+        self._records: Dict[str, Deque[Tuple[bool, float]]] = {}
+        self._last_error: Dict[str, Tuple[float, str]] = {}
+
+    def record(self, url: str, ok: bool, elapsed_ms: float, err_msg: str = "") -> None:
+        bucket, _, _ = HostRateLimiter._bucket_and_rule(url)
+        with self._lock:
+            dq = self._records.setdefault(bucket, deque(maxlen=self._window))
+            dq.append((bool(ok), max(0.0, float(elapsed_ms))))
+            if not ok and err_msg:
+                self._last_error[bucket] = (time.time(), str(err_msg)[:160])
+
+    def snapshot(self) -> Dict[str, Dict[str, Any]]:
+        out: Dict[str, Dict[str, Any]] = {}
+        with self._lock:
+            for bucket, dq in sorted(self._records.items()):
+                n = len(dq)
+                if not n:
+                    continue
+                ok_cnt = sum(1 for ok, _ in dq if ok)
+                lats: List[float] = sorted(ms for _, ms in dq)
+                p95_idx = min(n - 1, int(n * 0.95))
+                err_info = self._last_error.get(bucket)
+                sr = round(ok_cnt / n * 100.0, 1)
+                out[bucket] = {
+                    "samples": n,
+                    "ok": ok_cnt,
+                    "error": n - ok_cnt,
+                    "success_rate_pct": sr,
+                    "status": "healthy" if sr >= 85.0 else ("degraded" if sr >= 50.0 else "down"),
+                    "avg_ms": round(sum(lats) / n, 1),
+                    "p95_ms": round(lats[p95_idx], 1),
+                    "last_error": err_info[1] if err_info else None,
+                }
+        return out
+
+    def reset(self) -> None:
+        with self._lock:
+            self._records.clear()
+            self._last_error.clear()
+
+
 _HOST_LIMITER = HostRateLimiter()
+_HEALTH_TRACKER = HttpHealthTracker()
 
 
 def get_host_limiter() -> HostRateLimiter:
     return _HOST_LIMITER
 
 
+def get_http_health_tracker() -> HttpHealthTracker:
+    return _HEALTH_TRACKER
+
+
+def get_http_health_snapshot() -> Dict[str, Dict[str, Any]]:
+    return _HEALTH_TRACKER.snapshot()
+
+
+class _RequestProbe:
+    """单次 HTTP 请求健康采样探针（用于在未抛异常的 HTTP 4xx/5xx 时标记失败）"""
+
+    __slots__ = ("_err",)
+
+    def __init__(self) -> None:
+        self._err: Optional[str] = None
+
+    def mark_error(self, msg: str = "http_error") -> None:
+        self._err = str(msg or "http_error")[:160]
+
+
 @contextmanager
-def throttled_request(url: str) -> Iterator[None]:
-    """对外部财经 HTTP 请求施加域名级并发与节流保护"""
+def throttled_request(url: str) -> Iterator[_RequestProbe]:
+    """对外部财经 HTTP 请求施加域名级并发与节流保护，并自动采样健康度"""
+    t0 = time.monotonic()
+    probe = _RequestProbe()
     with _HOST_LIMITER.acquire(url):
-        yield
+        try:
+            yield probe
+            elapsed_ms = (time.monotonic() - t0) * 1000.0
+            if probe._err is not None:
+                _HEALTH_TRACKER.record(url, False, elapsed_ms, probe._err)
+            else:
+                _HEALTH_TRACKER.record(url, True, elapsed_ms)
+        except Exception as exc:
+            _HEALTH_TRACKER.record(url, False, (time.monotonic() - t0) * 1000.0, str(exc))
+            raise
 
 
 class ThreadLocalHttpClient:
@@ -131,9 +211,12 @@ class ThreadLocalHttpClient:
         eff_timeout = timeout if timeout is not None else self.default_timeout
         for i in range(max(1, attempts)):
             try:
-                with throttled_request(url):
+                with throttled_request(url) as probe:
                     r = sess.get(url, params=params, timeout=eff_timeout, headers=headers)
-                return r.json()
+                    if r.status_code >= 400:
+                        probe.mark_error(f"HTTP {r.status_code}")
+                        raise requests.HTTPError(f"HTTP {r.status_code}")
+                    return r.json()
             except Exception as e:
                 if i == attempts - 1:
                     logger.warning("http json fetch failed %s: %s", url[:80], e)
@@ -153,11 +236,14 @@ class ThreadLocalHttpClient:
         eff_timeout = timeout if timeout is not None else self.default_timeout
         for i in range(max(1, attempts)):
             try:
-                with throttled_request(url):
+                with throttled_request(url) as probe:
                     r = sess.get(url, timeout=eff_timeout, headers=headers)
-                if encoding:
-                    r.encoding = encoding
-                return r.text
+                    if r.status_code >= 400:
+                        probe.mark_error(f"HTTP {r.status_code}")
+                        raise requests.HTTPError(f"HTTP {r.status_code}")
+                    if encoding:
+                        r.encoding = encoding
+                    return r.text
             except Exception as e:
                 if i == attempts - 1:
                     logger.warning("http text fetch failed %s: %s", url[:80], e)

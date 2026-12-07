@@ -1247,12 +1247,14 @@ class SmartMoneyEngine:
         ths_store_path: Optional[str] = None,
         em_store_path: Optional[str] = None,
         intraday_dir: Optional[str] = None,
+        pool_store_path: Optional[str] = None,
     ) -> None:
         self.data_fetcher = data_fetcher
         cache_root = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cache")
         self._ths_store_path = ths_store_path or os.path.join(cache_root, "ths_market_flow_history.json")
         self._em_store_path = em_store_path or os.path.join(cache_root, "em_market_flow_history.json")
         self._intraday_dir = intraday_dir or os.path.join(cache_root, "intraday")
+        self._pool_store_path = pool_store_path or os.path.join(cache_root, "core_pool_history.json")
         self._http = ThreadLocalHttpClient(
             pool_size=16,
             default_timeout=8.0,
@@ -1274,11 +1276,12 @@ class SmartMoneyEngine:
     def _get_json(self, url: str, timeout: float = 7.0, headers: Optional[Dict[str, str]] = None) -> Optional[Any]:
         try:
             sess = self._http.get_session()
-            with throttled_request(url):
+            with throttled_request(url) as probe:
                 resp = sess.get(url, timeout=timeout, headers=headers)
-            if resp.status_code != 200:
-                return None
-            return resp.json()
+                if resp.status_code != 200:
+                    probe.mark_error(f"HTTP {resp.status_code}")
+                    return None
+                return resp.json()
         except Exception as e:
             logger.debug("smart_money_engine HTTP error %s: %s", url[:80], e)
             return None
@@ -1286,15 +1289,53 @@ class SmartMoneyEngine:
     def _get_text(self, url: str, timeout: float = 8.0, encoding: str = "gbk", headers: Optional[Dict[str, str]] = None) -> Optional[str]:
         try:
             sess = self._http.get_session()
-            with throttled_request(url):
+            with throttled_request(url) as probe:
                 resp = sess.get(url, timeout=timeout, headers=headers)
-            if resp.status_code != 200:
-                return None
-            resp.encoding = encoding
-            return resp.text
+                if resp.status_code != 200:
+                    probe.mark_error(f"HTTP {resp.status_code}")
+                    return None
+                resp.encoding = encoding
+                return resp.text
         except Exception as e:
             logger.debug("smart_money_engine text HTTP error %s: %s", url[:80], e)
             return None
+
+    def _load_core_pool_history(self) -> Dict[str, List[Dict[str, str]]]:
+        with self._disk_lock:
+            if not os.path.exists(self._pool_store_path):
+                return {}
+            try:
+                with open(self._pool_store_path, "r", encoding="utf-8") as fh:
+                    raw = json.load(fh)
+                return raw if isinstance(raw, dict) else {}
+            except Exception:
+                return {}
+
+    def _save_core_pool_day(self, trade_date: str, items: List[Dict[str, Any]]) -> None:
+        td = str(trade_date or "")[:10]
+        if len(td) != 10 or not items:
+            return
+        compact = [
+            {"code": _norm_code(x.get("code")), "name": str(x.get("name") or "").strip()}
+            for x in items[:240]
+            if _norm_code(x.get("code"))
+        ]
+        if not compact:
+            return
+        with self._disk_lock:
+            hist = self._load_core_pool_history()
+            hist[td] = compact
+            if len(hist) > 500:
+                for old_k in sorted(hist.keys())[:-500]:
+                    hist.pop(old_k, None)
+            try:
+                os.makedirs(os.path.dirname(self._pool_store_path), exist_ok=True)
+                tmp = self._pool_store_path + ".tmp"
+                with open(tmp, "w", encoding="utf-8") as fh:
+                    json.dump(hist, fh, ensure_ascii=False)
+                os.replace(tmp, self._pool_store_path)
+            except Exception as e:
+                logger.debug("core pool history save failed: %s", e)
 
     def _load_ths_history(self) -> Dict[str, Dict[str, Any]]:
         with self._disk_lock:
@@ -1468,6 +1509,13 @@ class SmartMoneyEngine:
                 }
 
         res = self.fetch_ths_full_market_flow(force=True, mark_final=True, allow_overwrite_locked=True)
+        if self.data_fetcher is not None:
+            try:
+                pool = [x for x in (self.data_fetcher.get_stock_list() or []) if not x.get("is_demo")][:240]
+                if pool:
+                    self._save_core_pool_day(res.get("trade_date") or trade_date, pool)
+            except Exception:
+                pass
         with self._cache_lock:
             self._core_flow_cache.clear()
         ok = bool(res.get("available"))
@@ -1942,9 +1990,17 @@ class SmartMoneyEngine:
                 if bhit and (now_ts - bhit[0]) < 1800.0:
                     hist_flows = bhit[1]
 
+        pool_is_pit = not bool(asof)
         if hist_flows is None:
-            pool = self.data_fetcher.get_stock_list() if self.data_fetcher is not None else []
-            items = [x for x in (pool or []) if not x.get("is_demo")][:max(20, int(limit))]
+            archived_pool = self._load_core_pool_history().get(asof) if asof else None
+            if archived_pool:
+                items = list(archived_pool)[:max(20, int(limit))]
+                pool_is_pit = True
+            else:
+                pool = self.data_fetcher.get_stock_list() if self.data_fetcher is not None else []
+                items = [x for x in (pool or []) if not x.get("is_demo")][:max(20, int(limit))]
+                if not asof and items and is_cn_trading_day(now.date()) and now.time() >= dtime(15, 0):
+                    self._save_core_pool_day(today_str, items)
             if not items and not is_rt_day:
                 return {"available": False, "trade_date": asof, "is_replay": bool(asof), "reason": "暂无全市场活跃股池"}
 
@@ -2017,6 +2073,7 @@ class SmartMoneyEngine:
         res["generated_at"] = now.strftime("%Y-%m-%d %H:%M:%S")
         res["is_realtime"] = bool(used_realtime and (now.time() < dtime(15, 30)) and res.get("trade_date") == today_str)
         res["realtime_time"] = now.strftime("%H:%M:%S") if res["is_realtime"] else None
+        res["pool_is_point_in_time"] = bool(pool_is_pit)
         if res.get("available"):
             with self._cache_lock:
                 self._core_flow_cache[ck] = (time.time(), res)
