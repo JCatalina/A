@@ -18,18 +18,21 @@
 """
 from __future__ import annotations
 
+import json
 import logging
 import math
+import os
+import re
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timedelta
+from datetime import datetime, time as dtime, timedelta
 from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 import requests
 
-from core.cn_calendar import now_cn
+from core.cn_calendar import is_cn_trading_day, latest_completed_cn_trade_date, now_cn
 from core.http_client import throttled_request
 
 logger = logging.getLogger(__name__)
@@ -736,14 +739,92 @@ def _detect_intraday_kline_shape(bars_by_code: Optional[Dict[str, List[Dict[str,
     }
 
 
+def parse_ths_industry_flow_html(html: str) -> List[Dict[str, Any]]:
+    """解析同花顺数据中心行业资金流 HTML 表格行（提取行业、涨跌幅、流入/流出/净额亿元及公司家数）"""
+    if not html:
+        return []
+    ths = [re.sub(r"\s+", "", re.sub(r"<[^>]+>", "", x)) for x in re.findall(r"<th[^>]*>(.*?)</th>", html, re.S)]
+    idx_in = next((i for i, h in enumerate(ths) if "流入资金" in h or "流入" in h), 4)
+    idx_out = next((i for i, h in enumerate(ths) if "流出资金" in h or "流出" in h), 5)
+    idx_net = next((i for i, h in enumerate(ths) if "净额" in h), 6)
+    idx_cnt = next((i for i, h in enumerate(ths) if "公司家数" in h or "家数" in h), 7)
+    idx_pct = next((i for i, h in enumerate(ths) if "涨跌幅" in h), 3)
+
+    rows: List[Dict[str, Any]] = []
+    for tr in re.findall(r"<tr[^>]*>(.*?)</tr>", html, re.S):
+        tds = [re.sub(r"<[^>]+>", "", x).strip() for x in re.findall(r"<td[^>]*>(.*?)</td>", tr, re.S)]
+        if len(tds) <= max(idx_net, idx_in, idx_out) or not tds[0].isdigit():
+            continue
+        name = tds[1]
+        if not name:
+            continue
+        in_v = _sf(tds[idx_in])
+        out_v = _sf(tds[idx_out])
+        net_v = _sf(tds[idx_net])
+        if net_v is None:
+            continue
+        pct_s = tds[idx_pct].replace("%", "") if idx_pct < len(tds) else ""
+        cnt_v = int(tds[idx_cnt]) if (idx_cnt < len(tds) and tds[idx_cnt].isdigit()) else 0
+        rows.append({
+            "name": name,
+            "change_pct": _r(_sf(pct_s), 2),
+            "in_yi": round(in_v or 0.0, 2),
+            "out_yi": round(out_v or 0.0, 2),
+            "net_yi": round(net_v, 2),
+            "stock_count": cnt_v,
+        })
+    return rows
+
+
+def merge_ths_industry_pages(pages_rows: List[List[Dict[str, Any]]], trade_date: str) -> Dict[str, Any]:
+    """合并同花顺行业资金流降序/升序双页，去重覆盖全部 90 个行业（~5600+ 只全A股票）"""
+    by_name: Dict[str, Dict[str, Any]] = {}
+    for page in pages_rows or []:
+        for it in page or []:
+            nm = str(it.get("name") or "").strip()
+            if nm:
+                by_name[nm] = dict(it)
+
+    if not by_name:
+        return {"available": False, "trade_date": trade_date}
+
+    vals = list(by_name.values())
+    tot_in = round(sum(x.get("in_yi", 0.0) for x in vals), 2)
+    tot_out = round(sum(x.get("out_yi", 0.0) for x in vals), 2)
+    tot_net = round(sum(x.get("net_yi", 0.0) for x in vals), 2)
+    tot_stocks = sum(int(x.get("stock_count") or 0) for x in vals)
+    in_inds = sum(1 for x in vals if x.get("net_yi", 0.0) > 0)
+    out_inds = sum(1 for x in vals if x.get("net_yi", 0.0) < 0)
+
+    top_in = sorted([x for x in vals if x.get("net_yi", 0.0) > 0], key=lambda x: -x["net_yi"])[:8]
+    top_out = sorted([x for x in vals if x.get("net_yi", 0.0) < 0], key=lambda x: x["net_yi"])[:8]
+
+    return {
+        "available": True,
+        "trade_date": trade_date,
+        "source": "ths_90_industries",
+        "total_industries": len(vals),
+        "total_stocks": tot_stocks,
+        "total_in_yi": tot_in,
+        "total_out_yi": tot_out,
+        "total_net_yi": tot_net,
+        "inflow_industries": in_inds,
+        "outflow_industries": out_inds,
+        "top_inflow_industries": top_in,
+        "top_outflow_industries": top_out,
+    }
+
+
 def aggregate_core_market_flow(
     stock_flows: List[Dict[str, Any]],
     target_date: Optional[str] = None,
     index_bars: Optional[Dict[str, List[Dict[str, Any]]]] = None,
+    ths_history: Optional[Dict[str, Dict[str, Any]]] = None,
+    em_history: Optional[Dict[str, Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     """
-    纯函数：聚合全 A 成交活跃前 N 只核心主战场标的的分档主力资金流（严格 <= target_date 截断）。
-    解决龙虎榜仅覆盖 30~50 只异动票导致的全市场大买/出逃失真盲区。
+    纯函数：聚合全 A 行业全覆盖资金流（同花顺 90 行业 ~5666 只主口径）+ 东方财富历史大盘资金流（em_full）+ 核心活跃 240 股结构（辅助）。
+    严格按 <= target_date 截断。
     """
     asof = str(target_date).strip()[:10] if target_date else None
     by_date: Dict[str, List[Dict[str, Any]]] = {}
@@ -805,9 +886,35 @@ def aggregate_core_market_flow(
         }
 
     series = [_summarize_day(d) for d in sorted_dates[-10:]]
+    ths_map = ths_history or {}
+    em_map = em_history or {}
+    for pt in series:
+        td = pt["date"]
+        ths_d = ths_map.get(td) if isinstance(ths_map.get(td), dict) and ths_map.get(td).get("available") else None
+        em_d = em_map.get(td) if isinstance(em_map.get(td), dict) and em_map.get(td).get("main_yi") is not None else None
+        if ths_d is not None:
+            pt["ths_net_yi"] = ths_d.get("total_net_yi")
+            pt["em_net_yi"] = em_d.get("main_yi") if em_d is not None else None
+            pt["display_net_yi"] = ths_d.get("total_net_yi")
+            pt["net_source"] = "ths_full"
+        elif em_d is not None:
+            pt["ths_net_yi"] = None
+            pt["em_net_yi"] = em_d.get("main_yi")
+            pt["display_net_yi"] = em_d.get("main_yi")
+            pt["net_source"] = "em_full"
+        else:
+            pt["ths_net_yi"] = None
+            pt["em_net_yi"] = None
+            pt["display_net_yi"] = pt["main_net_yi"]
+            pt["net_source"] = "core_240"
+
     cur = series[-1]
     prev_s = series[-2] if len(series) >= 2 else {}
     day_pts = by_date[latest_date]
+    ths_cur = ths_map.get(latest_date) if isinstance(ths_map.get(latest_date), dict) and ths_map.get(latest_date).get("available") else None
+    ths_prev = ths_map.get(prev_date) if (prev_date and isinstance(ths_map.get(prev_date), dict) and ths_map.get(prev_date).get("available")) else None
+    em_cur = em_map.get(latest_date) if isinstance(em_map.get(latest_date), dict) and em_map.get(latest_date).get("main_yi") is not None else None
+    em_prev = em_map.get(prev_date) if (prev_date and isinstance(em_map.get(prev_date), dict) and em_map.get(prev_date).get("main_yi") is not None) else None
 
     top_inflow = [
         {
@@ -840,7 +947,64 @@ def aggregate_core_market_flow(
     slope_exit = bool(shape_info.get("slope_45_exit"))
     slope_rally = bool(shape_info.get("slope_45_rally"))
 
-    if (breadth >= 65.0 and (main_yi >= 200.0 or main_ratio >= 5.0)) or ((main_yi >= 120.0 or main_ratio >= 3.5) and slope_rally):
+    # 主判定优先采纳「同花顺全A 90行业全覆盖资金流」（消除新浪分档流系统性正向偏置）
+    if ths_cur is not None:
+        t_net = float(ths_cur.get("total_net_yi") or 0.0)
+        t_in_i = int(ths_cur.get("inflow_industries") or 0)
+        t_out_i = int(ths_cur.get("outflow_industries") or 0)
+        t_inds = int(ths_cur.get("total_industries") or 90)
+        t_stocks = int(ths_cur.get("total_stocks") or 5600)
+        if t_net <= -150.0 or (t_net <= -80.0 and (slope_exit or t_out_i > t_in_i)):
+            m_state, m_label, m_level = "UNILATERAL_EXIT", "🚨 全A主力大幅净流出", "danger"
+            m_headline = (
+                f"同花顺全A（{t_inds}行业 / {t_stocks}股）主力资金大幅净流出 {t_net:+.2f} 亿"
+                f"（流入 {t_in_i} 行业 / 流出 {t_out_i} 行业），核心股均跌 {cur['avg_change_pct'] if cur['avg_change_pct'] is not None else 0:+.2f}%，"
+                "全市场呈现显著抛压兑现态势。"
+            )
+        elif t_net <= -40.0 or (t_net < 0 and t_out_i >= t_in_i):
+            m_state, m_label, m_level = "MILD_OUTFLOW", "⚠️ 全A主力偏空净流出", "warn"
+            m_headline = (
+                f"同花顺全A（{t_inds}行业 / {t_stocks}股）主力净流出 {t_net:+.2f} 亿"
+                f"（流入 {t_in_i} 行业 / 流出 {t_out_i} 行业），整体资金偏谨慎承压。"
+            )
+        elif t_net >= 150.0 or (t_net >= 80.0 and (slope_rally or t_in_i > t_out_i)):
+            m_state, m_label, m_level = "BROAD_ACCUM", "🟢 全A主力大幅净流入", "bull"
+            m_headline = (
+                f"同花顺全A（{t_inds}行业 / {t_stocks}股）主力大幅净流入 {t_net:+.2f} 亿"
+                f"（流入 {t_in_i} 行业 / 流出 {t_out_i} 行业），市场呈资金积极买入态势。"
+            )
+        elif t_net >= 40.0:
+            m_state, m_label, m_level = "MILD_INFLOW", "🟡 全A主力温和净流入", "bull"
+            m_headline = (
+                f"同花顺全A（{t_inds}行业 / {t_stocks}股）主力温和净流入 {t_net:+.2f} 亿"
+                f"（流入 {t_in_i} 行业 / 流出 {t_out_i} 行业），资金小幅占优。"
+            )
+        else:
+            m_state, m_label, m_level = "BALANCED", "⚖️ 全A资金均衡拉锯", "neutral"
+            m_headline = (
+                f"同花顺全A（{t_inds}行业 / {t_stocks}股）主力净额 {t_net:+.2f} 亿"
+                f"（流入 {t_in_i} 行业 / 流出 {t_out_i} 行业），板块结构轮动为主。"
+            )
+    elif em_cur is not None:
+        e_net = float(em_cur.get("main_yi") or 0.0)
+        e_sup = em_cur.get("super_yi")
+        sup_txt = f"（超大单 {float(e_sup):+.1f} 亿）" if e_sup is not None else ""
+        if e_net <= -200.0 or (e_net <= -100.0 and slope_exit):
+            m_state, m_label, m_level = "UNILATERAL_EXIT", "🚨 东财沪深主力大幅净流出", "danger"
+            m_headline = f"东方财富沪深两市主力大幅净流出 {e_net:+.2f} 亿{sup_txt}，市场抛压沉重。"
+        elif e_net <= -50.0:
+            m_state, m_label, m_level = "MILD_OUTFLOW", "⚠️ 东财沪深主力净流出", "warn"
+            m_headline = f"东方财富沪深两市主力净流出 {e_net:+.2f} 亿{sup_txt}，大资金偏谨慎。"
+        elif e_net >= 200.0 or (e_net >= 100.0 and slope_rally):
+            m_state, m_label, m_level = "BROAD_ACCUM", "🟢 东财沪深主力大幅净流入", "bull"
+            m_headline = f"东方财富沪深两市主力大幅净流入 {e_net:+.2f} 亿{sup_txt}，大资金共振买入。"
+        elif e_net >= 50.0:
+            m_state, m_label, m_level = "MILD_INFLOW", "🟡 东财沪深主力温和净流入", "bull"
+            m_headline = f"东方财富沪深两市主力净流入 {e_net:+.2f} 亿{sup_txt}，资金小幅占优。"
+        else:
+            m_state, m_label, m_level = "BALANCED", "⚖️ 东财沪深资金震荡拉锯", "neutral"
+            m_headline = f"东方财富沪深两市主力净额 {e_net:+.2f} 亿{sup_txt}，整体均衡。"
+    elif (breadth >= 65.0 and (main_yi >= 200.0 or main_ratio >= 5.0)) or ((main_yi >= 120.0 or main_ratio >= 3.5) and slope_rally):
         m_state, m_label, m_level = "BROAD_ACCUM", "🟢 主战场全线共振抢筹", "bull"
         m_headline = (
             f"核心 {cur['sample_count']} 股主力大幅净流入 {main_yi:+.1f} 亿，"
@@ -858,7 +1022,7 @@ def aggregate_core_market_flow(
     elif breadth <= 40.0 and med_w <= -3500.0:
         m_state, m_label, m_level = "WEIGHT_MASKED_EXIT", "⚠️ 权重护盘掩盖多数失血", "warn"
         m_headline = (
-            f"虽然主力总净额为 {main_yi:+.1f} 亿，但核心池仅 {breadth:.1f}% 股票流入（单股中位 {med_w:+.0f} 万），"
+            f"虽然热门股净额为 {main_yi:+.1f} 亿，但核心池仅 {breadth:.1f}% 股票流入（单股中位 {med_w:+.0f} 万），"
             "存在少数大票托指数、多数核心标的派发风险。"
         )
     elif breadth >= 52.0 and (main_yi >= 40.0 or main_ratio >= 1.2):
@@ -871,11 +1035,70 @@ def aggregate_core_market_flow(
         m_state, m_label, m_level = "BALANCED", "⚖️ 主战场结构均衡拉锯", "neutral"
         m_headline = f"核心 {cur['sample_count']} 股主力净额 {main_yi:+.1f} 亿（流入 {cur['inflow_count']} / 流出 {cur['outflow_count']}），板块轮动为主。"
 
+    ths_history_list = []
+    ledger_by_date: Dict[str, Dict[str, Any]] = {}
+    if ths_map:
+        for td_k in sorted(ths_map.keys(), reverse=True):
+            if td_k > latest_date:
+                continue
+            item = ths_map.get(td_k)
+            if isinstance(item, dict) and item.get("available"):
+                row_obj = {
+                    "trade_date": td_k,
+                    "net_source": "ths_full",
+                    "source_label": "同花顺全A",
+                    "total_net_yi": item.get("total_net_yi"),
+                    "total_in_yi": item.get("total_in_yi"),
+                    "total_out_yi": item.get("total_out_yi"),
+                    "total_industries": item.get("total_industries"),
+                    "total_stocks": item.get("total_stocks"),
+                    "inflow_industries": item.get("inflow_industries"),
+                    "outflow_industries": item.get("outflow_industries"),
+                    "top_in_name": (item.get("top_inflow_industries") or [{}])[0].get("name"),
+                    "top_in_net_yi": (item.get("top_inflow_industries") or [{}])[0].get("net_yi"),
+                    "top_out_name": (item.get("top_outflow_industries") or [{}])[0].get("name"),
+                    "top_out_net_yi": (item.get("top_outflow_industries") or [{}])[0].get("net_yi"),
+                    "is_final_close": bool(item.get("is_final_close")),
+                    "closed_at": item.get("closed_at"),
+                }
+                if len(ths_history_list) < 30:
+                    ths_history_list.append(row_obj)
+                ledger_by_date[td_k] = row_obj
+
+    if em_map:
+        for td_k in sorted(em_map.keys(), reverse=True):
+            if td_k > latest_date:
+                continue
+            em_it = em_map.get(td_k)
+            if not isinstance(em_it, dict) or em_it.get("main_yi") is None:
+                continue
+            if td_k in ledger_by_date:
+                ledger_by_date[td_k]["em_net_yi"] = em_it.get("main_yi")
+                continue
+            ledger_by_date[td_k] = {
+                "trade_date": td_k,
+                "net_source": "em_full",
+                "source_label": "东财沪深",
+                "total_net_yi": em_it.get("main_yi"),
+                "super_yi": em_it.get("super_yi"),
+                "small_yi": em_it.get("small_yi"),
+                "is_final_close": True,
+                "closed_at": em_it.get("source") or "东财历史档案",
+            }
+
+    history_ledger = [ledger_by_date[k] for k in sorted(ledger_by_date.keys(), reverse=True)[:40]]
+
     return {
         "available": True,
         "trade_date": latest_date,
         "prev_date": prev_date,
         "is_replay": bool(asof),
+        "primary_source": "ths_full" if ths_cur is not None else ("em_full" if em_cur is not None else "core_240"),
+        "ths_flow": ths_cur,
+        "em_flow": em_cur,
+        "ths_history_list": ths_history_list,
+        "history_ledger": history_ledger,
+        "prev_ths_net_yi": ths_prev.get("total_net_yi") if ths_prev else (em_prev.get("main_yi") if em_prev else None),
         "sample_count": cur["sample_count"],
         "total_amt_yi": cur["total_amt_yi"],
         "main_net_yi": main_yi,
@@ -898,8 +1121,8 @@ def aggregate_core_market_flow(
         "top_outflow": top_outflow,
         "daily_series": series,
         "disclaimer": (
-            "主口径说明：统计全 A 成交额排名前 240 只核心活跃标的之新浪分档主力资金汇总"
-            "（覆盖两市约 40%~50% 成交主战场），与交易所龙虎榜异动席位互补对照；分档大单属主动成交代理估算。"
+            "主口径说明：全市场净流入优先采用同花顺数据中心全部 90 个行业汇总（覆盖 ~5600+ 只全A标的，逐日自动存档）；"
+            "新浪前 240 只热门股分档流存在系统性正向偏置，仅作局部权重结构参考。"
         ),
     }
 
@@ -907,8 +1130,18 @@ def aggregate_core_market_flow(
 class SmartMoneyEngine:
     """机构资金建仓 / 出逃分析与全市场龙虎榜机构榜引擎"""
 
-    def __init__(self, data_fetcher=None) -> None:
+    def __init__(
+        self,
+        data_fetcher=None,
+        ths_store_path: Optional[str] = None,
+        em_store_path: Optional[str] = None,
+        intraday_dir: Optional[str] = None,
+    ) -> None:
         self.data_fetcher = data_fetcher
+        cache_root = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cache")
+        self._ths_store_path = ths_store_path or os.path.join(cache_root, "ths_market_flow_history.json")
+        self._em_store_path = em_store_path or os.path.join(cache_root, "em_market_flow_history.json")
+        self._intraday_dir = intraday_dir or os.path.join(cache_root, "intraday")
         self._session = requests.Session()
         self._session.trust_env = False
         self._session.headers.update({
@@ -917,9 +1150,14 @@ class SmartMoneyEngine:
         })
         self._http_lock = threading.RLock()
         self._cache_lock = threading.RLock()
+        self._disk_lock = threading.RLock()
         self._stock_cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
         self._lhb_board_cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
         self._core_flow_cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
+        self._hist_pool_cache: Dict[str, Tuple[float, List[Dict[str, Any]]]] = {}
+        self._rt_map_cache: Tuple[float, str, Dict[str, Dict[str, Any]]] = (0.0, "", {})
+        self._ths_cache: Tuple[float, Dict[str, Any]] = (0.0, {})
+        self._em_sync_fail_ts: float = 0.0
 
     def _get_json(self, url: str, timeout: float = 7.0, headers: Optional[Dict[str, str]] = None) -> Optional[Any]:
         try:
@@ -933,7 +1171,250 @@ class SmartMoneyEngine:
             logger.debug("smart_money_engine HTTP error %s: %s", url[:80], e)
             return None
 
-    def fetch_stock_money_flow(self, code: str, days: int = 40, asof_date: Optional[str] = None) -> List[Dict[str, Any]]:
+    def _get_text(self, url: str, timeout: float = 8.0, encoding: str = "gbk", headers: Optional[Dict[str, str]] = None) -> Optional[str]:
+        try:
+            with throttled_request(url):
+                with self._http_lock:
+                    resp = self._session.get(url, timeout=timeout, headers=headers)
+            if resp.status_code != 200:
+                return None
+            resp.encoding = encoding
+            return resp.text
+        except Exception as e:
+            logger.debug("smart_money_engine text HTTP error %s: %s", url[:80], e)
+            return None
+
+    def _load_ths_history(self) -> Dict[str, Dict[str, Any]]:
+        with self._disk_lock:
+            if not os.path.exists(self._ths_store_path):
+                return {}
+            try:
+                with open(self._ths_store_path, "r", encoding="utf-8") as fh:
+                    raw = json.load(fh)
+                return raw if isinstance(raw, dict) else {}
+            except Exception:
+                return {}
+
+    def _save_ths_history_day(
+        self,
+        day_obj: Dict[str, Any],
+        allow_overwrite_locked: bool = False,
+    ) -> Dict[str, Dict[str, Any]]:
+        td = str(day_obj.get("trade_date") or "")[:10]
+        if not td or not day_obj.get("available"):
+            return self._load_ths_history()
+        with self._disk_lock:
+            hist = self._load_ths_history()
+            existing = hist.get(td)
+            if (
+                not allow_overwrite_locked
+                and isinstance(existing, dict)
+                and existing.get("is_final_close")
+                and existing.get("available")
+            ):
+                return hist
+            hist[td] = day_obj
+            if len(hist) > 500:
+                for old_k in sorted(hist.keys())[:-500]:
+                    hist.pop(old_k, None)
+            try:
+                os.makedirs(os.path.dirname(self._ths_store_path), exist_ok=True)
+                tmp = self._ths_store_path + ".tmp"
+                with open(tmp, "w", encoding="utf-8") as fh:
+                    json.dump(hist, fh, ensure_ascii=False)
+                os.replace(tmp, self._ths_store_path)
+            except Exception as e:
+                logger.debug("ths history save failed: %s", e)
+            return hist
+
+    def get_ths_flow_history(self, days: int = 60, asof_date: Optional[str] = None) -> List[Dict[str, Any]]:
+        """返回按交易日倒序排列的同花顺全A + 东财历史融合大盘主力资金台账"""
+        asof = str(asof_date).strip()[:10] if asof_date else None
+        ths_hist = self._load_ths_history()
+        em_hist = self._load_em_history()
+        merged_by_day: Dict[str, Dict[str, Any]] = {}
+
+        for td_k, item in em_hist.items():
+            td = str(td_k)[:10]
+            if not td or (asof and td > asof):
+                continue
+            if not isinstance(item, dict) or item.get("main_yi") is None:
+                continue
+            merged_by_day[td] = {
+                "trade_date": td,
+                "net_source": "em_full",
+                "source_label": "东财沪深",
+                "total_net_yi": item.get("main_yi"),
+                "super_yi": item.get("super_yi"),
+                "small_yi": item.get("small_yi"),
+                "is_final_close": True,
+                "closed_at": item.get("source") or "东财历史档案",
+            }
+
+        for td_k, item in ths_hist.items():
+            td = str(td_k)[:10]
+            if not td or (asof and td > asof):
+                continue
+            if not isinstance(item, dict) or not item.get("available"):
+                continue
+            merged_by_day[td] = {
+                "trade_date": td,
+                "net_source": "ths_full",
+                "source_label": "同花顺全A",
+                **item,
+            }
+
+        ordered = [merged_by_day[k] for k in sorted(merged_by_day.keys(), reverse=True)]
+        return ordered[:max(1, int(days))]
+
+    def fetch_ths_full_market_flow(
+        self,
+        force: bool = False,
+        mark_final: Optional[bool] = None,
+        allow_overwrite_locked: bool = False,
+    ) -> Dict[str, Any]:
+        """抓取同花顺数据中心全部 90 个行业资金流（覆盖 5,600+ 只全A股票），盘后自动锁定留存历史"""
+        now = now_cn()
+        in_session = is_cn_trading_day(now.date()) and (dtime(9, 25) <= now.time() <= dtime(15, 15))
+        ttl = 45.0 if in_session else 300.0
+        now_ts = time.time()
+        if not force:
+            with self._cache_lock:
+                ts_c, cached = self._ths_cache
+                if cached and cached.get("available") and (now_ts - ts_c) < ttl:
+                    return cached
+
+        trade_date = (
+            now.strftime("%Y-%m-%d")
+            if (is_cn_trading_day(now.date()) and now.time() >= dtime(9, 25))
+            else latest_completed_cn_trade_date(now, cutoff_time=dtime(9, 25))
+        )
+
+        # 若目标日已有盘后永久锁定记录且未显式允许覆写（例如次日盘前），直接返回本地存档不触网覆盖
+        if not allow_overwrite_locked:
+            hist = self._load_ths_history()
+            locked = hist.get(trade_date)
+            if isinstance(locked, dict) and locked.get("available") and locked.get("is_final_close"):
+                with self._cache_lock:
+                    self._ths_cache = (time.time(), locked)
+                return locked
+
+        hdrs = {"Referer": "https://data.10jqka.com.cn/funds/hyzjl/"}
+        urls = [
+            "https://data.10jqka.com.cn/funds/hyzjl/",
+            "https://data.10jqka.com.cn/funds/hyzjl/field/tradezdf/order/asc/",
+        ]
+        pages_rows: List[List[Dict[str, Any]]] = []
+        for u in urls:
+            html = self._get_text(u, timeout=8.0, encoding="gbk", headers=hdrs)
+            if html:
+                rows = parse_ths_industry_flow_html(html)
+                if rows:
+                    pages_rows.append(rows)
+
+        merged = merge_ths_industry_pages(pages_rows, trade_date=trade_date)
+        if merged.get("available"):
+            should_lock = bool(
+                mark_final
+                if mark_final is not None
+                else ((not is_cn_trading_day(now.date())) or now.time() < dtime(9, 25) or now.time() >= dtime(15, 2))
+            )
+            if should_lock:
+                merged["is_final_close"] = True
+                merged["closed_at"] = now.strftime("%Y-%m-%d %H:%M:%S")
+            else:
+                merged["is_final_close"] = False
+            self._save_ths_history_day(merged, allow_overwrite_locked=allow_overwrite_locked)
+            with self._cache_lock:
+                self._ths_cache = (time.time(), merged)
+        return merged
+
+    def archive_postclose_market_flow(self, force: bool = False) -> Dict[str, Any]:
+        """盘后锁定存档：抓取并永久固化同花顺全A当日收盘净流入"""
+        now = now_cn()
+        if is_cn_trading_day(now.date()) and now.time() >= dtime(15, 0):
+            trade_date = now.strftime("%Y-%m-%d")
+        else:
+            if not force:
+                return {"archived": False, "reason": "非盘后锁定时间段"}
+            trade_date = latest_completed_cn_trade_date(now, cutoff_time=dtime(15, 0))
+
+        if not force:
+            existing = self._load_ths_history().get(trade_date)
+            if isinstance(existing, dict) and existing.get("is_final_close") and existing.get("available"):
+                return {"archived": True, "already_locked": True, "trade_date": trade_date, "total_net_yi": existing.get("total_net_yi")}
+
+        res = self.fetch_ths_full_market_flow(force=True, mark_final=True, allow_overwrite_locked=True)
+        with self._cache_lock:
+            self._core_flow_cache.clear()
+        return {
+            "archived": bool(res.get("available")),
+            "trade_date": res.get("trade_date") or trade_date,
+            "total_net_yi": res.get("total_net_yi"),
+        }
+
+    def _fetch_realtime_market_map(self, max_items: int = 320, force: bool = False) -> Tuple[str, Dict[str, Dict[str, Any]]]:
+        """
+        拉取新浪盘中实时全 A 个股分档资金流排行榜 (MoneyFlow.ssl_bkzj_ssggzj&bankuai=hs_a)。
+        解决 ssl_qsfx_lscjfb 盘中不返回当日数据的延迟盲区，3~4 次请求即可秒级覆盖盘中前 240~320 股。
+        """
+        now = now_cn()
+        if not is_cn_trading_day(now.date()) or now.time() < dtime(9, 25):
+            return "", {}
+        today_str = now.strftime("%Y-%m-%d")
+        now_ts = time.time()
+        with self._cache_lock:
+            ts_cached, d_cached, map_cached = self._rt_map_cache
+            if (not force) and d_cached == today_str and map_cached and (now_ts - ts_cached) < 40.0 and len(map_cached) >= min(int(max_items), 240):
+                return d_cached, map_cached
+
+        pages = max(3, min(6, (int(max_items) + 79) // 80))
+        out: Dict[str, Dict[str, Any]] = {}
+        hs_hdr = {"Referer": "https://finance.sina.com.cn/"}
+        for p in range(1, pages + 1):
+            url = (
+                "https://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php/"
+                f"MoneyFlow.ssl_bkzj_ssggzj?page={p}&num=80&sort=amount&asc=0&bankuai=hs_a"
+            )
+            js = self._get_json(url, timeout=6.0, headers=hs_hdr)
+            if not isinstance(js, list) or not js:
+                break
+            for item in js:
+                if not isinstance(item, dict):
+                    continue
+                code = _norm_code(item.get("symbol"))
+                if not code or code in out:
+                    continue
+                r0_n = _sf(item.get("r0_net")) or 0.0
+                r3_n = _sf(item.get("r3_net")) or 0.0
+                net_amt = _sf(item.get("netamount"))
+                main_n = (net_amt - r3_n) if net_amt is not None else r0_n
+                large_n = main_n - r0_n
+                total = _sf(item.get("amount")) or 0.0
+                chg = _sf(item.get("changeratio"))
+                out[code] = {
+                    "code": code,
+                    "name": str(item.get("name") or code).strip(),
+                    "date": today_str,
+                    "close": _sf(item.get("trade")),
+                    "change_pct": _r(chg * 100.0, 2) if chg is not None else None,
+                    "main_net_wan": main_n / 1e4,
+                    "super_net_wan": r0_n / 1e4,
+                    "large_net_wan": large_n / 1e4,
+                    "retail_net_wan": r3_n / 1e4,
+                    "total_amt_wan": total / 1e4,
+                    "main_ratio_pct": (main_n / total * 100.0) if total > 0 else 0.0,
+                    "is_realtime": True,
+                }
+            if len(out) >= int(max_items):
+                break
+
+        if out:
+            with self._cache_lock:
+                self._rt_map_cache = (time.time(), today_str, out)
+        return today_str, out
+
+    def _fetch_stock_history_flow_only(self, code: str, days: int = 40, asof_date: Optional[str] = None) -> List[Dict[str, Any]]:
         sym = _sina_symbol(code)
         url = (
             "https://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php/"
@@ -972,6 +1453,19 @@ class SmartMoneyEngine:
                 "main_ratio_pct": (main_n / total * 100.0) if total > 0 else 0.0,
             })
         rows.sort(key=lambda x: x["date"])
+        return rows
+
+    def fetch_stock_money_flow(self, code: str, days: int = 40, asof_date: Optional[str] = None) -> List[Dict[str, Any]]:
+        rows = self._fetch_stock_history_flow_only(code, days=days, asof_date=asof_date)
+        if asof_date is None and rows:
+            now = now_cn()
+            if is_cn_trading_day(now.date()) and now.time() >= dtime(9, 25):
+                today_str = now.strftime("%Y-%m-%d")
+                if rows[-1]["date"] < today_str:
+                    rt_d, rt_map = self._fetch_realtime_market_map(max_items=400)
+                    rt_row = rt_map.get(_norm_code(code)) if rt_d == today_str else None
+                    if rt_row:
+                        rows = rows + [{k: v for k, v in rt_row.items() if k not in ("code", "name")}]
         return rows
 
     def fetch_stock_lhb_org(self, code: str, asof_date: Optional[str] = None) -> List[Dict[str, Any]]:
@@ -1165,16 +1659,137 @@ class SmartMoneyEngine:
             out.append({"date": dt_fmt, "open": o, "close": c, "high": h, "low": l})
         return out
 
+    def _load_em_history(self) -> Dict[str, Dict[str, Any]]:
+        """加载东方财富历史大盘资金流（合并 em_market_flow_history.json 与盘中 prev_close_*.json 存档）"""
+        merged: Dict[str, Dict[str, Any]] = {}
+        with self._disk_lock:
+            if os.path.isdir(self._intraday_dir):
+                try:
+                    for fn in sorted(os.listdir(self._intraday_dir)):
+                        if not (fn.startswith("prev_close_") and fn.endswith(".json")):
+                            continue
+                        td = fn[len("prev_close_"):-len(".json")][:10]
+                        if len(td) != 10:
+                            continue
+                        with open(os.path.join(self._intraday_dir, fn), "r", encoding="utf-8") as fh:
+                            arc = json.load(fh)
+                        cf = (arc or {}).get("capital_flow") or {}
+                        m_yi = _sf(cf.get("main_yi"))
+                        if m_yi is not None and cf.get("source") != "ths_full":
+                            merged[td] = {
+                                "trade_date": td,
+                                "main_yi": round(m_yi, 2),
+                                "super_yi": _r(_sf(cf.get("super_yi")), 2),
+                                "small_yi": _r(_sf(cf.get("small_yi")), 2),
+                                "source": "prev_close_archive",
+                            }
+                except Exception:
+                    pass
+            if os.path.exists(self._em_store_path):
+                try:
+                    with open(self._em_store_path, "r", encoding="utf-8") as fh:
+                        raw = json.load(fh)
+                    if isinstance(raw, dict):
+                        for k, v in raw.items():
+                            if isinstance(v, dict) and v.get("main_yi") is not None:
+                                merged[str(k)[:10]] = v
+                except Exception:
+                    pass
+        return merged
+
+    def sync_eastmoney_market_history(self, force: bool = False, lmt: int = 60) -> Dict[str, Any]:
+        """尝试从东财 push2his 节点低频补拉沪深两市近 60 日真实主力资金流并永久落盘"""
+        now_ts = time.time()
+        if (not force) and (now_ts - self._em_sync_fail_ts) < 120.0:
+            hist = self._load_em_history()
+            return {"synced": False, "reason": "东财节点冷却中", "count": len(hist)}
+
+        hosts = (
+            ("16.push2his.eastmoney.com", "82.push2his.eastmoney.com", "65.push2his.eastmoney.com", "push2his.eastmoney.com")
+            if force else ("16.push2his.eastmoney.com", "82.push2his.eastmoney.com")
+        )
+        ut = "b2884a393a59ad64002292a3e90d46a5"
+        hdr = {"Referer": "https://data.eastmoney.com/zjlx/dpzjlx.html"}
+        klines: List[str] = []
+        used_host = None
+        for host in hosts:
+            url = (
+                f"https://{host}/api/qt/stock/fflow/daykline/get"
+                f"?lmt={int(lmt)}&klt=101&fields1=f1,f2,f3,f7&fields2=f51,f52,f53,f54,f55,f56"
+                f"&ut={ut}&secid=1.000001&secid2=0.399001"
+            )
+            js = self._get_json(url, timeout=6.0, headers=hdr)
+            kl = ((js or {}).get("data") or {}).get("klines") or []
+            if kl:
+                klines = kl
+                used_host = host
+                break
+
+        if not klines:
+            self._em_sync_fail_ts = time.time()
+            hist = self._load_em_history()
+            return {"synced": False, "reason": "当前网络直连东财 push2his 节点被远端断连，已保留现有历史存档", "count": len(hist)}
+
+        with self._disk_lock:
+            existing: Dict[str, Dict[str, Any]] = {}
+            if os.path.exists(self._em_store_path):
+                try:
+                    with open(self._em_store_path, "r", encoding="utf-8") as fh:
+                        raw = json.load(fh)
+                    if isinstance(raw, dict):
+                        existing = raw
+                except Exception:
+                    existing = {}
+            added = 0
+            for line in klines:
+                p = str(line).split(",")
+                if len(p) < 6:
+                    continue
+                td = p[0].strip()[:10]
+                m_v, s_v, med_v, l_v, sup_v = (_sf(x) for x in p[1:6])
+                if len(td) != 10 or m_v is None:
+                    continue
+                if td not in existing:
+                    added += 1
+                existing[td] = {
+                    "trade_date": td,
+                    "main_yi": round(m_v / 1e8, 2),
+                    "small_yi": _r(s_v / 1e8 if s_v is not None else None, 2),
+                    "medium_yi": _r(med_v / 1e8 if med_v is not None else None, 2),
+                    "large_yi": _r(l_v / 1e8 if l_v is not None else None, 2),
+                    "super_yi": _r(sup_v / 1e8 if sup_v is not None else None, 2),
+                    "source": used_host or "eastmoney",
+                }
+            if len(existing) > 500:
+                for old_k in sorted(existing.keys())[:-500]:
+                    existing.pop(old_k, None)
+            try:
+                os.makedirs(os.path.dirname(self._em_store_path), exist_ok=True)
+                tmp = self._em_store_path + ".tmp"
+                with open(tmp, "w", encoding="utf-8") as fh:
+                    json.dump(existing, fh, ensure_ascii=False)
+                os.replace(tmp, self._em_store_path)
+            except Exception as e:
+                logger.debug("em history save failed: %s", e)
+
+        with self._cache_lock:
+            self._core_flow_cache.clear()
+        return {"synced": True, "added": added, "total": len(existing), "host": used_host}
+
     def get_market_core_flow(
         self,
         target_date: Optional[str] = None,
         limit: int = 240,
         force: bool = False,
     ) -> Dict[str, Any]:
-        """全市场成交额前 N 只核心主战场股票分档主力资金流汇总（含日内 45° 出逃识别与近 10 日序列）"""
+        """全市场成交额前 N 只核心主战场股票分档主力资金流汇总（盘中自动融合实时榜单，含日内 45° 出逃与近 10 日序列）"""
         asof = str(target_date).strip()[:10] if target_date else None
+        now = now_cn()
+        today_str = now.strftime("%Y-%m-%d")
+        is_rt_day = (asof is None) and is_cn_trading_day(now.date()) and (now.time() >= dtime(9, 25))
+        in_session = is_rt_day and (now.time() <= dtime(15, 10))
         ck = f"{asof or 'live'}:{int(limit)}"
-        ttl = 1800.0 if asof else 180.0
+        ttl = 1800.0 if asof else (45.0 if in_session else 180.0)
         now_ts = time.time()
         if not force:
             with self._cache_lock:
@@ -1182,31 +1797,83 @@ class SmartMoneyEngine:
                 if hit and (now_ts - hit[0]) < ttl:
                     return hit[1]
 
-        pool = self.data_fetcher.get_stock_list() if self.data_fetcher is not None else []
-        items = [x for x in (pool or []) if not x.get("is_demo")][:max(20, int(limit))]
-        if not items:
-            return {"available": False, "trade_date": asof, "is_replay": bool(asof), "reason": "暂无全市场活跃股池"}
+        # 1) 优先复用 30 分钟历史基底缓存（盘中轮询零耗时重抓历史 240 只）
+        base_key = f"{asof or f'live:{today_str}'}:{int(limit)}"
+        hist_flows: Optional[List[Dict[str, Any]]] = None
+        if not (force and asof is None and now.time() >= dtime(15, 15)):
+            with self._cache_lock:
+                bhit = self._hist_pool_cache.get(base_key)
+                if bhit and (now_ts - bhit[0]) < 1800.0:
+                    hist_flows = bhit[1]
 
-        def _fetch_item(it: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-            code = _norm_code(it.get("code"))
-            if not code:
-                return None
-            flows = self.fetch_stock_money_flow(code, days=20, asof_date=asof)
-            if not flows:
-                return None
-            return {"code": code, "name": str(it.get("name") or code), "flows": flows}
+        if hist_flows is None:
+            pool = self.data_fetcher.get_stock_list() if self.data_fetcher is not None else []
+            items = [x for x in (pool or []) if not x.get("is_demo")][:max(20, int(limit))]
+            if not items and not is_rt_day:
+                return {"available": False, "trade_date": asof, "is_replay": bool(asof), "reason": "暂无全市场活跃股池"}
 
-        with ThreadPoolExecutor(max_workers=10) as ex:
+            def _fetch_item(it: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+                code = _norm_code(it.get("code"))
+                if not code:
+                    return None
+                flows = self._fetch_stock_history_flow_only(code, days=20, asof_date=asof)
+                if not flows:
+                    return None
+                return {"code": code, "name": str(it.get("name") or code), "flows": flows}
+
+            with ThreadPoolExecutor(max_workers=10) as ex:
+                hist_flows = [x for x in ex.map(_fetch_item, items) if x] if items else []
+            if hist_flows:
+                with self._cache_lock:
+                    self._hist_pool_cache[base_key] = (time.time(), hist_flows)
+                    if len(self._hist_pool_cache) > 20:
+                        oldest = min(self._hist_pool_cache, key=lambda k: self._hist_pool_cache[k][0])
+                        self._hist_pool_cache.pop(oldest, None)
+
+        # 2) 盘中/当日交易时段：并发抓取同花顺全A 90行业资金流 + 新浪前limit实时流 + 30m 指数 K 线
+        with ThreadPoolExecutor(max_workers=4) as ex:
             f_idx1 = ex.submit(self._fetch_index_30m_bars, "sh000001", 96)
             f_idx2 = ex.submit(self._fetch_index_30m_bars, "sz399006", 96)
-            stock_flows = [x for x in ex.map(_fetch_item, items) if x]
+            f_ths = ex.submit(self.fetch_ths_full_market_flow, force) if asof is None else None
+            f_rt = ex.submit(self._fetch_realtime_market_map, max(int(limit), 240), force) if is_rt_day else None
             idx_bars = {
                 "sh000001": f_idx1.result() or [],
                 "sz399006": f_idx2.result() or [],
             }
+            if f_ths is not None:
+                f_ths.result()
+            rt_date, rt_map = f_rt.result() if f_rt is not None else ("", {})
+        ths_history = self._load_ths_history()
+        em_history = self._load_em_history()
 
-        res = aggregate_core_market_flow(stock_flows, target_date=asof, index_bars=idx_bars)
-        res["generated_at"] = now_cn().strftime("%Y-%m-%d %H:%M:%S")
+        merged_flows: List[Dict[str, Any]] = []
+        used_realtime = False
+        if is_rt_day and rt_date == today_str and rt_map:
+            used_realtime = True
+            by_code: Dict[str, Dict[str, Any]] = {}
+            # 1) 保留前 N 个历史交易日的完整活跃基底 (< today_str)
+            for hst in (hist_flows or []):
+                c = hst["code"]
+                f_hist = [r for r in (hst.get("flows") or []) if str(r.get("date") or "")[:10] < today_str]
+                if f_hist:
+                    by_code[c] = {"code": c, "name": hst.get("name") or c, "flows": f_hist}
+            # 2) 注入今天盘中实时成交前 limit 股的当日流 (today_str)，确保今日同样是完整实时样本
+            for rt_row in list(rt_map.values())[:max(20, int(limit))]:
+                c = rt_row["code"]
+                entry = by_code.setdefault(c, {"code": c, "name": rt_row["name"], "flows": []})
+                entry["name"] = rt_row["name"] or entry["name"]
+                entry["flows"].append({k: v for k, v in rt_row.items() if k not in ("code", "name")})
+            merged_flows = list(by_code.values())
+        else:
+            merged_flows = list(hist_flows or [])
+
+        if not merged_flows:
+            return {"available": False, "trade_date": asof, "is_replay": bool(asof), "reason": "暂无全市场核心主战场分档资金流数据"}
+
+        res = aggregate_core_market_flow(merged_flows, target_date=asof, index_bars=idx_bars, ths_history=ths_history, em_history=em_history)
+        res["generated_at"] = now.strftime("%Y-%m-%d %H:%M:%S")
+        res["is_realtime"] = bool(used_realtime and (now.time() < dtime(15, 30)) and res.get("trade_date") == today_str)
+        res["realtime_time"] = now.strftime("%H:%M:%S") if res["is_realtime"] else None
         if res.get("available"):
             with self._cache_lock:
                 self._core_flow_cache[ck] = (time.time(), res)

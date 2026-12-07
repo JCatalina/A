@@ -129,6 +129,19 @@ def start_prewarm_threads(
         ("resonance-prewarm", container.resonance_engine.build),
         ("smart-money-lhb-prewarm", container.smart_money_engine.get_market_org_leaderboard),
     ]
+    def _warm_smart_money_core() -> None:
+        from datetime import time as _dt
+        from core.cn_calendar import is_cn_trading_day as _is_td, now_cn as _now_cn
+        n = _now_cn()
+        if _is_td(n.date()) and n.time() >= _dt(15, 10):
+            container.smart_money_engine.archive_postclose_market_flow(force=False)
+        else:
+            container.smart_money_engine.get_market_core_flow()
+        try:
+            container.smart_money_engine.sync_eastmoney_market_history(force=False)
+        except Exception:
+            pass
+
     tier3: List[Tuple[str, Callable[[], None]]] = [
         ("ice-prewarm", container.ice_engine.warm_all),
         ("report-prewarm", _warm_report),
@@ -136,7 +149,7 @@ def start_prewarm_threads(
         ("rebound-picks-prewarm", container.rebound_picks_engine.build),
         ("atlas-prewarm", container.atlas_picker_engine.build),
         ("bottom-signal-prewarm", container.bottom_signal_engine.build),
-        ("smart-money-core-flow-prewarm", container.smart_money_engine.get_market_core_flow),
+        ("smart-money-core-flow-prewarm", _warm_smart_money_core),
         ("factor-prewarm", _warm_factor),
     ]
 

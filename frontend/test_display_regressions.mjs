@@ -61,9 +61,9 @@ const createMockNode = (id = "") => {
             if (child?.id) elements.set(child.id, child);
             return child;
         },
-        addEventListener() {},
-        removeEventListener() {},
-        setAttribute() {},
+        addEventListener() { },
+        removeEventListener() { },
+        setAttribute() { },
         querySelector: () => createMockNode(),
         querySelectorAll: () => [],
         insertAdjacentHTML(_pos, htmlStr) { _html += htmlStr; },
@@ -85,7 +85,7 @@ const chartInstances = new Map();
 globalThis.document = {
     readyState: "complete",
     visibilityState: "visible",
-    addEventListener() {},
+    addEventListener() { },
     createElement: () => createMockNode(),
     getElementById: (id) => element(id),
     querySelector: (sel) => {
@@ -105,14 +105,14 @@ globalThis.window = {
             globalThis.window.location.hash = url;
         },
     },
-    addEventListener() {},
-    scrollTo() {},
+    addEventListener() { },
+    scrollTo() { },
 };
 
 globalThis.CSS = { escape: (s) => String(s) };
 globalThis.ResizeObserver = class {
-    observe() {}
-    disconnect() {}
+    observe() { }
+    disconnect() { }
 };
 globalThis.echarts = {
     init(dom) {
@@ -122,11 +122,11 @@ globalThis.echarts = {
                 if (dom?.id === "klineChart") capturedKlineOption = opt;
                 if (dom?.id === "macroKlineChart") capturedMacroKlineOption = opt;
             },
-            resize() {},
-            clear() {},
-            on() {},
+            resize() { },
+            clear() { },
+            on() { },
             isDisposed: () => false,
-            dispose() {},
+            dispose() { },
         };
         if (dom) chartInstances.set(dom, inst);
         return inst;
@@ -191,8 +191,8 @@ async function main() {
     assert.ok(allCss.includes("@media (max-width: 768px)"));
 
     const shellHtml = fs.readFileSync(path.join(__dirname, "index.html"), "utf8");
-    assert.ok(shellHtml.includes('/static/styles/main.css?v=4.9.0'));
-    assert.ok(shellHtml.includes('type="module" src="/static/main.js?v=4.9.0"'));
+    assert.ok(shellHtml.includes('/static/styles/main.css?v=4.9.1'));
+    assert.ok(shellHtml.includes('type="module" src="/static/main.js?v=4.9.1"'));
     assert.ok(shellHtml.includes('id="tabAtlasView"'));
     assert.ok(shellHtml.includes('id="globalDateBar"'));
     assert.ok(shellHtml.includes('id="globalDateBtn"'));
@@ -1219,33 +1219,57 @@ async function main() {
     assert.ok(intradayTemplate.includes('id="intradayCoreFlowSection"'), "缺少全A主战场240股资金雷达容器");
     intradayPageMod.renderIntradayCoreFlow({
         available: true,
-        trade_date: "2026-12-04",
-        is_replay: true,
+        trade_date: "2026-12-07",
+        is_replay: false,
+        is_realtime: false,
+        primary_source: "ths_full",
+        ths_flow: {
+            available: true,
+            total_industries: 90,
+            total_stocks: 5666,
+            total_in_yi: 4793.94,
+            total_out_yi: 5033.50,
+            total_net_yi: -239.61,
+            inflow_industries: 42,
+            outflow_industries: 48,
+            is_final_close: true,
+            closed_at: "2026-12-07 15:10:00",
+            top_inflow_industries: [{ name: "白酒", change_pct: 4.29, net_yi: 23.48, in_yi: 100.68, out_yi: 77.2, stock_count: 19 }],
+            top_outflow_industries: [{ name: "通信设备", change_pct: -3.58, net_yi: -59.99, in_yi: 200.0, out_yi: 259.99, stock_count: 85 }],
+        },
+        history_ledger: [
+            { trade_date: "2026-12-07", net_source: "ths_full", source_label: "同花顺全A", total_net_yi: -239.61, total_in_yi: 4793.94, total_out_yi: 5033.50, inflow_industries: 42, outflow_industries: 48, top_in_name: "白酒", top_in_net_yi: 23.48, top_out_name: "通信设备", top_out_net_yi: -59.99, is_final_close: true, closed_at: "2026-12-07 15:10:00" },
+            { trade_date: "2026-12-01", net_source: "em_full", source_label: "东财沪深", total_net_yi: -556.59, super_yi: -282.51, is_final_close: true },
+        ],
         sample_count: 240,
-        total_amt_yi: 9111.0,
-        main_net_yi: -128.9,
-        super_net_yi: -23.8,
-        median_main_wan: -12933,
-        inflow_count: 77,
-        outflow_count: 163,
-        inflow_breadth_pct: 32.1,
-        avg_change_pct: -3.34,
+        total_amt_yi: 6905.0,
+        main_net_yi: 96.4,
+        super_net_yi: 132.3,
+        median_main_wan: 771,
+        inflow_count: 123,
+        outflow_count: 117,
+        inflow_breadth_pct: 51.2,
+        avg_change_pct: -1.73,
         market_state: "UNILATERAL_EXIT",
-        market_state_label: "🚨 主战场放量单边出逃",
+        market_state_label: "🚨 全A主力大幅净流出",
         market_alert_level: "danger",
-        headline: "核心 240 股主力净流出 -128.9 亿",
-        intraday_shape: { available: true, slope_45_exit: true, shape_label: "📉 日内 45° 阶梯单边下砸出逃" },
-        top_inflow: [{ code: "600519", name: "贵州茅台", change_pct: 2.15, main_net_wan: 204148, total_amt_yi: 85.2 }],
-        top_outflow: [{ code: "300308", name: "中际旭创", change_pct: -9.12, main_net_wan: -152482, total_amt_yi: 253.0 }],
+        headline: "同花顺全A（90行业 / 5666股）主力资金大幅净流出 -239.61 亿",
+        intraday_shape: { available: true, slope_45_exit: false, shape_label: "⚖️ 日内常规震荡分化" },
+        top_inflow: [{ code: "688795", name: "摩尔线程", change_pct: 4.27, main_net_wan: 356400, total_amt_yi: 84.9 }],
+        top_outflow: [{ code: "300308", name: "中际旭创", change_pct: -5.63, main_net_wan: -89200, total_amt_yi: 95.0 }],
         daily_series: [
-            { date: "2026-11-27", main_net_yi: 1213.3, inflow_count: 219, outflow_count: 21, median_main_wan: 38386, avg_change_pct: 11.12 },
-            { date: "2026-12-04", main_net_yi: -128.9, inflow_count: 77, outflow_count: 163, median_main_wan: -12933, avg_change_pct: -3.34 },
+            { date: "2026-12-01", main_net_yi: -102.0, em_net_yi: -556.59, display_net_yi: -556.59, net_source: "em_full", inflow_count: 98, outflow_count: 141, avg_change_pct: -0.93 },
+            { date: "2026-12-04", main_net_yi: -59.0, display_net_yi: -59.0, net_source: "core_240", inflow_count: 88, outflow_count: 152, avg_change_pct: -2.23 },
+            { date: "2026-12-07", main_net_yi: 96.4, ths_net_yi: -239.61, display_net_yi: -239.61, net_source: "ths_full", inflow_count: 123, outflow_count: 117, avg_change_pct: -1.73 },
         ],
     });
-    assert.match(element("intradayCoreFlowHero").innerHTML, /45°/);
-    assert.match(element("intradayCoreFlowHero").innerHTML, /1213亿/);
-    assert.match(element("intradayCoreInflowTable").innerHTML, /贵州茅台/);
-    assert.match(element("intradayCoreOutflowTable").innerHTML, /中际旭创/);
+    assert.match(element("intradayCoreFlowSummary").innerHTML, /-239\.61亿/);
+    assert.match(element("intradayCoreFlowHero").innerHTML, /-240亿/);
+    assert.match(element("intradayCoreFlowHero").innerHTML, /同花顺收盘/);
+    assert.match(element("intradayCoreFlowHero").innerHTML, /东财沪深/);
+    assert.match(element("intradayCoreFlowHero").innerHTML, /-557亿/);
+    assert.match(element("intradayCoreInflowTable").innerHTML, /白酒/);
+    assert.match(element("intradayCoreOutflowTable").innerHTML, /通信设备/);
     assert.doesNotMatch(element("intradayCoreFlowHero").innerHTML + element("intradayCoreOutflowTable").innerHTML, /undefined|NaN|高胜率|多头期望/);
 
     console.log("PASS: ESM architecture, hash router, active-tab poller, modular CSS, score/ICE/factor/screener/news/intraday/journal/guide/resonance/rebound-picks/volume-pulse/atlas display regressions");

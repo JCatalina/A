@@ -642,7 +642,7 @@ class IntradaySentimentEngine:
         }
 
     def _fallback_core_capital_flow(self, today: str, is_replay: bool = False) -> Optional[Dict[str, Any]]:
-        """东财 push2/push2his 断连时，自动回退至 SmartMoneyEngine 核心 240 股主战场真实资金汇总"""
+        """东财 push2/push2his 断连时，优先回退至同花顺全A 90行业全覆盖资金流汇总（消除新浪正向偏差）"""
         sm = getattr(self, "smart_money_engine", None)
         if sm is None:
             return None
@@ -652,17 +652,21 @@ class IntradaySentimentEngine:
                 return None
             if is_replay and cf.get("trade_date") != today:
                 return None
+            ths = cf.get("ths_flow") or {}
+            if not ths.get("available"):
+                return None
             return {
                 "available": True,
-                "source": "core_market_240",
-                "time": "15:00" if is_replay else "日内汇总",
-                "main_yi": cf.get("main_net_yi"),
-                "super_yi": cf.get("super_net_yi"),
-                "small_yi": cf.get("retail_net_yi"),
+                "source": "ths_full",
+                "time": cf.get("realtime_time") or ("15:00" if is_replay else "日内汇总"),
+                "main_yi": ths.get("total_net_yi"),
+                "super_yi": None,
+                "in_yi": ths.get("total_in_yi"),
+                "out_yi": ths.get("total_out_yi"),
                 "prev_date": cf.get("prev_date"),
-                "prev_main_yi": cf.get("prev_main_net_yi"),
-                "prev_super_yi": cf.get("prev_super_net_yi"),
-                "sample_count": cf.get("sample_count"),
+                "prev_main_yi": cf.get("prev_ths_net_yi"),
+                "prev_super_yi": None,
+                "sample_count": ths.get("total_stocks"),
                 "series": [],
             }
         except Exception as e:

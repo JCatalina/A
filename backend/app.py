@@ -61,6 +61,7 @@ async def lifespan(_app: FastAPI):
         volume_pulse_engine=services.volume_pulse_engine,
         atlas_picker_engine=services.atlas_picker_engine,
         bottom_signal_engine=services.bottom_signal_engine,
+        smart_money_engine=services.smart_money_engine,
     )
     _scheduler.start()
     yield
@@ -69,7 +70,7 @@ async def lifespan(_app: FastAPI):
 
 app = FastAPI(
     title="A股规则筛选技术指标与多维支撑压力位量化分析系统",
-    version="4.9.0",
+    version="4.9.1",
     lifespan=lifespan,
 )
 

@@ -83,9 +83,26 @@ def get_market_core_flow(
     limit: int = Query(240, ge=40, le=240, description="核心活跃股统计样本数（默认240）"),
     force: bool = Query(False, description="跳过短缓存强制刷新"),
 ):
-    """获取全 A 核心成交主战场股票分档主力资金流汇总（含单股中位数、流入广度与日内45°出逃形态）"""
+    """获取全 A 核心成交主战场股票分档主力资金流汇总（含同花顺90行业全A主口径与东财历史融合）"""
     data = services.smart_money_engine.get_market_core_flow(target_date=date, limit=limit, force=force)
     return {"status": "success", "data": data}
+
+
+@router.get("/api/market/flow-history")
+def get_market_flow_history(
+    days: int = Query(60, ge=1, le=500, description="返回最近 N 个已存档交易日（默认60）"),
+    date: Optional[str] = Query(None, description="可选历史截止日 YYYY-MM-DD"),
+):
+    """获取盘后永久锁定存档的全A每日资金流入流出历史台账"""
+    rows = services.smart_money_engine.get_ths_flow_history(days=days, asof_date=date)
+    return {"status": "success", "total": len(rows), "data": rows}
+
+
+@router.post("/api/market/sync-em-history")
+def sync_eastmoney_history():
+    """手动触发补拉东方财富近60日沪深大盘历史资金净流入（成功即永久落盘）"""
+    res = services.smart_money_engine.sync_eastmoney_market_history(force=True)
+    return {"status": "success", "data": res}
 
 
 @router.post("/api/screener/run")

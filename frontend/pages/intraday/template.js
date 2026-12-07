@@ -82,11 +82,11 @@ export const intradayTemplate = `
                 <div class="report-table-wrap" id="intradayThemeTable"></div>
             </section>
 
-            <!-- 5b. 全市场主战场核心240股资金流雷达（主口径） -->
+            <!-- 5b. 全A全市场主力资金雷达（同花顺90行业全覆盖主口径） -->
             <section class="intraday-section" id="intradayCoreFlowSection">
                 <div class="intraday-sec-head">
-                    <h2>🏛️ 全A成交主战场 240 股主力资金雷达（主口径）</h2>
-                    <span class="intraday-sec-sub" id="intradayCoreFlowSummary">正在汇总全市场核心主战场资金流向与日内30m结构…</span>
+                    <h2>🏛️ 全A全市场主力资金雷达（同花顺 90 行业全覆盖 · 5,600+ 股主口径）</h2>
+                    <span class="intraday-sec-sub" id="intradayCoreFlowSummary">正在汇总同花顺全A行业主力资金流向与日内30m结构…</span>
                 </div>
                 <div class="intraday-panel-box" id="intradayCoreFlowHero">
                     <div class="intraday-hero-empty">正在聚合成交额前 240 核心标的资金净流入、中位数与 30m 形态…</div>

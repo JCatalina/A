@@ -36,7 +36,7 @@ class RefreshScheduler(threading.Thread):
                  factor_engine=None, news_engine=None, market_report=None, intraday_engine=None,
                  prediction_journal=None, resonance_engine=None, rebound_picks_engine=None,
                  volume_pulse_engine=None, atlas_picker_engine=None, startup_grace_seconds: float = 90.0,
-                 bottom_signal_engine=None):
+                 bottom_signal_engine=None, smart_money_engine=None):
         super().__init__(daemon=True, name="refresh-scheduler")
         self.fetcher = data_fetcher
         self.scanner = scanner_engine
@@ -52,6 +52,7 @@ class RefreshScheduler(threading.Thread):
         self.volume_pulse = volume_pulse_engine
         self.atlas_picker = atlas_picker_engine
         self.bottom_signal = bottom_signal_engine
+        self.smart_money = smart_money_engine
         self.startup_grace_seconds = max(0.0, float(startup_grace_seconds))
         self._started_at = time.monotonic()
         self._last_intraday_ts = 0.0
@@ -60,6 +61,7 @@ class RefreshScheduler(threading.Thread):
         self._scan_date: Optional[date] = None
         self._calib_date: Optional[date] = None
         self._report_date: Optional[date] = None
+        self._smart_money_date: Optional[date] = None
         self._preopen_journal_date: Optional[date] = None
         self._calib_fail_ts = 0.0
         self._stop = threading.Event()
@@ -95,6 +97,8 @@ class RefreshScheduler(threading.Thread):
         if self.bottom_signal is not None:
             self.register_intraday_job("bottom_signal_build", lambda: self.bottom_signal.build())
             self.register_offhours_job("bottom_signal_build", lambda: self.bottom_signal.build())
+        if self.smart_money is not None:
+            self.register_intraday_job("smart_money_core_flow", lambda: self.smart_money.get_market_core_flow(force=True))
 
     def register_intraday_job(self, name: str, fn: Callable[[], None]) -> None:
         self._intraday_jobs.append((name, fn))
@@ -145,6 +149,8 @@ class RefreshScheduler(threading.Thread):
                 self._launch_postclose_calib(today)
             if self._report_date != today:
                 self._launch_postclose_report(today)
+            if self._smart_money_date != today:
+                self._launch_postclose_smart_money(today)
 
         session = self._session(now)
         if session:
@@ -334,3 +340,35 @@ class RefreshScheduler(threading.Thread):
                     self._report_date = None
 
         threading.Thread(target=_run, name="postclose-report", daemon=True).start()
+
+    def _launch_postclose_smart_money(self, sm_day: date) -> None:
+        if self.smart_money is None:
+            self._smart_money_date = sm_day
+            return
+        self._smart_money_date = sm_day
+
+        def _run():
+            try:
+                cur_cn = now_cn()
+                if sm_day == cur_cn.date():
+                    ready_dt = datetime.combine(sm_day, dtime(15, 10))
+                    wait_s = (ready_dt - cur_cn).total_seconds()
+                    if wait_s > 0:
+                        self._stop.wait(min(wait_s, 600.0))
+                res = self.smart_money.archive_postclose_market_flow(force=True)
+                try:
+                    self.smart_money.sync_eastmoney_market_history(force=False)
+                except Exception:
+                    pass
+                if not res or not res.get("available"):
+                    raise RuntimeError("postclose smart money archive unavailable")
+                logger.info(
+                    "Post-close smart money archived: date=%s net=%s亿 locked=%s",
+                    res.get("trade_date"), res.get("total_net_yi"), res.get("is_final_close"),
+                )
+            except Exception as e:
+                logger.warning("Post-close smart money archive failed: %s", e)
+                if self._smart_money_date == sm_day:
+                    self._smart_money_date = None
+
+        threading.Thread(target=_run, name="postclose-smart-money", daemon=True).start()

@@ -255,6 +255,17 @@
     display: inline-block; margin-left: 4px; padding: 0 5px; border-radius: 4px;
     font-size: 10px; font-weight: 700; background: #fef3c7; color: #92400e; border: 1px solid #fde68a;
 }
+.core-flow-hist-scroll { max-height: 240px; overflow-y: auto; border: 1px solid #e2e8f0; border-radius: 8px; }
+.core-flow-hist-table { margin: 0; font-size: 12px; }
+.core-flow-hist-table thead th { position: sticky; top: 0; background: #f8fafc; z-index: 1; }
+.cf-lock-tag {
+    display: inline-block; padding: 1px 6px; border-radius: 999px; font-size: 10.5px; font-weight: 700;
+    background: #f1f5f9; color: #475569; border: 1px solid #cbd5e1; white-space: nowrap;
+}
+.cf-lock-tag.is-locked { background: #ecfdf5; color: #047857; border-color: #6ee7b7; }
+.cf-lock-tag.is-em { background: #eff6ff; color: #1d4ed8; border-color: #bfdbfe; }
+.core-flow-10d-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
+.cf-sync-btn { padding: 3px 10px; font-size: 11.5px; }
 @media (max-width: 1024px) {
     .core-flow-kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
     .core-flow-10d-strip { grid-template-columns: repeat(5, minmax(0, 1fr)); }

@@ -8,7 +8,8 @@ import os
 import sys
 import tempfile
 import unittest
-from unittest.mock import MagicMock
+from datetime import datetime
+from unittest.mock import MagicMock, patch
 
 import pandas as pd
 
@@ -19,6 +20,8 @@ from smart_money_engine import (
     aggregate_core_market_flow,
     aggregate_market_org_leaderboard,
     evaluate_smart_money_state,
+    merge_ths_industry_pages,
+    parse_ths_industry_flow_html,
 )
 from watchlist_engine import WatchlistEngine
 
@@ -260,6 +263,122 @@ class TestMarketOrgLeaderboardAndWatchlist(unittest.TestCase):
         self.assertEqual(res_1204["market_state"], "UNILATERAL_EXIT")
         self.assertLess(res_1204["median_main_wan"], -50000.0)
         self.assertEqual(len(res_1204["daily_series"]), 2)  # 未来日 12-07 已被严格截断
+
+    def test_intraday_realtime_core_flow_merges_today_bar(self):
+        # 模拟 2026-12-07 13:05 盘中交易时段：历史接口仅到 12-04，盘中实时榜单返回 12-07 数据
+        fake_now = datetime(2026, 12, 7, 13, 5, 0)
+        df_mock = MagicMock()
+        df_mock.get_stock_list.return_value = [
+            {"code": "300308", "name": "中际旭创"},
+            {"code": "688795", "name": "摩尔线程"},
+        ]
+        eng = SmartMoneyEngine(df_mock)
+        eng._fetch_index_30m_bars = MagicMock(return_value=[])
+        eng._fetch_stock_history_flow_only = MagicMock(side_effect=lambda code, days=20, asof_date=None: [
+            {"date": "2026-12-04", "main_net_wan": -10000.0, "super_net_wan": -8000.0, "retail_net_wan": 2000.0, "total_amt_wan": 200000.0, "change_pct": -5.0}
+        ])
+        eng._fetch_realtime_market_map = MagicMock(return_value=("2026-12-07", {
+            "688795": {"code": "688795", "name": "摩尔线程", "date": "2026-12-07", "close": 285.0, "change_pct": 4.5, "main_net_wan": 350000.0, "super_net_wan": 340000.0, "large_net_wan": 10000.0, "retail_net_wan": 0.0, "total_amt_wan": 840000.0, "main_ratio_pct": 41.7, "is_realtime": True},
+            "300308": {"code": "300308", "name": "中际旭创", "date": "2026-12-07", "close": 415.0, "change_pct": -5.6, "main_net_wan": -89000.0, "super_net_wan": -85000.0, "large_net_wan": -4000.0, "retail_net_wan": 0.0, "total_amt_wan": 950000.0, "main_ratio_pct": -9.4, "is_realtime": True},
+        }))
+        with patch("smart_money_engine.now_cn", return_value=fake_now):
+            res = eng.get_market_core_flow(limit=240, force=True)
+        self.assertTrue(res["available"])
+        self.assertTrue(res["is_realtime"])
+        self.assertEqual(res["trade_date"], "2026-12-07")
+        self.assertEqual(res["realtime_time"], "13:05:00")
+        self.assertEqual([x["date"] for x in res["daily_series"]], ["2026-12-04", "2026-12-07"])
+        self.assertEqual(res["top_inflow"][0]["code"], "688795")
+        self.assertEqual(res["top_outflow"][0]["code"], "300308")
+
+    def test_ths_90_industries_override_sina_positive_bias(self):
+        html_desc = """
+        <table><thead><tr><th>序号</th><th>行业</th><th>行业指数</th><th>涨跌幅</th><th>流入资金(亿)</th><th>流出资金(亿)</th><th>净额(亿)</th><th>公司家数</th></tr></thead>
+        <tbody>
+            <tr><td>1</td><td>白酒</td><td>2191.94</td><td>4.29%</td><td>100.68</td><td>77.20</td><td>23.48</td><td>19</td></tr>
+            <tr><td>2</td><td>通信设备</td><td>12000.0</td><td>-3.58%</td><td>200.00</td><td>259.99</td><td>-59.99</td><td>85</td></tr>
+        </tbody></table>
+        """
+        html_asc = """
+        <table><thead><tr><th>序号</th><th>行业</th><th>行业指数</th><th>涨跌幅</th><th>流入资金(亿)</th><th>流出资金(亿)</th><th>净额(亿)</th><th>公司家数</th></tr></thead>
+        <tbody>
+            <tr><td>1</td><td>通信设备</td><td>12000.0</td><td>-3.58%</td><td>200.00</td><td>259.99</td><td>-59.99</td><td>85</td></tr>
+            <tr><td>2</td><td>元件</td><td>9000.0</td><td>-4.79%</td><td>100.00</td><td>303.10</td><td>-203.10</td><td>62</td></tr>
+        </tbody></table>
+        """
+        p1 = parse_ths_industry_flow_html(html_desc)
+        p2 = parse_ths_industry_flow_html(html_asc)
+        merged = merge_ths_industry_pages([p1, p2], trade_date="2026-12-07")
+        self.assertTrue(merged["available"])
+        self.assertEqual(merged["total_industries"], 3)  # 通信设备已去重
+        self.assertAlmostEqual(merged["total_net_yi"], -239.61, places=2)
+        self.assertEqual(merged["top_inflow_industries"][0]["name"], "白酒")
+        self.assertEqual(merged["top_outflow_industries"][0]["name"], "元件")
+
+        # 即使新浪 240 热门股受偏置显示 +96.4 亿，合入同花顺 -239.61 亿后主判定仍必须为大幅净流出
+        stock_flows = [
+            {
+                "code": f"{600000 + i}",
+                "name": f"热门{i}",
+                "flows": [
+                    {"date": "2026-12-07", "main_net_wan": 48200.0 if i < 12 else -10000.0, "super_net_wan": 40000.0, "retail_net_wan": -5000.0, "total_amt_wan": 300000.0, "change_pct": -1.73}
+                ],
+            }
+            for i in range(20)
+        ]
+        res = aggregate_core_market_flow(stock_flows, target_date="2026-12-07", ths_history={"2026-12-07": merged})
+        self.assertEqual(res["primary_source"], "ths_full")
+        self.assertEqual(res["market_state"], "UNILATERAL_EXIT")
+        self.assertEqual(res["market_alert_level"], "danger")
+        self.assertAlmostEqual(res["ths_flow"]["total_net_yi"], -239.61, places=2)
+        self.assertEqual(res["daily_series"][-1]["net_source"], "ths_full")
+        self.assertAlmostEqual(res["daily_series"][-1]["display_net_yi"], -239.61, places=2)
+
+    def test_ths_postclose_lock_and_em_history_merge(self):
+        with tempfile.TemporaryDirectory() as td:
+            store_p = os.path.join(td, "ths_hist.json")
+            em_store = os.path.join(td, "em_hist.json")
+            intraday_dir = os.path.join(td, "intraday")
+            os.makedirs(intraday_dir, exist_ok=True)
+            import json
+            with open(os.path.join(intraday_dir, "prev_close_2026-11-27.json"), "w", encoding="utf-8") as fh:
+                json.dump({"capital_flow": {"main_yi": 1076.73, "super_yi": 892.98, "small_yi": -396.99}}, fh)
+
+            eng = SmartMoneyEngine(ths_store_path=store_p, em_store_path=em_store, intraday_dir=intraday_dir)
+            locked_rec = {
+                "available": True,
+                "trade_date": "2026-12-07",
+                "total_industries": 90,
+                "total_stocks": 5666,
+                "total_in_yi": 4793.94,
+                "total_out_yi": 5033.5,
+                "total_net_yi": -239.61,
+                "inflow_industries": 42,
+                "outflow_industries": 48,
+                "is_final_close": True,
+                "closed_at": "2026-12-07 15:10:00",
+            }
+            eng._save_ths_history_day(locked_rec, allow_overwrite_locked=True)
+            eng._save_ths_history_day({**locked_rec, "total_net_yi": 0.0, "is_final_close": False}, allow_overwrite_locked=False)
+            self.assertAlmostEqual(eng.get_ths_flow_history(days=10)[0]["total_net_yi"], -239.61, places=2)
+
+            # 次日盘前 (09:05) 调用不得触网覆写昨日锁定记录
+            eng._get_text = MagicMock(side_effect=AssertionError("盘前不应触网覆盖昨日已锁定历史"))
+            with patch("smart_money_engine.now_cn", return_value=datetime(2026, 12, 8, 9, 5, 0)):
+                pre_res = eng.fetch_ths_full_market_flow(force=True)
+            self.assertAlmostEqual(pre_res["total_net_yi"], -239.61, places=2)
+
+            # 验证东财已有存档加载与 push2his 补拉合并
+            em_map = eng._load_em_history()
+            self.assertAlmostEqual(em_map["2026-11-27"]["main_yi"], 1076.73, places=2)
+            eng._get_json = MagicMock(return_value={
+                "data": {"klines": ["2026-12-04,-45100000000.0,32000000000.0,13100000000.0,-20000000000.0,-25100000000.0"]}
+            })
+            sync_res = eng.sync_eastmoney_market_history(force=True)
+            self.assertTrue(sync_res["synced"])
+            em_map2 = eng._load_em_history()
+            self.assertAlmostEqual(em_map2["2026-12-04"]["main_yi"], -451.0, places=2)
+            self.assertAlmostEqual(em_map2["2026-11-27"]["main_yi"], 1076.73, places=2)
 
     def test_watchlist_attaches_smart_money_summary(self):
         with tempfile.TemporaryDirectory() as td:

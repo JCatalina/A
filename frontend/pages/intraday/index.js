@@ -38,6 +38,8 @@ export async function loadIntradaySentiment(opts = {}) {
     if (!force && dateStr && intradayCacheByDate.has(dateStr)) {
         store.intradayData = intradayCacheByDate.get(dateStr);
         renderIntradaySentiment(store.intradayData);
+        loadIntradayCoreFlow(dateStr, reqId, force);
+        loadIntradayOrgLeaderboard(dateStr, reqId, force);
         if (timeEl) timeEl.textContent = `历史回放 ${store.intradayData.date || dateStr}`;
         return;
     }
@@ -249,9 +251,11 @@ function renderIntradayCompare(d) {
                 br.available ? `上涨占比 ${rptNum(br.up_ratio, 1)}% · 昨占比 ${br.prev_up_ratio != null ? rptNum(br.prev_up_ratio, 1) + "%" : "未存档"}` : "分布暂不可用"
             ),
             rptCard(
-                "大盘主力资金净流入",
+                cf.source === "ths_full" ? "全A主力资金净流入（同花顺）" : "大盘主力资金净流入",
                 cf.available ? `<span class="rpt-pct ${rptTone(cf.main_yi)}">${fmtSigned(cf.main_yi, 1, "亿")}</span>` : "—",
-                `超大单 ${fmtSigned(cf.super_yi, 1, "亿")} · 昨全天 ${cf.prev_main_yi != null ? fmtSigned(cf.prev_main_yi, 1, "亿") : "—"}`
+                cf.source === "ths_full"
+                    ? `总流入 ${rptNum(cf.in_yi, 0)}亿 / 总流出 ${rptNum(cf.out_yi, 0)}亿 · 昨 ${cf.prev_main_yi != null ? fmtSigned(cf.prev_main_yi, 1, "亿") : "未存档"}`
+                    : `超大单 ${fmtSigned(cf.super_yi, 1, "亿")} · 昨全天 ${cf.prev_main_yi != null ? fmtSigned(cf.prev_main_yi, 1, "亿") : "—"}`
             ),
         ].join("");
     }
@@ -684,6 +688,31 @@ function bindIntradayEvents() {
         intradayThemeTab = btn.dataset.themeTab || "concept_inflow";
         renderIntradayThemeTable(store.intradayData);
     });
+
+    document.getElementById("intradayCoreFlowHero")?.addEventListener("click", async (e) => {
+        const btn = e.target.closest("[data-sync-em-history]");
+        if (!btn || btn.disabled) return;
+        const origText = btn.textContent;
+        btn.disabled = true;
+        btn.textContent = "⏳ 正在探测东财节点...";
+        try {
+            const res = await fetch("/api/market/sync-em-history", { method: "POST" });
+            const js = await res.json();
+            const d = js?.data || {};
+            await loadIntradayCoreFlow(store.selectedDate || null, null, true);
+            const tipEl = document.getElementById("cfSyncStatusText");
+            if (tipEl) {
+                tipEl.textContent = d.synced
+                    ? `✅ 已同步东财历史 ${d.total ?? d.count ?? ""} 日 (${d.host || "OK"})`
+                    : `⚠️ 东财远端节点暂未连通（${d.reason || "网络断连"}），已展示全部本地历史存档`;
+            }
+        } catch (err) {
+            btn.textContent = origText;
+            btn.disabled = false;
+            const tipEl = document.getElementById("cfSyncStatusText");
+            if (tipEl) tipEl.textContent = `⚠️ 补拉请求异常: ${err?.message || "network error"}`;
+        }
+    });
 }
 
 export function mount(rootEl) {
@@ -758,7 +787,8 @@ export function renderIntradayCoreFlow(cf) {
         return;
     }
 
-    const netYi = Number(cf.main_net_yi || 0);
+    const ths = cf.ths_flow && cf.ths_flow.available ? cf.ths_flow : null;
+    const netYi = Number(ths ? ths.total_net_yi : (cf.main_net_yi || 0));
     const superYi = Number(cf.super_net_yi || 0);
     const medWan = Number(cf.median_main_wan || 0);
     const medTxt = Math.abs(medWan) >= 10000 ? `${medWan >= 0 ? "+" : ""}${(medWan / 10000).toFixed(2)}亿` : `${medWan >= 0 ? "+" : ""}${medWan.toFixed(0)}万`;
@@ -767,55 +797,190 @@ export function renderIntradayCoreFlow(cf) {
     const series = cf.daily_series || [];
 
     if (sumEl) {
-        sumEl.innerHTML = `统计日 ${escapeHtml(cf.trade_date || "--")} · 样本 ${cf.sample_count || 0} 只 · 成交 ${cf.total_amt_yi != null ? Number(cf.total_amt_yi).toFixed(0) : "—"} 亿 · <b>${escapeHtml(cf.market_state_label || "—")}</b>`;
+        const modePrefix = cf.is_realtime
+            ? `⚡ 盘中实时 ${escapeHtml(cf.trade_date || "--")} (${escapeHtml(cf.realtime_time || "--")})`
+            : `统计日 ${escapeHtml(cf.trade_date || "--")}`;
+        const scopeTxt = ths
+            ? `同花顺 ${ths.total_industries || 90} 行业 / ${ths.total_stocks || 0} 股 · 全A净额 <b class="${netYi >= 0 ? "rpt-pct up" : "rpt-pct down"}">${netYi >= 0 ? "+" : ""}${netYi.toFixed(2)}亿</b>`
+            : `热门样本 ${cf.sample_count || 0} 只 · 成交 ${cf.total_amt_yi != null ? Number(cf.total_amt_yi).toFixed(0) : "—"} 亿`;
+        sumEl.innerHTML = `${modePrefix} · ${scopeTxt} · <b>${escapeHtml(cf.market_state_label || "—")}</b>`;
     }
+
+    const ledger = Array.isArray(cf.history_ledger) ? cf.history_ledger : [];
+    const emFlow = cf.em_flow && cf.em_flow.available ? cf.em_flow : null;
 
     const stripHtml = series.length ? `
         <div class="core-flow-10d-wrap">
-            <div class="core-flow-10d-title">近 ${series.length} 个交易日主战场节奏（红吸筹 / 绿出逃）：</div>
+            <div class="core-flow-10d-head">
+                <div class="core-flow-10d-title">近 ${series.length} 个交易日资金节奏（已存档日用同花顺/东财全A真实净流入，未存档日列 240 股广度 · 红入/绿出）：</div>
+                <div>
+                    <small id="cfSyncStatusText" class="muted" style="margin-right:6px"></small>
+                    <button type="button" class="btn-secondary cf-sync-btn" data-sync-em-history>🔄 补拉东财历史</button>
+                </div>
+            </div>
             <div class="core-flow-10d-strip">
                 ${series.map(pt => {
-                    const v = Number(pt.main_net_yi || 0);
-                    const cls = v >= 100 ? "cf-hot-up" : (v >= 0 ? "cf-up" : (v <= -100 ? "cf-hot-down" : "cf-down"));
+                    const isThsPt = pt.net_source === "ths_full" && pt.ths_net_yi != null;
+                    const isEmPt = !isThsPt && pt.net_source === "em_full" && pt.em_net_yi != null;
+                    if (isThsPt || isEmPt) {
+                        const v = Number(isThsPt ? pt.ths_net_yi : pt.em_net_yi);
+                        const cls = v >= 100 ? "cf-hot-up" : (v >= 0 ? "cf-up" : (v <= -100 ? "cf-hot-down" : "cf-down"));
+                        const srcTxt = isThsPt ? "同花顺全A" : "东财沪深";
+                        return `
+                            <div class="core-flow-day-chip ${cls}" title="日期 ${escapeHtml(pt.date || "")}｜口径:${srcTxt} ${v >= 0 ? "+" : ""}${v.toFixed(2)}亿｜均涨 ${pt.avg_change_pct != null ? pt.avg_change_pct + "%" : "--"}｜240股 ${pt.inflow_count ?? 0}/${pt.outflow_count ?? 0}">
+                                <span class="cf-d">${escapeHtml(String(pt.date || "").slice(5))}</span>
+                                <b class="cf-v">${v >= 0 ? "+" : ""}${v.toFixed(0)}亿</b>
+                                <small class="cf-b">${srcTxt}</small>
+                            </div>
+                        `;
+                    }
+                    const inCnt = Number(pt.inflow_count || 0);
+                    const outCnt = Number(pt.outflow_count || 0);
+                    const avgChg = pt.avg_change_pct != null ? Number(pt.avg_change_pct) : null;
+                    const isUpBias = avgChg != null ? (avgChg >= 0 && inCnt >= outCnt) : (inCnt >= outCnt);
+                    const cls = isUpBias ? "cf-up" : "cf-down";
+                    const mainTxt = avgChg != null ? `${avgChg >= 0 ? "+" : ""}${avgChg.toFixed(2)}%` : `${inCnt}/${outCnt}`;
                     return `
-                        <div class="core-flow-day-chip ${cls}" title="日期 ${escapeHtml(pt.date)}｜均涨 ${pt.avg_change_pct != null ? pt.avg_change_pct + "%" : "--"}｜流入${pt.inflow_count}/流出${pt.outflow_count}｜中位${Number(pt.median_main_wan || 0).toFixed(0)}万">
+                        <div class="core-flow-day-chip ${cls}" title="日期 ${escapeHtml(pt.date || "")}｜未存档全A，暂以热门240股广度与均值涨跌替代｜240股流入${inCnt}/流出${outCnt}｜均涨 ${avgChg != null ? avgChg.toFixed(2) + "%" : "--"}">
                             <span class="cf-d">${escapeHtml(String(pt.date || "").slice(5))}</span>
-                            <b class="cf-v">${v >= 0 ? "+" : ""}${v.toFixed(0)}亿</b>
-                            <small class="cf-b">${pt.inflow_count}/${pt.outflow_count}</small>
+                            <b class="cf-v">${mainTxt}</b>
+                            <small class="cf-b">未存档(${inCnt}/${outCnt})</small>
                         </div>
                     `;
                 }).join("")}
             </div>
         </div>
+    ` : `
+        <div class="core-flow-10d-wrap">
+            <div class="core-flow-10d-head">
+                <div class="core-flow-10d-title">大盘资金历史档案</div>
+                <div>
+                    <small id="cfSyncStatusText" class="muted" style="margin-right:6px"></small>
+                    <button type="button" class="btn-secondary cf-sync-btn" data-sync-em-history>🔄 补拉东财历史</button>
+                </div>
+            </div>
+        </div>
+    `;
+
+    const ledgerHtml = ledger.length ? `
+        <div class="core-flow-10d-wrap">
+            <div class="core-flow-10d-title">📅 收盘大盘主力资金永久台账（共 ${ledger.length} 个已存档交易日 · 同花顺盘后自动锁定 + 东财历史融合）：</div>
+            <div class="core-flow-hist-scroll">
+                <table class="report-table core-flow-hist-table">
+                    <thead>
+                        <tr><th>交易日</th><th>数据口径与锁定状态</th><th>全A主力净流入</th><th>流入/流出或超大单</th><th>行业多空 / 领流领出</th><th>存档时间</th></tr>
+                    </thead>
+                    <tbody>
+                        ${ledger.map(row => {
+                            const rowNet = Number(row.total_net_yi || 0);
+                            const isThsRow = row.net_source === "ths_full";
+                            const tagCls = isThsRow ? (row.is_final_close ? "is-locked" : "") : "is-em";
+                            const tagTxt = isThsRow
+                                ? (row.is_final_close ? "🔒 同花顺收盘" : "⚡ 同花顺盘中")
+                                : "📦 东财沪深";
+                            const detailCol = isThsRow
+                                ? (row.total_in_yi != null ? `${Number(row.total_in_yi).toFixed(0)} / ${Number(row.total_out_yi || 0).toFixed(0)}亿` : "—")
+                                : (row.super_yi != null ? `超大单 ${Number(row.super_yi) >= 0 ? "+" : ""}${Number(row.super_yi).toFixed(2)}亿` : "—");
+                            const leaderCol = isThsRow
+                                ? `${row.inflow_industries ?? "—"}/${row.outflow_industries ?? "—"}行业${row.top_in_name ? ` · 领入 ${escapeHtml(row.top_in_name)}` : ""}${row.top_out_name ? ` / 领出 ${escapeHtml(row.top_out_name)}` : ""}`
+                                : (row.note ? escapeHtml(row.note) : "沪深两市主力净额");
+                            const tsTxt = row.closed_at ? escapeHtml(String(row.closed_at).slice(5, 16)) : (row.is_final_close ? "已定格" : "实时");
+                            return `
+                                <tr>
+                                    <td><strong>${escapeHtml(row.trade_date || "")}</strong></td>
+                                    <td><span class="cf-lock-tag ${tagCls}">${tagTxt}</span></td>
+                                    <td class="rpt-pct ${rowNet >= 0 ? "up" : "down"}"><b>${rowNet >= 0 ? "+" : ""}${rowNet.toFixed(2)}亿</b></td>
+                                    <td>${detailCol}</td>
+                                    <td>${leaderCol}</td>
+                                    <td><small class="muted">${tsTxt}</small></td>
+                                </tr>
+                            `;
+                        }).join("")}
+                    </tbody>
+                </table>
+            </div>
+        </div>
     ` : "";
+
+    const kpisHtml = ths ? `
+        <div class="cf-kpi"><span>全A主力净流入 (同花顺)</span><b class="rpt-pct ${netYi >= 0 ? "up" : "down"}">${netYi >= 0 ? "+" : ""}${netYi.toFixed(2)}亿</b></div>
+        <div class="cf-kpi"><span>全A总流入 / 总流出</span><b>${Number(ths.total_in_yi || 0).toFixed(0)} / ${Number(ths.total_out_yi || 0).toFixed(0)}亿</b></div>
+        <div class="cf-kpi"><span>行业流入 / 流出家数</span><b><span class="rpt-pct up">${ths.inflow_industries || 0}</span> / <span class="rpt-pct down">${ths.outflow_industries || 0}</span> (${ths.total_industries || 90}行业)</b></div>
+        <div class="cf-kpi"><span>热门240股流入广度</span><b><span class="rpt-pct up">${cf.inflow_count || 0}</span> / <span class="rpt-pct down">${cf.outflow_count || 0}</span> (${breadth.toFixed(1)}%)</b></div>
+        <div class="cf-kpi"><span>核心股均值涨跌</span><b class="rpt-pct ${Number(cf.avg_change_pct || 0) >= 0 ? "up" : "down"}">${cf.avg_change_pct != null ? `${Number(cf.avg_change_pct) >= 0 ? "+" : ""}${Number(cf.avg_change_pct).toFixed(2)}%` : "—"}</b></div>
+    ` : (emFlow ? `
+        <div class="cf-kpi"><span>沪深主力净流入 (东财)</span><b class="rpt-pct ${Number(emFlow.total_net_yi || 0) >= 0 ? "up" : "down"}">${Number(emFlow.total_net_yi || 0) >= 0 ? "+" : ""}${Number(emFlow.total_net_yi || 0).toFixed(2)}亿</b></div>
+        <div class="cf-kpi"><span>超大单净流入 (东财)</span><b class="rpt-pct ${Number(emFlow.super_yi || 0) >= 0 ? "up" : "down"}">${Number(emFlow.super_yi || 0) >= 0 ? "+" : ""}${Number(emFlow.super_yi || 0).toFixed(2)}亿</b></div>
+        <div class="cf-kpi"><span>热门240股流入广度</span><b><span class="rpt-pct up">${cf.inflow_count || 0}</span> / <span class="rpt-pct down">${cf.outflow_count || 0}</span> (${breadth.toFixed(1)}%)</b></div>
+        <div class="cf-kpi"><span>样本均值涨跌</span><b class="rpt-pct ${Number(cf.avg_change_pct || 0) >= 0 ? "up" : "down"}">${cf.avg_change_pct != null ? `${Number(cf.avg_change_pct) >= 0 ? "+" : ""}${Number(cf.avg_change_pct).toFixed(2)}%` : "—"}</b></div>
+        <div class="cf-kpi"><span>存档状态</span><b>📦 东财历史存档</b></div>
+    ` : `
+        <div class="cf-kpi"><span>热门240股净额 (辅助)</span><b class="rpt-pct ${netYi >= 0 ? "up" : "down"}">${netYi >= 0 ? "+" : ""}${netYi.toFixed(1)}亿</b></div>
+        <div class="cf-kpi"><span>超大单净额 (热门股)</span><b class="rpt-pct ${superYi >= 0 ? "up" : "down"}">${superYi >= 0 ? "+" : ""}${superYi.toFixed(1)}亿</b></div>
+        <div class="cf-kpi"><span>单股主力中位数</span><b class="rpt-pct ${medWan >= 0 ? "up" : "down"}">${medTxt}</b></div>
+        <div class="cf-kpi"><span>流入 / 流出家数</span><b><span class="rpt-pct up">${cf.inflow_count || 0}</span> / <span class="rpt-pct down">${cf.outflow_count || 0}</span> (${breadth.toFixed(1)}%)</b></div>
+        <div class="cf-kpi"><span>样本均值涨跌</span><b class="rpt-pct ${Number(cf.avg_change_pct || 0) >= 0 ? "up" : "down"}">${cf.avg_change_pct != null ? `${Number(cf.avg_change_pct) >= 0 ? "+" : ""}${Number(cf.avg_change_pct).toFixed(2)}%` : "—"}</b></div>
+    `);
+
+    const topRightStatus = cf.is_replay
+        ? "⏪ 历史严格截断回放"
+        : (cf.is_realtime
+            ? `⚡ 盘中实时抓取 (${escapeHtml(cf.realtime_time || "最新")})`
+            : (ths?.is_final_close
+                ? `🔒 收盘已锁定 (${escapeHtml(ths.closed_at || cf.trade_date || "")})`
+                : "📊 盘后收盘聚合"));
 
     heroEl.innerHTML = `
         <div class="core-flow-banner level-${escapeHtml(cf.market_alert_level || "neutral")}">
             <div class="core-flow-banner-top">
                 <span class="core-flow-badge">${escapeHtml(cf.market_state_label || "资金分析")}</span>
                 ${shape.available ? `<span class="core-flow-shape ${shape.slope_45_exit ? "is-exit" : (shape.slope_45_rally ? "is-rally" : "")}">${escapeHtml(shape.shape_label || "")}</span>` : ""}
-                <small class="muted">${cf.is_replay ? "⏪ 历史严格截断回放" : "⚡ 核心主战场实时/收盘聚合"}</small>
+                <small class="muted">${topRightStatus}</small>
             </div>
             <p class="core-flow-headline">${escapeHtml(cf.headline || "")}</p>
-            <div class="core-flow-kpis">
-                <div class="cf-kpi"><span>主力净流入 (${cf.sample_count || 0}股)</span><b class="rpt-pct ${netYi >= 0 ? "up" : "down"}">${netYi >= 0 ? "+" : ""}${netYi.toFixed(1)}亿</b></div>
-                <div class="cf-kpi"><span>超大单净额</span><b class="rpt-pct ${superYi >= 0 ? "up" : "down"}">${superYi >= 0 ? "+" : ""}${superYi.toFixed(1)}亿</b></div>
-                <div class="cf-kpi"><span>单股主力中位数</span><b class="rpt-pct ${medWan >= 0 ? "up" : "down"}">${medTxt}</b></div>
-                <div class="cf-kpi"><span>流入 / 流出家数</span><b><span class="rpt-pct up">${cf.inflow_count || 0}</span> / <span class="rpt-pct down">${cf.outflow_count || 0}</span> (${breadth.toFixed(1)}%)</b></div>
-                <div class="cf-kpi"><span>样本均值涨跌</span><b class="rpt-pct ${Number(cf.avg_change_pct || 0) >= 0 ? "up" : "down"}">${cf.avg_change_pct != null ? `${Number(cf.avg_change_pct) >= 0 ? "+" : ""}${Number(cf.avg_change_pct).toFixed(2)}%` : "—"}</b></div>
-            </div>
+            <div class="core-flow-kpis">${kpisHtml}</div>
             ${stripHtml}
+            ${ledgerHtml}
         </div>
     `;
+
+    const renderIndTable = (rows, isIn) => {
+        if (!rows || !rows.length) return "";
+        return `
+            <div class="intraday-panel-head">
+                <strong>${isIn ? "🟢 全A行业主力净流入 TOP8（同花顺）" : "🚨 全A行业主力大幅出逃 TOP8（同花顺）"}</strong>
+                <small>${isIn ? "全市场90行业净流入居前" : "全市场90行业净流出居前"}</small>
+            </div>
+            <table class="report-table">
+                <thead>
+                    <tr><th>行业板块</th><th>涨跌幅</th><th>主力净额</th><th>流出 / 流入</th></tr>
+                </thead>
+                <tbody>
+                    ${rows.map(r => {
+                        const chg = r.change_pct;
+                        const netYiRow = Number(r.net_yi || 0);
+                        return `
+                            <tr>
+                                <td><strong>${escapeHtml(r.name || "")}</strong> <small class="muted">${r.stock_count || 0}股</small></td>
+                                <td class="rpt-pct ${chg != null ? (chg >= 0 ? "up" : "down") : ""}">${chg != null ? `${chg >= 0 ? "+" : ""}${Number(chg).toFixed(2)}%` : "—"}</td>
+                                <td class="rpt-pct ${netYiRow >= 0 ? "up" : "down"}"><b>${netYiRow >= 0 ? "+" : ""}${netYiRow.toFixed(2)}亿</b></td>
+                                <td>${Number(r.out_yi || 0).toFixed(1)} / ${Number(r.in_yi || 0).toFixed(1)}亿</td>
+                            </tr>
+                        `;
+                    }).join("")}
+                </tbody>
+            </table>
+        `;
+    };
 
     const renderCoreTable = (rows, isIn) => {
         if (!rows || !rows.length) {
             return `<div class="report-empty">${isIn ? "暂无主战场流入排行" : "暂无主战场出逃排行"}</div>`;
         }
         return `
-            <div class="intraday-panel-head">
-                <strong>${isIn ? "🟢 核心权重资金扫货 TOP8" : "🚨 核心权重主力出逃 TOP8"}</strong>
-                <small>${isIn ? "全A主战场主力净流入前8" : "全A主战场主力净流出前8"}</small>
+            <div class="intraday-panel-head" ${ths ? 'style="margin-top:14px"' : ""}>
+                <strong>${isIn ? "🔥 活跃热门个股扫货 TOP8（辅助）" : "⚠️ 活跃热门个股流出 TOP8（辅助）"}</strong>
+                <small>${isIn ? "前240热门成交股净流入前8" : "前240热门成交股净流出前8"}</small>
             </div>
             <table class="report-table">
                 <thead>
@@ -843,8 +1008,10 @@ export function renderIntradayCoreFlow(cf) {
         `;
     };
 
-    inEl.innerHTML = renderCoreTable(cf.top_inflow, true);
-    outEl.innerHTML = renderCoreTable(cf.top_outflow, false);
+    const indInHtml = ths ? renderIndTable(ths.top_inflow_industries, true) : "";
+    const indOutHtml = ths ? renderIndTable(ths.top_outflow_industries, false) : "";
+    inEl.innerHTML = indInHtml + renderCoreTable(cf.top_inflow, true);
+    outEl.innerHTML = indOutHtml + renderCoreTable(cf.top_outflow, false);
 }
 
 export async function loadIntradayOrgLeaderboard(dateStr = null, reqId = null, force = false) {
