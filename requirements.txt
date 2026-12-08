@@ -4,3 +4,5 @@ requests>=2.31.0
 pandas>=2.2.0
 numpy>=1.26.0
 python-multipart>=0.0.9
+pyarrow>=15.0.0
+baostock>=0.8.8

@@ -529,21 +529,34 @@ class MarketReportEngine:
                 return snap
         except Exception as e:
             logger.warning("snapshot archive failed: %s", e)
+        try:
+            from core.pit_store import get_default_pit_store
+            pit_snap = get_default_pit_store().get_market_breadth(d)
+            if pit_snap:
+                return pit_snap
+        except Exception as e:
+            logger.debug("PIT breadth lookup failed (%s): %s", d, e)
         return {"date": d, "available": False,
-                "reason": "涨跌家数与平均股价只有实时接口，该日未存档；系统每个交易日收盘后自动存档，之后的日报都会有。"}
+                "reason": "涨跌家数与平均股价只有实时接口，该日未存档；系统每个交易日收盘后自动存档，或运行 PIT 全A历史回补后即可离线复盘。"}
 
     def breadth_history(self, upto: str, n: int = 30) -> List[Dict[str, Any]]:
-        if not os.path.isdir(self.report_dir):
-            return []
-        names = sorted(f for f in os.listdir(self.report_dir) if f.startswith("snapshot_") and f.endswith(".json"))
-        out = []
-        for f in names:
-            d = f[9:19]
-            if d <= upto:
-                s = self._disk_load(f) or {}
-                out.append({"date": d, "up": s.get("up"), "down": s.get("down"), "avg_price": s.get("avg_price"),
-                            "median_pct": s.get("median_pct"), "up_ratio": s.get("up_ratio")})
-        return out[-n:]
+        by_date: Dict[str, Dict[str, Any]] = {}
+        try:
+            from core.pit_store import get_default_pit_store
+            for row in get_default_pit_store().get_market_breadth_history(upto, n=n):
+                if row.get("date"):
+                    by_date[str(row["date"])] = row
+        except Exception as e:
+            logger.debug("PIT breadth_history lookup failed: %s", e)
+        if os.path.isdir(self.report_dir):
+            names = sorted(f for f in os.listdir(self.report_dir) if f.startswith("snapshot_") and f.endswith(".json"))
+            for f in names:
+                d = f[9:19]
+                if d <= upto:
+                    s = self._disk_load(f) or {}
+                    by_date[d] = {"date": d, "up": s.get("up"), "down": s.get("down"), "avg_price": s.get("avg_price"),
+                                  "median_pct": s.get("median_pct"), "up_ratio": s.get("up_ratio")}
+        return [by_date[k] for k in sorted(by_date.keys())][-n:]
 
     # ---------- 北向 / 南向 ----------
     def connect_flows(self, n: int = 60) -> List[Dict[str, Any]]:

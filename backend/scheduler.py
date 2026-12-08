@@ -69,6 +69,7 @@ class RefreshScheduler(threading.Thread):
         self._smart_money_date: Optional[date] = None
         self._maintenance_date: Optional[date] = None
         self._preopen_journal_date: Optional[date] = None
+        self._pit_gap_date: Optional[date] = None
         self._calib_fail_ts = 0.0
         self._stop = threading.Event()
         self._intraday_jobs: List[JobEntry] = []
@@ -164,6 +165,8 @@ class RefreshScheduler(threading.Thread):
                 self._launch_postclose_report(today)
             if self._smart_money_date != today:
                 self._launch_postclose_smart_money(today)
+            if now.time() >= dtime(18, 5) and self._pit_gap_date != today:
+                self._launch_pit_gap_fill(today)
             if self.report is None and self.signal_journal is not None and self._maintenance_date != today:
                 self._maintenance_date = today
                 threading.Thread(
@@ -274,6 +277,28 @@ class RefreshScheduler(threading.Thread):
                 self.ice.predict(sym)
             except Exception as e:
                 logger.warning(f"Scheduler warm ice failed {sym}: {e}")
+
+    def _launch_pit_gap_fill(self, target_day: date) -> None:
+        """18:05 后（BaoStock 收盘数据就绪）检测本地 PIT 库缺口并自动增量补齐，未初始化 PIT 库时静默跳过。"""
+        self._pit_gap_date = target_day
+
+        def _run() -> None:
+            try:
+                from core.pit_baostock import run_incremental_gap_fill
+                from core.pit_store import get_default_pit_store
+                store = get_default_pit_store()
+                if not store.exists():
+                    return
+                res = run_incremental_gap_fill(store, end_date=target_day.isoformat())
+                if res.get("status") == "ok":
+                    logger.info(
+                        "PIT incremental gap-fill finished: dates=%s rows=%s",
+                        res.get("missing_dates"), res.get("rows_written"),
+                    )
+            except Exception as e:
+                logger.warning("PIT incremental gap-fill failed: %s", e)
+
+        threading.Thread(target=_run, name="pit-gap-fill", daemon=True).start()
 
     def _launch_auto_scan(self, scan_day: date) -> None:
         self._scan_date = scan_day

@@ -40,7 +40,9 @@ def main() -> int:
     engine = fe.FactorEngine(DataFetcher(), universe_size=args.stocks, bars=args.bars)
     if args.reuse_panel and engine.panel is not None:
         progress(f"reusing panel: {len(engine.panel.codes)} codes × {len(engine.panel.dates)} dates")
-        report = fe.walk_forward_evaluate(engine.panel)
+        from core.pit_store import get_default_pit_store
+        pit_store = get_default_pit_store()
+        report = fe.walk_forward_evaluate(engine.panel, pit_store=pit_store if pit_store.exists() else None)
         from core.atomic_io import atomic_write_json
         atomic_write_json(fe.REPORT_PATH, report, indent=1)
         engine.report = report

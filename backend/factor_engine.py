@@ -471,11 +471,17 @@ def compute_factors(panel: Panel) -> Dict[str, pd.DataFrame]:
     return {k: v.replace([np.inf, -np.inf], np.nan) for k, v in f.items()}
 
 
-def eligibility(panel: Panel) -> pd.DataFrame:
-    """可进入截面的 (日, 股票): 有收盘价、当日有成交、上市满 IPO_SKIP_BARS 根。"""
+def eligibility(panel: Panel, pit_store: Optional[Any] = None, top_n: int = 800) -> pd.DataFrame:
+    """可进入截面的 (日, 股票): 有收盘价、当日有成交、上市满 IPO_SKIP_BARS 根；若提供 PITStore 则叠加当日真实成分掩码。"""
     close, vol = panel["close"], panel["volume"]
     listed = close.notna().cumsum()
-    return close.notna() & (close > 0) & (vol > 0) & (listed > IPO_SKIP_BARS)
+    base = close.notna() & (close > 0) & (vol > 0) & (listed > IPO_SKIP_BARS)
+    if pit_store is not None:
+        pit_mask = pit_store.get_universe_mask(list(panel.dates), list(panel.codes), top_n=top_n, exclude_st=True)
+        if pit_mask is not None:
+            pit_mask = pit_mask.reindex(index=base.index, columns=base.columns, fill_value=False)
+            return base & pit_mask
+    return base
 
 
 def forward_returns(panel: Panel, horizon: int = HORIZON) -> Tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
@@ -624,12 +630,17 @@ def _ic_summary(ic: pd.Series) -> Dict[str, Any]:
 
 
 def walk_forward_evaluate(panel: Panel, horizon: int = HORIZON, min_train: int = MIN_TRAIN_DAYS,
-                          seed: int = 0) -> Dict[str, Any]:
+                          seed: int = 0, pit_store: Optional[Any] = None) -> Dict[str, Any]:
     """完整走前评估; 返回指标字典与 (可用于生产打分的) 最新权重。"""
     t0 = time.time()
     lag = horizon + 1
     raw = compute_factors(panel)
-    elig = eligibility(panel)
+    pit_applied = False
+    if pit_store is not None:
+        pit_mask = pit_store.get_universe_mask(list(panel.dates), list(panel.codes), top_n=800, exclude_st=True)
+        if pit_mask is not None:
+            pit_applied = True
+    elig = eligibility(panel, pit_store=pit_store if pit_applied else None)
     exec_ret, cc_ret, fillable = forward_returns(panel, horizon)
     mask = elig & fillable
     ranks = {k: cs_rank(v, elig) for k, v in raw.items()}
@@ -710,7 +721,8 @@ def walk_forward_evaluate(panel: Panel, horizon: int = HORIZON, min_train: int =
             "weights": "ICIR of daily Rank-IC, expanding window, only labels matured by t-%d" % lag,
             "min_train_days": min_train, "label": "open[t+1]->open[t+%d]" % (horizon + 1),
             "fillable_rule": "exclude t+1 open gap >= limit-0.5pp", "nw_lag": horizon,
-            "eligibility": f"close present, volume>0, listed > {IPO_SKIP_BARS} bars",
+            "eligibility": f"close present, volume>0, listed > {IPO_SKIP_BARS} bars" + (" + PIT daily top800" if pit_applied else ""),
+            "pit_universe_applied": pit_applied,
         },
         "champion_icir_weighted": {
             "rank_ic_exec": _ic_summary(ic_comp),
@@ -841,7 +853,15 @@ class FactorEngine:
             panel = build_panel(self.fetcher, codes, self.bars, workers, progress)
         if len(panel.codes) < MIN_CROSS_SECTION:
             raise RuntimeError(f"panel too small: {len(panel.codes)} codes")
-        report = walk_forward_evaluate(panel)
+        pit_store = None
+        try:
+            from core.pit_store import get_default_pit_store
+            cand_store = get_default_pit_store()
+            if cand_store.exists():
+                pit_store = cand_store
+        except Exception as e:
+            logger.debug(f"PIT store lookup skipped in FactorEngine.rebuild: {e}")
+        report = walk_forward_evaluate(panel, pit_store=pit_store)
         panel.save()
         try:
             panel.save_seed(ATLAS_SEED_PATH, days=120)

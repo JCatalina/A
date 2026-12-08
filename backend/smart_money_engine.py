@@ -1998,6 +1998,14 @@ class SmartMoneyEngine:
         pool_is_pit = not bool(asof)
         if hist_flows is None:
             archived_pool = self._load_core_pool_history().get(asof) if asof else None
+            if not archived_pool and asof:
+                try:
+                    from core.pit_store import get_default_pit_store
+                    pit_items = get_default_pit_store().get_day_universe(asof, top_n=max(20, int(limit)))
+                    if pit_items:
+                        archived_pool = [{"code": x["code"], "name": x.get("name") or x["code"]} for x in pit_items]
+                except Exception as e:
+                    logger.debug("PIT day universe lookup failed (%s): %s", asof, e)
             if archived_pool:
                 items = list(archived_pool)[:max(20, int(limit))]
                 pool_is_pit = True
