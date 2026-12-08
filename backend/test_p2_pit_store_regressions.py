@@ -265,11 +265,55 @@ class TestP2PITStoreAndBaoStock(unittest.TestCase):
             # 缺失交易日未被掩盖，依然可检出
             self.assertEqual(store.find_missing_trade_dates(end_date="2026-11-03"), ["2026-11-03"])
 
-            # 恢复网络后重试，完整补齐并封口
+            # 恢复网络后重试，完整补齐并封口；且上次已成功的 sh.600519 应被断点跳过不再重拉
+            calls_before_retry = len(fake_bs.kline_calls)
             fake_bs.query_history_k_data_plus = orig_query
             res_ok = run_incremental_gap_fill(store, end_date="2026-11-03", bs_module=fake_bs)
             self.assertEqual(res_ok["status"], "ok")
             self.assertEqual(store.find_missing_trade_dates(end_date="2026-11-03"), [])
+            retried_codes = [c for c, _, _ in fake_bs.kline_calls[calls_before_retry:]]
+            self.assertEqual(retried_codes, ["sz.000001"])
+
+    def test_p2_unseen_code_in_gap_fill_falls_back_to_full_adjust_factor_and_retry_recovers(self):
+        """未命中近 2 年复权缓存的标的必须回退 1990-01-01 查全历史复权因子；单次偶发抖动自动重试恢复。"""
+        with tempfile.TemporaryDirectory() as td:
+            store = PITStore(root_dir=td)
+            # 11-02 仅冷回补了 600519；000888 此前长期停牌未出现在本地 Parquet 中，但历史上 2022 年曾分红 hfq=4.5
+            master_rows = [
+                ["sh.600519", "贵州茅台", "2001-08-27", "", "1", "1"],
+                ["sz.000888", "复牌老股", "2010-01-01", "", "1", "1"],
+            ]
+            bars_by_code = {
+                "sh.600519": [
+                    ["2026-11-02", "sh.600519", "100", "105", "99", "104", "100", "1000000", "102000000", "0.5", "1", "4.0", "0"],
+                    ["2026-11-03", "sh.600519", "104", "108", "103", "107", "104", "1100000", "115000000", "0.6", "1", "2.88", "0"],
+                ],
+                "sz.000888": [
+                    ["2026-11-03", "sz.000888", "10", "10.5", "9.9", "10.2", "10", "500000", "5100000", "1.0", "1", "2.0", "0"],
+                ],
+            }
+            adj_by_code = {
+                "sz.000888": [["sz.000888", "2022-06-15", "1.0", "4.5", "4.5"]],
+            }
+            fake_bs = _FakeBaoStock(bars_by_code, adj_by_code, master_rows)
+            run_cold_backfill(store, start_date="2026-11-02", end_date="2026-11-02", bs_module=fake_bs)
+
+            # 模拟 sz.000888 首次拉取偶发失败、自动重试成功
+            attempts = {"000888": 0}
+            orig_query = fake_bs.query_history_k_data_plus
+
+            def _transient_glitch(code, fields, start_date="", end_date="", frequency="d", adjustflag="3"):
+                if code == "sz.000888" and attempts["000888"] == 0:
+                    attempts["000888"] += 1
+                    raise ConnectionError("transient glitch")
+                return orig_query(code, fields, start_date=start_date, end_date=end_date, frequency=frequency, adjustflag=adjustflag)
+
+            fake_bs.query_history_k_data_plus = _transient_glitch
+            res = run_incremental_gap_fill(store, end_date="2026-11-03", bs_module=fake_bs)
+            self.assertEqual(res["status"], "ok")
+            frames = store.load_panel_frames(codes=["000888"], adjust="hfq")
+            # 确认未命中 prev_hfq_map 的 000888 回退查到了 2022 年的 4.5 复权因子，而非错误重置为 1.0
+            self.assertAlmostEqual(float(frames["close"].loc["2026-11-03", "000888"]), 10.2 * 4.5, places=2)
 
 
 if __name__ == "__main__":

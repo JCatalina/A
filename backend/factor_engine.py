@@ -869,14 +869,22 @@ class FactorEngine:
             logger.warning(f"factor seed save failed: {e}")
         atomic_write_json(REPORT_PATH, report, indent=1)
         self.panel, self.report = panel, report
-        self._refresh_scores()
+        self._refresh_scores(pit_store=pit_store)
         return report
 
     # ---- 最新截面打分
-    def _refresh_scores(self) -> None:
+    def _refresh_scores(self, pit_store: Optional[Any] = None) -> None:
         panel = self.panel
         raw = compute_factors(panel)
-        elig = eligibility(panel)
+        if pit_store is None:
+            try:
+                from core.pit_store import get_default_pit_store
+                cand_store = get_default_pit_store()
+                if cand_store.exists():
+                    pit_store = cand_store
+            except Exception as e:
+                logger.debug(f"PIT store lookup skipped in _refresh_scores: {e}")
+        elig = eligibility(panel, pit_store=pit_store)
         exec_ret, _, fillable = forward_returns(panel)
         mask = elig & fillable
         ranks = {k: cs_rank(v, elig) for k, v in raw.items()}

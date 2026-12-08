@@ -297,29 +297,41 @@ def run_incremental_gap_fill(
             progress(f"检测到 {len(missing)} 个缺失交易日 ({gap_start}~{gap_end})，增量拉取 {len(active_secs)} 只活跃 A 股")
 
         prev_hfq_map = store.get_latest_hfq_factors(before_date=gap_start)
+        done_map = store.get_backfill_progress()
+        # 跳过上次部分失败运行中已成功落盘至 gap_end 的标的，避免 5300 股重复全量重拉
+        todo_secs = [s for s in active_secs if done_map.get(s["code"], "") < gap_end]
+
         buf: List[pd.DataFrame] = []
         done_batch: List[Tuple[str, str]] = []
         total_rows = 0
-        failed = 0
-        for idx, s in enumerate(active_secs, start=1):
+        failed_items: List[Dict[str, Any]] = []
+
+        def _fetch_one_gap(c: str, bs_c: str) -> pd.DataFrame:
+            if c in prev_hfq_map:
+                return _fetch_single_stock_bars(
+                    bs, bs_c, gap_start, gap_end,
+                    adj_start_date=gap_start,
+                    base_hfq_factor=prev_hfq_map[c],
+                )
+            # 未命中近 2 年复权缓存（新上市/停牌超 2 年复牌/冷回补遗漏）：回退全历史复权因子，防止断崖重置为 1.0
+            return _fetch_single_stock_bars(
+                bs, bs_c, gap_start, gap_end,
+                adj_start_date="1990-01-01",
+                base_hfq_factor=1.0,
+            )
+
+        for idx, s in enumerate(todo_secs, start=1):
             c = s["code"]
             bs_c = code_to_baostock(c)
             try:
-                df_c = _fetch_single_stock_bars(
-                    bs,
-                    bs_c,
-                    gap_start,
-                    gap_end,
-                    adj_start_date=gap_start,
-                    base_hfq_factor=prev_hfq_map.get(c, 1.0),
-                )
+                df_c = _fetch_one_gap(c, bs_c)
                 if not df_c.empty:
                     buf.append(df_c)
                 done_batch.append((c, gap_end))
             except Exception as e:
                 logger.warning("BaoStock gap fill failed %s: %s", bs_c, e)
-                failed += 1
-            if len(done_batch) >= max(1, int(batch_size)) or idx == len(active_secs):
+                failed_items.append(s)
+            if len(done_batch) >= max(1, int(batch_size)) or idx == len(todo_secs):
                 if buf:
                     total_rows += store.upsert_bars_df(pd.concat(buf, ignore_index=True))
                     buf.clear()
@@ -327,17 +339,38 @@ def run_incremental_gap_fill(
                     store.mark_backfill_done(done_batch)
                     done_batch.clear()
 
-        if failed > 0:
+        # 对偶发抖动失败标的自动重试 1 轮，降低实盘 5300 股单点异常导致的反复重跑
+        still_failed: List[str] = []
+        if failed_items:
+            retry_buf: List[pd.DataFrame] = []
+            retry_done: List[Tuple[str, str]] = []
+            for s in failed_items:
+                c = s["code"]
+                bs_c = code_to_baostock(c)
+                try:
+                    df_c = _fetch_one_gap(c, bs_c)
+                    if not df_c.empty:
+                        retry_buf.append(df_c)
+                    retry_done.append((c, gap_end))
+                except Exception as e:
+                    logger.warning("BaoStock gap fill retry failed %s: %s", bs_c, e)
+                    still_failed.append(c)
+            if retry_buf:
+                total_rows += store.upsert_bars_df(pd.concat(retry_buf, ignore_index=True))
+            if retry_done:
+                store.mark_backfill_done(retry_done)
+
+        if still_failed:
             logger.warning(
-                "PIT gap fill partial failure (%s/%s codes failed) for %s; skipping breadth seal so next run retries",
-                failed, len(active_secs), missing,
+                "PIT gap fill partial failure (%s/%s codes failed after retry) for %s; skipping breadth seal so next run retries",
+                len(still_failed), len(active_secs), missing,
             )
             return {
                 "status": "partial_error",
                 "mode": "incremental_gap_fill",
                 "missing_dates": missing,
                 "rows_written": total_rows,
-                "failed_codes": failed,
+                "failed_codes": len(still_failed),
                 "elapsed_sec": round(time.monotonic() - t0, 2),
             }
 
