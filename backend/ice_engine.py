@@ -29,6 +29,7 @@ from typing import Dict, List, Optional, Any
 
 import numpy as np
 import pandas as pd
+from core.atomic_io import atomic_write_json
 import requests
 
 from probability_calibration import (
@@ -201,10 +202,11 @@ class IceEngine:
 
     def _save_daily_disk(self, symbol: str, rows: List[Dict[str, Any]], source: str) -> None:
         try:
-            os.makedirs(CACHE_DIR, exist_ok=True)
-            with open(self._daily_disk_path(symbol), "w", encoding="utf-8") as fh:
-                json.dump({"symbol": symbol, "source": source, "rows": rows,
-                           "saved_at": pd.Timestamp.now().strftime("%Y-%m-%d %H:%M:%S")}, fh, ensure_ascii=False)
+            atomic_write_json(
+                self._daily_disk_path(symbol),
+                {"symbol": symbol, "source": source, "rows": rows,
+                 "saved_at": pd.Timestamp.now().strftime("%Y-%m-%d %H:%M:%S")},
+            )
         except Exception as e:
             logger.warning(f"Ice daily disk cache write failed {symbol}: {e}")
 
@@ -361,9 +363,7 @@ class IceEngine:
             self._margin_df = df
             self._margin_ts = time.time()
             try:
-                os.makedirs(CACHE_DIR, exist_ok=True)
-                with open(MARGIN_CACHE, "w", encoding="utf-8") as fh:
-                    json.dump({"ts": self._margin_ts, "rows": rows}, fh, ensure_ascii=False)
+                atomic_write_json(MARGIN_CACHE, {"ts": self._margin_ts, "rows": rows})
             except Exception:
                 pass
         return df
@@ -757,9 +757,7 @@ class IceEngine:
         self._calibs[symbol] = result
         self._calib_ts[symbol] = time.time()
         try:
-            os.makedirs(EVAL_DIR, exist_ok=True)
-            with open(self._calib_path(symbol), "w", encoding="utf-8") as fh:
-                json.dump(result, fh, ensure_ascii=False, indent=2)
+            atomic_write_json(self._calib_path(symbol), result, indent=2)
         except Exception as e:
             logger.warning(f"Ice calibration save failed: {e}")
         return result

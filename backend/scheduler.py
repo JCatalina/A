@@ -72,42 +72,49 @@ class RefreshScheduler(threading.Thread):
         self._calib_fail_ts = 0.0
         self._stop = threading.Event()
         self._intraday_jobs: List[JobEntry] = []
+        self._intraday_slow_jobs: List[JobEntry] = []
         self._offhours_jobs: List[JobEntry] = []
+        self._slow_intraday_lock = threading.Lock()
+        self._slow_intraday_running = False
         self._register_default_jobs()
 
     def _register_default_jobs(self) -> None:
         if self.intraday is not None:
             self.register_intraday_job("intraday_build", lambda: self.intraday.build_intraday())
             self.register_offhours_job("intraday_build", lambda: self.intraday.build_intraday())
+        if self.intraday is not None:
+            self.register_intraday_job("intraday_sample", lambda: self.intraday.sample_intraday())
+            self.register_offhours_job("intraday_sample", lambda: self.intraday.sample_intraday())
+        if self.volume_pulse is not None:
+            self.register_intraday_job("volume_pulse_build", lambda: self.volume_pulse.build())
+            self.register_offhours_job("volume_pulse_build", lambda: self.volume_pulse.build())
+        if self.resonance is not None:
+            self.register_intraday_job("resonance_build", lambda: self.resonance.build())
+            self.register_offhours_job("resonance_build", lambda: self.resonance.build())
+        # 重 IO 慢通道任务：独立后台非重叠线程执行，绝不阻塞高频盘中分钟采样
         if self.report is not None:
             def _warm_report() -> None:
                 self.report.build_review()
                 self.report.build_focus()
-            self.register_intraday_job("report_build", _warm_report)
+            self.register_slow_intraday_job("report_build", _warm_report)
             self.register_offhours_job("report_build", _warm_report)
         if self.journal is not None:
-            self.register_intraday_job("journal_sync", lambda: self.journal.sync_and_verify_all())
+            self.register_slow_intraday_job("journal_sync", lambda: self.journal.sync_and_verify_all())
             self.register_offhours_job("journal_sync", lambda: self.journal.sync_and_verify_all())
-        if self.intraday is not None:
-            self.register_intraday_job("intraday_sample", lambda: self.intraday.sample_intraday())
-            self.register_offhours_job("intraday_sample", lambda: self.intraday.sample_intraday())
-        if self.resonance is not None:
-            self.register_intraday_job("resonance_build", lambda: self.resonance.build())
-            self.register_offhours_job("resonance_build", lambda: self.resonance.build())
         if self.rebound_picks is not None:
-            self.register_intraday_job("rebound_picks_build", lambda: self.rebound_picks.build())
+            self.register_slow_intraday_job("rebound_picks_build", lambda: self.rebound_picks.build())
             self.register_offhours_job("rebound_picks_build", lambda: self.rebound_picks.build())
-        if self.volume_pulse is not None:
-            self.register_intraday_job("volume_pulse_build", lambda: self.volume_pulse.build())
-            self.register_offhours_job("volume_pulse_build", lambda: self.volume_pulse.build())
         if self.bottom_signal is not None:
-            self.register_intraday_job("bottom_signal_build", lambda: self.bottom_signal.build())
+            self.register_slow_intraday_job("bottom_signal_build", lambda: self.bottom_signal.build())
             self.register_offhours_job("bottom_signal_build", lambda: self.bottom_signal.build())
         if self.smart_money is not None:
-            self.register_intraday_job("smart_money_core_flow", lambda: self.smart_money.get_market_core_flow(force=True))
+            self.register_slow_intraday_job("smart_money_core_flow", lambda: self.smart_money.get_market_core_flow(force=True))
 
     def register_intraday_job(self, name: str, fn: Callable[[], None]) -> None:
         self._intraday_jobs.append((name, fn))
+
+    def register_slow_intraday_job(self, name: str, fn: Callable[[], None]) -> None:
+        self._intraday_slow_jobs.append((name, fn))
 
     def register_offhours_job(self, name: str, fn: Callable[[], None]) -> None:
         self._offhours_jobs.append((name, fn))
@@ -219,6 +226,25 @@ class RefreshScheduler(threading.Thread):
 
         self._warm_analysis_results()
         self._run_jobs(self._intraday_jobs, "intraday")
+        self._dispatch_slow_intraday_jobs()
+
+    def _dispatch_slow_intraday_jobs(self) -> None:
+        if not self._intraday_slow_jobs:
+            return
+        with self._slow_intraday_lock:
+            if self._slow_intraday_running:
+                return
+            self._slow_intraday_running = True
+            jobs = list(self._intraday_slow_jobs)
+
+        def _worker() -> None:
+            try:
+                self._run_jobs(jobs, "intraday-slow")
+            finally:
+                with self._slow_intraday_lock:
+                    self._slow_intraday_running = False
+
+        threading.Thread(target=_worker, name="intraday-slow-lane", daemon=True).start()
 
     def warm_offhours(self) -> None:
         """非交易时段低频保活: 日/周K + 快照 + 研判/冰点结果"""

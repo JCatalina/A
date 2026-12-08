@@ -797,15 +797,14 @@ class EvalEngine:
             "latest_json": os.path.join(out_dir, "latest.json"),
             "latest_md": os.path.join(out_dir, "latest.md"),
         }
-        with open(paths["json"], "w", encoding="utf-8") as fh:
-            json.dump(result["metrics"], fh, ensure_ascii=False, indent=2, default=str)
+        from core.atomic_io import atomic_write_json, atomic_write_text
+        atomic_write_json(paths["json"], result["metrics"], indent=2, default=str)
         md = EvalEngine.render_markdown(result["metrics"])
-        with open(paths["md"], "w", encoding="utf-8") as fh:
-            fh.write(md)
+        atomic_write_text(paths["md"], md)
         if isinstance(result.get("pit"), pd.DataFrame) and not result["pit"].empty:
-            result["pit"].to_csv(paths["pit_csv"], index=False, encoding="utf-8-sig")
-        with open(paths["latest_json"], "w", encoding="utf-8") as fh:
-            json.dump(result["metrics"], fh, ensure_ascii=False, indent=2, default=str)
-        with open(paths["latest_md"], "w", encoding="utf-8") as fh:
-            fh.write(md)
+            tmp_csv = f"{paths['pit_csv']}.tmp"
+            result["pit"].to_csv(tmp_csv, index=False, encoding="utf-8-sig")
+            os.replace(tmp_csv, paths["pit_csv"])
+        atomic_write_json(paths["latest_json"], result["metrics"], indent=2, default=str)
+        atomic_write_text(paths["latest_md"], md)
         return paths

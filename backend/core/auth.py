@@ -12,8 +12,11 @@ import hmac
 import json
 import os
 import secrets
+import threading
 from datetime import datetime, timedelta, timezone
 from typing import Optional
+
+from core.atomic_io import atomic_write_text
 
 try:
     from zoneinfo import ZoneInfo
@@ -28,6 +31,7 @@ SESSION_TTL_SECONDS = 24 * 3600
 _CACHE_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "cache")
 _SECRET_FILE = os.path.join(_CACHE_DIR, ".auth_secret")
 _cached_secret: Optional[bytes] = None
+_secret_lock = threading.Lock()
 
 
 def _now_shanghai(now: Optional[datetime] = None) -> datetime:
@@ -44,6 +48,14 @@ def current_day_str(now: Optional[datetime] = None) -> str:
 
 def get_auth_username() -> str:
     return os.environ.get("APP_AUTH_USER", "").strip() or AUTH_USERNAME
+
+
+def is_using_default_weak_password() -> bool:
+    """是否处于未配置强密码/盐值的可预测默认每日口令状态。"""
+    return not bool(
+        os.environ.get("APP_AUTH_PASSWORD", "").strip()
+        or os.environ.get("APP_AUTH_PASS_SALT", "").strip()
+    )
 
 
 def expected_daily_password(now: Optional[datetime] = None) -> str:
@@ -73,22 +85,24 @@ def _get_secret() -> bytes:
         return env_sec.encode("utf-8")
     if _cached_secret is not None:
         return _cached_secret
-    try:
-        os.makedirs(_CACHE_DIR, exist_ok=True)
-        if os.path.exists(_SECRET_FILE):
-            with open(_SECRET_FILE, "r", encoding="utf-8") as fh:
-                raw = fh.read().strip()
-            if len(raw) >= 32:
-                _cached_secret = raw.encode("utf-8")
-                return _cached_secret
-        raw = secrets.token_hex(32)
-        with open(_SECRET_FILE, "w", encoding="utf-8") as fh:
-            fh.write(raw)
-        _cached_secret = raw.encode("utf-8")
-        return _cached_secret
-    except OSError:
-        _cached_secret = secrets.token_hex(32).encode("utf-8")
-        return _cached_secret
+    with _secret_lock:
+        if _cached_secret is not None:
+            return _cached_secret
+        try:
+            os.makedirs(_CACHE_DIR, exist_ok=True)
+            if os.path.exists(_SECRET_FILE):
+                with open(_SECRET_FILE, "r", encoding="utf-8") as fh:
+                    raw = fh.read().strip()
+                if len(raw) >= 32:
+                    _cached_secret = raw.encode("utf-8")
+                    return _cached_secret
+            raw = secrets.token_hex(32)
+            atomic_write_text(_SECRET_FILE, raw, encoding="utf-8", mode=0o600)
+            _cached_secret = raw.encode("utf-8")
+            return _cached_secret
+        except OSError:
+            _cached_secret = secrets.token_hex(32).encode("utf-8")
+            return _cached_secret
 
 
 def _sign(payload_b64: str) -> str:

@@ -84,7 +84,10 @@ class IndicatorEngine:
         for n in [6, 12, 24]:
             gain = gain_raw.ewm(alpha=1.0 / n, adjust=False, min_periods=n).mean()
             loss = loss_raw.ewm(alpha=1.0 / n, adjust=False, min_periods=n).mean()
-            df[f'rsi_{n}'] = 100.0 * gain / (gain + loss + 1e-12)
+            denom = gain + loss
+            # 连续平盘/停牌(gain==0且loss==0)返回中性 50.0，与前端 calcRSI 口径一致，避免误判 RSI=0 极度超卖
+            rsi_val = pd.Series(np.where(denom > 0, 100.0 * gain / denom.replace(0.0, np.nan), 50.0), index=df.index)
+            df[f'rsi_{n}'] = rsi_val.where(gain.notna() & loss.notna(), np.nan)
 
         # 6. ATR 真实波幅 (14)
         prev_close = df['close'].shift(1)
@@ -234,20 +237,19 @@ class IndicatorEngine:
 
         # 遍历有效成交K线；可靠零换手保留为零，不设置最低换手率。
         for _, row in sub_df.iterrows():
+            is_limit = row.get('is_limit_up', False) or row.get('is_limit_down', False)
             if use_turnover:
                 turnover = min(float(row['turnover']) / 100.0, 0.5)  # 保留原50%上限启发式
-                # 衰减历史筹码
-                chip_density *= (1.0 - turnover)
+                # 涨跌停降权同步作用于衰减与注入(effective_turnover)，保证筹码总质量守恒，
+                # 避免每次涨跌停令存量筹码净缩水从而变相放大后续正常日权重。
+                eff_turnover = turnover * (0.3 if is_limit else 1.0)
+                chip_density *= (1.0 - eff_turnover)
+                inject_amount = eff_turnover
             else:
                 # 纯历史成交量分布：直接以历史成交股数注入，不使用任何当前分母。
-                turnover = float(row['volume'])
+                inject_amount = float(row['volume'])
 
-            # 换手衰减模式保留原涨跌停降权；纯成交量模式不引入额外权重。
-            is_limit = row.get('is_limit_up', False) or row.get('is_limit_down', False)
-            inject_weight = 0.3 if use_turnover and is_limit else 1.0
-
-            IndicatorEngine._inject_chips(chip_density, price_bins, bin_centers, row,
-                                          turnover * inject_weight)
+            IndicatorEngine._inject_chips(chip_density, price_bins, bin_centers, row, inject_amount)
 
         # 归一化
         total_chips = np.sum(chip_density)

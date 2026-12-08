@@ -288,6 +288,8 @@ class PredictionEngine:
             entry_low = round(current_price * 0.985, 2)
             entry_high = round(current_price * 1.005, 2)
             stop_loss = current_price - PredictionEngine.SL_ATR_MULT * atr_val
+        # 风险锚点统一按入场低点与现价的较小值兜底，但若支撑远离现价导致现价口径亏损超上限，
+        # 显式按入场中枢口径同时校验并在 stop_loss_method 中写明锚定基准，消除文案与数值矛盾
         risk_anchor = min(current_price, entry_low)
         stop_loss = max(stop_loss, risk_anchor * (1 - PredictionEngine.SL_MAX_RISK_PCT / 100))
         if stop_loss >= entry_low:
@@ -317,10 +319,11 @@ class PredictionEngine:
         else:
             tp_2 = round(tp_1 * 1.06, 2)
 
-        # 收益与风险计算 (扣除双向交易成本)
+        # 收益与风险计算 (扣除双向交易成本；当计划低吸价低于现价时，风险按计划入场下沿 entry_low 计算以匹配止损锚点)
         cost_pct = PredictionEngine.TRANSACTION_COST_PCT * 2  # 双向成本
-        expected_gain_pct = round((tp_1 - current_price) / current_price * 100 - cost_pct, 2)
-        expected_loss_pct = round((current_price - stop_loss) / current_price * 100 + cost_pct, 2)
+        eval_entry = min(current_price, entry_low) if nearest_s and entry_low > 0 else current_price
+        expected_gain_pct = round((tp_1 - eval_entry) / eval_entry * 100 - cost_pct, 2)
+        expected_loss_pct = round((eval_entry - stop_loss) / eval_entry * 100 + cost_pct, 2)
 
         # v2.2 修复: 止损价≥现价(破位跳空场景)或盈利空间为负时，盈亏比置零而非硬编码3.0
         if expected_loss_pct > 0 and expected_gain_pct > 0:
@@ -338,7 +341,10 @@ class PredictionEngine:
             "rr_ratio": rr_ratio,
             "rr_quality": "异常（止损位≥现价或无盈利空间，禁止入场）" if rr_ratio <= 0 else ("极佳 (≥3:1)" if rr_ratio >= 3.0 else ("良好 (≥2:1)" if rr_ratio >= 2.0 else "一般 (<2:1)")),
             "holding_period": "3 ~ 8 个交易日 (短线波段)" if bullish_score >= 70 else "1 ~ 3 个月 (中线波段)",
-            "stop_loss_method": f"止损下限 {PredictionEngine.SL_ATR_MULT:g}×ATR (S1 只能放宽不能收紧), 单笔风险上限 {PredictionEngine.SL_MAX_RISK_PCT:g}%"
+            "stop_loss_method": (
+                f"止损下限 {PredictionEngine.SL_ATR_MULT:g}×ATR (S1 只能放宽不能收紧), "
+                f"单笔风险上限 {PredictionEngine.SL_MAX_RISK_PCT:g}% (风险锚点=min(现价, 入场下沿))"
+            )
         }
 
         # 四维雷达数据 (含权重信息)
@@ -533,7 +539,8 @@ class PredictionEngine:
                         locked_down = bool(is_ld[idx]) and abs(float(highs[idx]) - float(lows[idx])) < 1e-6
                         if pending_stop:
                             if not locked_down:
-                                return (float(closes[idx]) - p) / p * 100 - cost
+                                # 跌停打开后按次日开盘价执行挂单止损，与 eval_engine.path_exit 口径一致
+                                return (float(opens[idx]) - p) / p * 100 - cost
                             continue
                         if lows[idx] <= stop_loss_price:
                             if locked_down:

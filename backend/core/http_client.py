@@ -79,6 +79,74 @@ class HostRateLimiter:
             sem.release()
 
 
+class CircuitOpenError(RuntimeError):
+    """外部域名熔断开启时快速失败异常，避免持续重试占满连接池与信号量。"""
+
+
+class HostCircuitBreaker:
+    """线程安全的域名级半开式熔断器（连续失败达到阈值后短时熔断，超时后放行单次探测）。"""
+
+    def __init__(self, failure_threshold: int = 5, recovery_timeout: float = 30.0) -> None:
+        self.failure_threshold = max(1, int(failure_threshold))
+        self.recovery_timeout = max(1.0, float(recovery_timeout))
+        self._lock = threading.Lock()
+        self._failures: Dict[str, int] = {}
+        self._opened_until: Dict[str, float] = {}
+        self._half_open_probe: Dict[str, bool] = {}
+
+    def _bucket(self, url: str) -> str:
+        bucket, _, _ = HostRateLimiter._bucket_and_rule(url)
+        return bucket
+
+    def allow_request(self, url: str) -> Tuple[bool, str, float]:
+        bucket = self._bucket(url)
+        now = time.monotonic()
+        with self._lock:
+            until = self._opened_until.get(bucket, 0.0)
+            if until <= 0.0:
+                return True, bucket, 0.0
+            if now < until:
+                return False, bucket, until - now
+            # 熔断窗口到期 -> 半开状态，仅放行 1 个并发探针
+            if self._half_open_probe.get(bucket, False):
+                return False, bucket, 1.0
+            self._half_open_probe[bucket] = True
+            return True, bucket, 0.0
+
+    def record_success(self, url: str) -> None:
+        bucket = self._bucket(url)
+        with self._lock:
+            self._failures.pop(bucket, None)
+            self._opened_until.pop(bucket, None)
+            self._half_open_probe.pop(bucket, None)
+
+    def record_failure(self, url: str) -> None:
+        bucket = self._bucket(url)
+        now = time.monotonic()
+        with self._lock:
+            was_half_open = self._half_open_probe.pop(bucket, False)
+            cnt = self._failures.get(bucket, 0) + 1
+            self._failures[bucket] = cnt
+            if was_half_open or cnt >= self.failure_threshold:
+                self._opened_until[bucket] = now + self.recovery_timeout
+
+    def state_snapshot(self, bucket: str) -> Tuple[str, float]:
+        now = time.monotonic()
+        with self._lock:
+            until = self._opened_until.get(bucket, 0.0)
+            if until <= 0.0:
+                return "closed", 0.0
+            if now < until:
+                return "open", round(until - now, 1)
+            return "half_open", 0.0
+
+    def reset(self) -> None:
+        with self._lock:
+            self._failures.clear()
+            self._opened_until.clear()
+            self._half_open_probe.clear()
+
+
 class HttpHealthTracker:
     """线程安全的外部数据源健康度统计器（按域名桶保留最近 100 次请求延迟与成功率）"""
 
@@ -108,12 +176,15 @@ class HttpHealthTracker:
                 p95_idx = min(n - 1, int(n * 0.95))
                 err_info = self._last_error.get(bucket)
                 sr = round(ok_cnt / n * 100.0, 1)
+                cb_state, cb_rem = _CIRCUIT_BREAKER.state_snapshot(bucket)
                 out[bucket] = {
                     "samples": n,
                     "ok": ok_cnt,
                     "error": n - ok_cnt,
                     "success_rate_pct": sr,
-                    "status": "healthy" if sr >= 85.0 else ("degraded" if sr >= 50.0 else "down"),
+                    "status": "down" if cb_state == "open" else ("healthy" if sr >= 85.0 else ("degraded" if sr >= 50.0 else "down")),
+                    "circuit_state": cb_state,
+                    "circuit_open_remaining_sec": cb_rem,
                     "avg_ms": round(sum(lats) / n, 1),
                     "p95_ms": round(lats[p95_idx], 1),
                     "last_error": err_info[1] if err_info else None,
@@ -124,10 +195,16 @@ class HttpHealthTracker:
         with self._lock:
             self._records.clear()
             self._last_error.clear()
+        _CIRCUIT_BREAKER.reset()
 
 
 _HOST_LIMITER = HostRateLimiter()
+_CIRCUIT_BREAKER = HostCircuitBreaker()
 _HEALTH_TRACKER = HttpHealthTracker()
+
+
+def get_circuit_breaker() -> HostCircuitBreaker:
+    return _CIRCUIT_BREAKER
 
 
 def get_host_limiter() -> HostRateLimiter:
@@ -156,7 +233,10 @@ class _RequestProbe:
 
 @contextmanager
 def throttled_request(url: str) -> Iterator[_RequestProbe]:
-    """对外部财经 HTTP 请求施加域名级并发与节流保护，并自动采样健康度"""
+    """对外部财经 HTTP 请求施加域名级熔断、并发与节流保护，并自动采样健康度"""
+    allowed, bucket, wait_rem = _CIRCUIT_BREAKER.allow_request(url)
+    if not allowed:
+        raise CircuitOpenError(f"Circuit open for {bucket} ({wait_rem:.1f}s remaining)")
     t0 = time.monotonic()
     probe = _RequestProbe()
     with _HOST_LIMITER.acquire(url):
@@ -164,10 +244,13 @@ def throttled_request(url: str) -> Iterator[_RequestProbe]:
             yield probe
             elapsed_ms = (time.monotonic() - t0) * 1000.0
             if probe._err is not None:
+                _CIRCUIT_BREAKER.record_failure(url)
                 _HEALTH_TRACKER.record(url, False, elapsed_ms, probe._err)
             else:
+                _CIRCUIT_BREAKER.record_success(url)
                 _HEALTH_TRACKER.record(url, True, elapsed_ms)
         except Exception as exc:
+            _CIRCUIT_BREAKER.record_failure(url)
             _HEALTH_TRACKER.record(url, False, (time.monotonic() - t0) * 1000.0, str(exc))
             raise
 
@@ -217,6 +300,9 @@ class ThreadLocalHttpClient:
                         probe.mark_error(f"HTTP {r.status_code}")
                         raise requests.HTTPError(f"HTTP {r.status_code}")
                     return r.json()
+            except CircuitOpenError as e:
+                logger.warning("http json fast-fail (circuit open) %s: %s", url[:80], e)
+                return None
             except Exception as e:
                 if i == attempts - 1:
                     logger.warning("http json fetch failed %s: %s", url[:80], e)
@@ -244,6 +330,9 @@ class ThreadLocalHttpClient:
                     if encoding:
                         r.encoding = encoding
                     return r.text
+            except CircuitOpenError as e:
+                logger.warning("http text fast-fail (circuit open) %s: %s", url[:80], e)
+                return None
             except Exception as e:
                 if i == attempts - 1:
                     logger.warning("http text fetch failed %s: %s", url[:80], e)

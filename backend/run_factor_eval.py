@@ -41,9 +41,8 @@ def main() -> int:
     if args.reuse_panel and engine.panel is not None:
         progress(f"reusing panel: {len(engine.panel.codes)} codes × {len(engine.panel.dates)} dates")
         report = fe.walk_forward_evaluate(engine.panel)
-        os.makedirs(fe.REPORT_DIR, exist_ok=True)
-        with open(fe.REPORT_PATH, "w", encoding="utf-8") as fh:
-            json.dump(report, fh, ensure_ascii=False, indent=1)
+        from core.atomic_io import atomic_write_json
+        atomic_write_json(fe.REPORT_PATH, report, indent=1)
         engine.report = report
         engine._refresh_scores()
     else:

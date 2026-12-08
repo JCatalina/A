@@ -35,6 +35,7 @@ import requests
 from requests.adapters import HTTPAdapter
 
 from core.cn_calendar import now_cn
+from core.http_client import CircuitOpenError, throttled_request
 from indicator_engine import IndicatorEngine
 from rebound_picks_engine import (
     _full_symbol,
@@ -1195,6 +1196,8 @@ def _summarize_dual_arm(
     arr = np.asarray([r[:4] for r in records], dtype=float) * 100.0
     stopped_flags = np.asarray([1.0 if r[4] else 0.0 for r in records], dtype=float)
     stopped_rets = np.asarray([r[5] * 100.0 for r in records], dtype=float)
+    finite_stopped = stopped_rets[np.isfinite(stopped_rets)]
+    censored_stop_count = int(np.sum(~np.isfinite(stopped_rets)))
     return {
         "status": "ok",
         "n": n,
@@ -1207,7 +1210,8 @@ def _summarize_dual_arm(
         "pos_rate_5d_pct": round(float(np.mean(arr[:, 1] > 0) * 100.0), 1),
         "max_dd_5d_median": round(float(np.median(arr[:, 3])), 2),
         "stop_trigger_rate_pct": round(float(np.mean(stopped_flags) * 100.0), 1),
-        "stopped_ret_5d_median": round(float(np.median(stopped_rets)), 2),
+        "stopped_ret_5d_median": round(float(np.median(finite_stopped)), 2) if len(finite_stopped) > 0 else None,
+        "censored_stop_count": censored_stop_count,
     }
 
 
@@ -1379,6 +1383,7 @@ def compute_atlas_pit_backtest(
                     break
         if pending_stop and not stopped:
             stopped = True
+            exited = False
             for k in range(entry_idx + 6, min(T, entry_idx + 20)):
                 ck = C[k, j_idx]
                 vk = V[k, j_idx]
@@ -1388,7 +1393,11 @@ def compute_atlas_pit_backtest(
                 is_locked_dn = np.isfinite(prev_c) and prev_c > 0 and H[k, j_idx] <= L[k, j_idx] and ck <= prev_c * locked_dn_mult
                 if not is_locked_dn:
                     stopped_ret5 = float(ck / entry_px - 1.0 - ROUND_TRIP_COST)
+                    exited = True
                     break
+            if not exited:
+                # 连续一字跌停/停牌至窗口耗尽仍不可卖，记为截尾 NaN，严禁静默沿用无法成交的第 5 日收盘价 r5
+                stopped_ret5 = float("nan")
         return (r3, r5, r10, max_dd5, stopped, stopped_ret5)
 
     for j in range(N):
@@ -1416,6 +1425,9 @@ def compute_atlas_pit_backtest(
         obv_arr = inds["obv"]
         obv_ma10_arr = inds["obv_ma10"]
         mh_arr = inds["macd_hist"]
+        # 单股同形态 5 个交易日冷却期，避免连续多日重复命中同一形态导致样本数膨胀与收益高度自相关
+        last_pat_day: Dict[str, int] = {}
+        PAT_COOLDOWN_DAYS = 5
 
         for pos in range(25, len(valid_idx)):
             t = int(valid_idx[pos])
@@ -1521,6 +1533,9 @@ def compute_atlas_pit_backtest(
             dip_sim_accum = _find_dip_sim(def_px_accum)
 
             for p in matched_pats:
+                if t - last_pat_day.get(p, -999) < PAT_COOLDOWN_DAYS:
+                    continue
+                last_pat_day[p] = t
                 c_sim = chase_sim_double if p == "2-2" else (chase_sim_accum if p == "ACCUM" else chase_sim_single)
                 d_sim = dip_sim_double if p == "2-2" else (dip_sim_accum if p == "ACCUM" else dip_sim_single)
                 for rg in target_regimes:
@@ -1691,8 +1706,13 @@ class AtlasPickerEngine:
         for idx in range(0, len(missing), 40):
             chunk = missing[idx:idx + 40]
             syms = ",".join(_full_symbol(c) for c in chunk)
+            url = f"http://qt.gtimg.cn/q={syms}"
             try:
-                resp = self._session().get(f"http://qt.gtimg.cn/q={syms}", timeout=4)
+                with throttled_request(url) as probe:
+                    resp = self._session().get(url, timeout=4)
+                    if resp.status_code >= 400:
+                        probe.mark_error(f"HTTP {resp.status_code}")
+                        continue
                 resp.encoding = "gbk"
                 for line in resp.text.strip().split(";"):
                     if "~" not in line:
@@ -1723,6 +1743,13 @@ class AtlasPickerEngine:
                         if nm:
                             with _NAME_CACHE_LOCK:
                                 _NAME_CACHE[c] = nm
+                if len(self._quote_meta_cache) > 1500:
+                    oldest_q = sorted(self._quote_meta_cache.items(), key=lambda kv: kv[1][0])[:300]
+                    for k_old, _ in oldest_q:
+                        self._quote_meta_cache.pop(k_old, None)
+            except CircuitOpenError as e:
+                logger.debug(f"atlas batch quote circuit open: {e}")
+                break
             except Exception as e:
                 logger.debug(f"atlas batch quote failed: {e}")
         return out
@@ -1735,7 +1762,11 @@ class AtlasPickerEngine:
     def _fetch_minute(self, full_sym: str) -> Tuple[List[str], Optional[float]]:
         """复用轻量 1 分钟分时抓取用于识别领先指数拐点的先手启动时间"""
         try:
-            resp = self._session().get(self.QQ_MINUTE_URL, params={"code": full_sym}, timeout=4)
+            with throttled_request(self.QQ_MINUTE_URL) as probe:
+                resp = self._session().get(self.QQ_MINUTE_URL, params={"code": full_sym}, timeout=4)
+                if resp.status_code >= 400:
+                    probe.mark_error(f"HTTP {resp.status_code}")
+                    return [], None
             if resp.status_code == 200:
                 node = (resp.json().get("data") or {}).get(full_sym) or {}
                 mnode = node.get("data") or {}
@@ -2383,6 +2414,8 @@ class AtlasPickerEngine:
                 base = self._compute_history(cutoff)
                 self._history_cache[cutoff] = base
                 self._save_history_snapshot(cutoff, base)
+            while len(self._history_cache) > 30:
+                self._history_cache.pop(next(iter(self._history_cache)), None)
         else:
             ttl = self.TTL_TRADING if self._is_trading() else self.TTL_OFFHOURS
             cached = self._live_cache

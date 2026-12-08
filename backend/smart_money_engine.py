@@ -337,9 +337,14 @@ def evaluate_smart_money_state(
             if overlaps:
                 overlap_sum = sum(overlaps)
                 if net_val * overlap_sum >= 0:
-                    r["excluded_overlap"] = True
-                    continue
-                net_val = net_val - overlap_sum
+                    # 同向重叠：若多日累计绝对值未超过前置单日重叠和，说明无新增同向净额则剔除；
+                    # 若超过（如前日+5000万、三日累计+8000万），剥离重叠后保留真实增量(+3000万)，使总和=8000万
+                    if abs(net_val) <= abs(overlap_sum):
+                        r["excluded_overlap"] = True
+                        continue
+                    net_val = net_val - overlap_sum
+                else:
+                    net_val = net_val - overlap_sum
         lhb_effective.append(r)
         lhb_org_net_wan += net_val
 

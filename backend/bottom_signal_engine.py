@@ -29,6 +29,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import numpy as np
 import pandas as pd
 
+from core.atomic_io import atomic_write_json
 from core.cn_calendar import now_cn
 from indicator_engine import IndicatorEngine
 from wave_engine import WaveEngine
@@ -673,11 +674,8 @@ def run_point_in_time_backtest(
         # 与 _compute_single_day_features 的低位环境 4 个或条件严格对齐，严禁漏掉底部大阳点火与慢熊底
         if not (dd60 <= -4.5 or dd120 <= -9.0 or pos_250 <= 38.0 or max_dd15 <= -6.5):
             continue
-        prev_v = float(np.mean(vols[max(0, i - 5):i]))
-        vr = vols[i] / prev_v if prev_v > 0 else 1.0
-        ret = (closes[i] / closes[i - 1] - 1.0) * 100.0 if closes[i - 1] > 0 else 0.0
-        if vr < 1.25 and ret < -1.8:
-            continue
+        # 注：此前此处存在 `if vr < 1.25 and ret < -1.8: continue` 预筛，会误跳过低位缩量阴线
+        # 触发的 MARKET_BOTTOM_EVE（左侧磨底样本）造成幸存者偏差，已移除以确保与逐日全算完全等价。
 
         res = _compute_single_day_features(
             df_work,
@@ -815,9 +813,7 @@ class BottomSignalEngine:
 
     def _save_policy_anchors(self, anchors: List[Dict[str, Any]]) -> None:
         try:
-            os.makedirs(os.path.dirname(self.anchor_path), exist_ok=True)
-            with open(self.anchor_path, "w", encoding="utf-8") as fh:
-                json.dump(anchors, fh, ensure_ascii=False, indent=2)
+            atomic_write_json(self.anchor_path, anchors, indent=2)
         except Exception as e:
             logger.debug(f"Save policy anchors failed: {e}")
 
@@ -1144,6 +1140,9 @@ class BottomSignalEngine:
             )
             with self._lock:
                 self._bt_cache[bt_key] = (time.time(), bt_res)
+                if len(self._bt_cache) > 20:
+                    oldest_bt = min(self._bt_cache, key=lambda k: self._bt_cache[k][0])
+                    self._bt_cache.pop(oldest_bt, None)
 
         visible_anchors = (
             [a for a in policy_anchors if str(a.get("date") or "")[:10] <= asof]
@@ -1166,5 +1165,8 @@ class BottomSignalEngine:
 
         with self._lock:
             self._cache[cache_key] = (time.time(), result)
+            if len(self._cache) > 30:
+                oldest_c = min(self._cache, key=lambda k: self._cache[k][0])
+                self._cache.pop(oldest_c, None)
         return result
 

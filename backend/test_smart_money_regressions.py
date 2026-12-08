@@ -536,13 +536,13 @@ class TestSmartMoneyAuditFixesV491(unittest.TestCase):
         kl = _make_kline_rows(130, start=15.0, step=0.01)
         dates = [r["date"] for r in kl[-10:]]
         flows = _make_flow_rows(dates, [100] * 10, [-50] * 10, total_wan=40000.0)
-        # Day-2 单日异动 +5000万，Day0 连续三日累计 +8000万（包含前日）-> 不应重复累加为 +13000万
+        # Day-2 单日异动 +5000万，Day0 连续三日累计 +8000万（包含前日）-> 剥离前日重叠后真实净额为 +8000万（既不重复累加为+13000万，也不丢弃新增+3000万）
         lhb = [
             {"date": dates[-3], "net_buy_wan": 5000.0, "buy_times": 2, "sell_times": 0, "reason": "日涨幅偏离值达到7%"},
             {"date": dates[-1], "net_buy_wan": 8000.0, "buy_times": 3, "sell_times": 0, "reason": "连续三个交易日内涨幅偏离值累计达到20%"},
         ]
         res = evaluate_smart_money_state("002226", flows, kline_rows=kl, lhb_rows=lhb)
-        self.assertAlmostEqual(res["metrics"]["lhb_org_net_30d_wan"], 5000.0, places=1)
+        self.assertAlmostEqual(res["metrics"]["lhb_org_net_30d_wan"], 8000.0, places=1)
 
         # 微小龙虎榜净买 +100万不得放行近5日大幅净流出进入 STEALTH_ACCUM
         kl_low = _make_kline_rows(130, start=20.0, step=-0.05)
@@ -589,7 +589,7 @@ class TestSmartMoneyAuditFixesV491(unittest.TestCase):
             {"date": "2026-10-09", "net_buy_wan": 8000.0, "buy_times": 3, "sell_times": 0, "reason": "连续三个交易日内涨幅偏离值累计达到20%"},
         ]
         res_holiday = evaluate_smart_money_state("002226", flows, kline_rows=kl, lhb_rows=lhb_holiday)
-        self.assertAlmostEqual(res_holiday["metrics"]["lhb_org_net_30d_wan"], 5000.0, places=1)
+        self.assertAlmostEqual(res_holiday["metrics"]["lhb_org_net_30d_wan"], 8000.0, places=1)
 
         lhb_reversal = [
             {"date": dates[-3], "net_buy_wan": 5000.0, "buy_times": 2, "sell_times": 0, "reason": "日涨幅偏离值达到7%"},

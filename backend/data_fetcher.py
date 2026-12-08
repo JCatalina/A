@@ -261,6 +261,9 @@ class DataFetcher:
                     if 1e6 < float_shares < 5e11:  # 合理流通盘范围校验
                         with self._cache_lock:
                             self._float_shares_cache[code] = (time.time(), float_shares)
+                            if len(self._float_shares_cache) > 2000:
+                                oldest_fs = min(self._float_shares_cache, key=lambda k: self._float_shares_cache[k][0])
+                                self._float_shares_cache.pop(oldest_fs, None)
                         return float_shares
                     logger.warning(f"Float shares out of sane range for {code}: {float_shares}")
         except Exception as e:

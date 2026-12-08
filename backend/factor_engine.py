@@ -47,7 +47,9 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 import numpy as np
 import pandas as pd
 
+from core.atomic_io import atomic_write_json
 from core.cn_calendar import is_cn_trading_day, latest_completed_cn_trade_date, now_cn, to_cn_naive
+from core.http_client import CircuitOpenError, throttled_request
 
 logger = logging.getLogger(__name__)
 
@@ -56,6 +58,7 @@ HORIZON = 10                 # 持有交易日
 LABEL_LAG = HORIZON + 1      # 标签到期需要的天数 (T+1 开盘买入, T+11 开盘卖出)
 MIN_TRAIN_DAYS = 250         # 权重估计至少需要的到期交易日
 MIN_CROSS_SECTION = 60       # 每日最少可用股票数
+MIN_VALID_FACTORS = 6        # 合成综合分至少需要的有效因子数 (9中取>=6，按有效权重重归一化)
 IPO_SKIP_BARS = 120          # 上市初期剔除
 PANEL_BARS = 2000            # 每只股票拉取的日 K 根数
 FACTOR_NAMES = ("rev_5d", "rev_1m", "mom_12_1", "vol_20", "max_20",
@@ -203,11 +206,16 @@ def _get_json(session, url: str, timeout: float = 8, retries: int = 3):
     """GET+JSON, 对非 JSON (反爬页/501) 做退避重试。"""
     for attempt in range(retries):
         try:
-            resp = session.get(url, timeout=timeout)
-            time.sleep(REQUEST_PAUSE)
-            if resp.status_code == 200:
+            with throttled_request(url) as probe:
+                resp = session.get(url, timeout=timeout)
+                if resp.status_code != 200:
+                    probe.mark_error(f"HTTP {resp.status_code}")
+                    logger.warning(f"http {resp.status_code} for {url[-60:]}")
+                    continue
                 return resp.json()
-            logger.warning(f"http {resp.status_code} for {url[-60:]}")
+        except CircuitOpenError as e:
+            logger.warning(f"circuit open skip {url[-60:]}: {e}")
+            return None
         except Exception as e:
             logger.warning(f"request failed ({attempt + 1}/{retries}) {url[-60:]}: {e}")
         time.sleep(2.0 * (attempt + 1))
@@ -224,16 +232,20 @@ def fetch_hfq_factors(fetcher, sym: str) -> Optional[pd.Series]:
     url = f"https://finance.sina.com.cn/realstock/company/{sym}/hfq.js"
     for attempt in range(3):
         try:
-            resp = fetcher.session.get(url, timeout=8)
-            time.sleep(REQUEST_PAUSE)
-            text = resp.text
-            start, end_ = text.find("{"), text.rfind("}")
-            if resp.status_code != 200 or start < 0 or end_ < 0:
-                raise ValueError(f"status {resp.status_code}")
-            payload = json.loads(text[start:end_ + 1])
-            data = payload.get("data") or []
-            s = pd.Series({str(it["d"]): float(it["f"]) for it in data if it.get("d") and it.get("f")}, dtype=float)
-            return s.sort_index()
+            with throttled_request(url) as probe:
+                resp = fetcher.session.get(url, timeout=8)
+                text = resp.text
+                start, end_ = text.find("{"), text.rfind("}")
+                if resp.status_code != 200 or start < 0 or end_ < 0:
+                    probe.mark_error(f"HTTP {resp.status_code}")
+                    raise ValueError(f"status {resp.status_code}")
+                payload = json.loads(text[start:end_ + 1])
+                data = payload.get("data") or []
+                s = pd.Series({str(it["d"]): float(it["f"]) for it in data if it.get("d") and it.get("f")}, dtype=float)
+                return s.sort_index()
+        except CircuitOpenError as e:
+            logger.warning(f"hfq factor circuit open {sym}: {e}")
+            return None
         except Exception as e:
             logger.warning(f"hfq factor fetch failed {sym} ({attempt + 1}/3): {e}")
             time.sleep(1.5 * (attempt + 1))
@@ -628,24 +640,41 @@ def walk_forward_evaluate(panel: Panel, horizon: int = HORIZON, min_train: int =
     ic = pd.DataFrame({k: _row_corr(ranks[k], y_rank) for k in FACTOR_NAMES})
     ic_cc = pd.DataFrame({k: _row_corr(ranks[k], y_rank_cc) for k in FACTOR_NAMES})
 
+    def _combine_weighted(w_df: pd.DataFrame) -> pd.DataFrame:
+        """按每只股票当日有效因子重归一化权重，避免上市 121~252 根次新股因单个长窗因子 NaN 被整行丢弃。"""
+        num = pd.DataFrame(0.0, index=elig.index, columns=elig.columns)
+        valid_w_abs = pd.DataFrame(0.0, index=elig.index, columns=elig.columns)
+        valid_cnt = pd.DataFrame(0, index=elig.index, columns=elig.columns)
+        total_w_abs = w_df.abs().sum(axis=1)
+        for k in FACTOR_NAMES:
+            rk = ranks[k]
+            wk = w_df[k]
+            ok = rk.notna()
+            num = num + rk.fillna(0.0).mul(wk, axis=0)
+            valid_w_abs = valid_w_abs + ok.astype(float).mul(wk.abs(), axis=0)
+            valid_cnt = valid_cnt + ok.astype(int)
+        scale = total_w_abs.to_numpy()[:, None] / valid_w_abs.replace(0.0, np.nan).to_numpy()
+        out = pd.DataFrame(num.to_numpy() * scale, index=elig.index, columns=elig.columns)
+        row_ok = w_df.notna().all(axis=1) & (total_w_abs > 0)
+        return out.where(row_ok, np.nan).where(valid_cnt >= MIN_VALID_FACTORS, np.nan)
+
     # 冠军: ICIR 加权 (只用 t-lag 之前已到期的 IC)
     mean_ic, std_ic = _expanding_matured_mean_std(ic, lag, min_train)
     w_icir = (mean_ic / std_ic.replace(0, np.nan))
-    composite = sum(ranks[k].mul(w_icir[k], axis=0) for k in FACTOR_NAMES)
-    composite = composite.where(w_icir.notna().all(axis=1), np.nan)
+    composite = _combine_weighted(w_icir)
     comp_rank = cs_rank(composite, elig)
     ic_comp = _row_corr(comp_rank, y_rank)
     ic_comp_cc = _row_corr(comp_rank, y_rank_cc)
 
     # 挑战者 1: IC 均值加权 (更保守)
     w_mean = mean_ic
-    comp_mean = sum(ranks[k].mul(w_mean[k], axis=0) for k in FACTOR_NAMES).where(w_mean.notna().all(axis=1))
+    comp_mean = _combine_weighted(w_mean)
     ic_comp_mean = _row_corr(cs_rank(comp_mean, elig), y_rank)
 
     # 挑战者 2: Fama-MacBeth 岭回归系数扩展均值
     betas = fama_macbeth_betas(ranks, y_rank)
     w_fm = _expanding_matured_mean(betas, lag, min_train)
-    comp_fm = sum(ranks[k].mul(w_fm[k], axis=0) for k in FACTOR_NAMES).where(w_fm.notna().all(axis=1))
+    comp_fm = _combine_weighted(w_fm)
     ic_comp_fm = _row_corr(cs_rank(comp_fm, elig), y_rank)
 
     # 随机置换基准: 打乱截面 → IC 应≈0, 用于确认统计量没有机械偏差
@@ -818,9 +847,7 @@ class FactorEngine:
             panel.save_seed(ATLAS_SEED_PATH, days=120)
         except Exception as e:
             logger.warning(f"factor seed save failed: {e}")
-        os.makedirs(REPORT_DIR, exist_ok=True)
-        with open(REPORT_PATH, "w", encoding="utf-8") as fh:
-            json.dump(report, fh, ensure_ascii=False, indent=1)
+        atomic_write_json(REPORT_PATH, report, indent=1)
         self.panel, self.report = panel, report
         self._refresh_scores()
         return report
@@ -846,7 +873,12 @@ class FactorEngine:
         self._raw_latest = pd.DataFrame({k: raw[k].iloc[-1] for k in FACTOR_NAMES})
         tbl = pd.DataFrame({k: ranks[k].iloc[-1] for k in FACTOR_NAMES})
         tbl = tbl[elig.iloc[-1]]
-        comp = (tbl * w).sum(axis=1, min_count=len(FACTOR_NAMES))
+        valid_mask = tbl[list(FACTOR_NAMES)].notna()
+        valid_cnt = valid_mask.sum(axis=1)
+        valid_w_abs = valid_mask.astype(float).mul(w.abs(), axis=1).sum(axis=1)
+        total_w_abs = float(w.abs().sum())
+        raw_comp = tbl[list(FACTOR_NAMES)].fillna(0.0).mul(w, axis=1).sum(axis=1)
+        comp = (raw_comp * (total_w_abs / valid_w_abs.replace(0.0, np.nan))).where(valid_cnt >= MIN_VALID_FACTORS, np.nan)
         tbl["composite"] = comp
         tbl["composite_pct"] = comp.rank(pct=True) * 100
         self._scores = tbl
@@ -907,14 +939,19 @@ class FactorEngine:
             for k in FACTOR_NAMES:
                 ref = self._raw_latest[k].dropna()
                 ranks[k] = _insert_pct(ref.to_numpy(), raw[k]) - 0.5 if np.isfinite(raw[k]) and len(ref) else np.nan
-            if any(not np.isfinite(v) for v in ranks.values()):
+            finite_keys = [k for k in FACTOR_NAMES if np.isfinite(ranks[k])]
+            if len(finite_keys) < MIN_VALID_FACTORS:
                 return {"available": False, "reason": "insufficient history for factors", "model_version": MODEL_VERSION}
-            composite = float(sum(ranks[k] * w[k] for k in FACTOR_NAMES))
+            valid_w_abs = sum(abs(float(w[k])) for k in finite_keys)
+            total_w_abs = sum(abs(float(w[k])) for k in FACTOR_NAMES)
+            if valid_w_abs <= 0:
+                return {"available": False, "reason": "insufficient factor weight", "model_version": MODEL_VERSION}
+            composite = float(sum(ranks[k] * w[k] for k in finite_keys) * (total_w_abs / valid_w_abs))
             comp_pct = _insert_pct(self._scores["composite"].dropna().to_numpy(), composite) * 100
             in_universe = False
         if not np.isfinite(composite):
             return {"available": False, "reason": "factor history incomplete for this stock", "model_version": MODEL_VERSION}
-        contrib = {k: round(ranks[k] * float(w[k]), 4) for k in FACTOR_NAMES}
+        contrib = {k: round(ranks[k] * float(w[k]), 4) for k in FACTOR_NAMES if np.isfinite(ranks[k])}
         top = sorted(contrib.items(), key=lambda kv: abs(kv[1]), reverse=True)[:3]
         return {
             "available": True,
@@ -923,7 +960,7 @@ class FactorEngine:
             "in_universe": in_universe,
             "composite_percentile": round(comp_pct, 1),
             "composite_score": round(composite, 4),
-            "factor_percentiles": {k: round((ranks[k] + 0.5) * 100, 1) for k in FACTOR_NAMES},
+            "factor_percentiles": {k: (round((ranks[k] + 0.5) * 100, 1) if np.isfinite(ranks[k]) else None) for k in FACTOR_NAMES},
             "factor_labels": FACTOR_LABELS,
             "weights_icir": {k: round(float(w[k]), 3) for k in FACTOR_NAMES},
             "top_drivers": [{"factor": k, "label": FACTOR_LABELS[k], "contribution": v} for k, v in top],
@@ -962,4 +999,4 @@ class FactorEngine:
             return []
         s = self._scores.dropna(subset=["composite"]).sort_values("composite_pct", ascending=False).head(n)
         return [{"code": c, "composite_percentile": round(float(r["composite_pct"]), 1),
-                 **{k: round((float(r[k]) + 0.5) * 100, 1) for k in FACTOR_NAMES}} for c, r in s.iterrows()]
+                 **{k: (round((float(r[k]) + 0.5) * 100, 1) if np.isfinite(float(r[k])) else None) for k in FACTOR_NAMES}} for c, r in s.iterrows()]

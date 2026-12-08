@@ -22,6 +22,7 @@ import requests
 from requests.adapters import HTTPAdapter
 
 from core.cn_calendar import is_cn_trading_day, now_cn
+from core.http_client import throttled_request
 
 logger = logging.getLogger(__name__)
 
@@ -283,10 +284,11 @@ def compute_intraday_t_signals(
             "message": "暂无可用的分时序列数据。",
         }
 
-    # 自适应均价乖离阈值 (%): 基于 20日 ATR% 映射并设上下限
-    atr_val = float(atr_pct) if (atr_pct is not None and math.isfinite(float(atr_pct)) and float(atr_pct) > 0) else (6.2 if is_20cm else 3.8)
-    min_thr = 1.6 if is_20cm else 1.2
-    max_thr = 4.2 if is_20cm else 3.2
+    # 自适应均价乖离阈值 (%): 按 30cm(北交所) / 20cm(双创) / 10cm(主板) 分别映射并设上下限
+    default_atr = 8.5 if is_30cm else (6.2 if is_20cm else 3.8)
+    atr_val = float(atr_pct) if (atr_pct is not None and math.isfinite(float(atr_pct)) and float(atr_pct) > 0) else default_atr
+    min_thr = 2.0 if is_30cm else (1.6 if is_20cm else 1.2)
+    max_thr = 5.5 if is_30cm else (4.2 if is_20cm else 3.2)
     bias_thr = round(max(min_thr, min(max_thr, 0.32 * atr_val)), 2)
 
     # 整理日线关键结构位 (仅保留落在当日合理视窗内的参考线)
@@ -422,7 +424,8 @@ def compute_intraday_t_signals(
         last_env_code = env_i
 
         is_flat_range = (env_i == "BOTH_OK") and (abs(vw_slope) <= 0.10)
-        rg_thr = round(max(1.8 if is_20cm else 1.4, bias_thr * 0.85), 2)
+        rg_floor = 2.2 if is_30cm else (1.8 if is_20cm else 1.4)
+        rg_thr = round(max(rg_floor, bias_thr * 0.85), 2)
 
         # 09:40 前噪点过大不发信号
         if mins < 9 * 60 + 40 or i < 2 or env_i == "FORBID":
@@ -741,8 +744,12 @@ class IntradayTEngine:
             return self._http_session
 
     def _http_get(self, url: str, timeout: float = 5.0, headers: Optional[Dict[str, str]] = None) -> requests.Response:
-        with self._http_lock:
-            return self._session().get(url, timeout=timeout, headers=headers)
+        with throttled_request(url) as probe:
+            with self._http_lock:
+                resp = self._session().get(url, timeout=timeout, headers=headers)
+            if resp.status_code >= 400:
+                probe.mark_error(f"HTTP {resp.status_code}")
+            return resp
 
     @staticmethod
     def _is_trading() -> bool:

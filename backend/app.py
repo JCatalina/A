@@ -13,7 +13,7 @@ from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 
 import time
-from core.auth import SESSION_COOKIE_NAME, verify_session_token
+from core.auth import SESSION_COOKIE_NAME, is_using_default_weak_password, verify_session_token
 from core.cn_calendar import now_cn
 from core.http_client import get_http_health_snapshot
 from core.runtime import FRONTEND_DIR, services, start_prewarm_threads
@@ -48,6 +48,13 @@ bottom_signal_engine = services.bottom_signal_engine
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
+    bind_host = os.environ.get("APP_HOST", "127.0.0.1").strip() or "127.0.0.1"
+    if bind_host not in ("127.0.0.1", "localhost", "::1") and is_using_default_weak_password():
+        logger.warning(
+            "SECURITY WARNING: APP_HOST=%s is non-loopback while APP_AUTH_PASSWORD/APP_AUTH_PASS_SALT "
+            "are unset; default daily password is predictable!",
+            bind_host,
+        )
     start_prewarm_threads(services)
     _scheduler = RefreshScheduler(
         services.data_fetcher,
