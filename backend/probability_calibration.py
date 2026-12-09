@@ -195,8 +195,9 @@ def reliability_table(predictions, outcomes, horizon=10, edges=RELIABILITY_EDGES
     """Did events happen as often as the model said? Out-of-sample predictions only."""
     p, y = np.asarray(predictions, float), np.asarray(outcomes, float)
     rows = []
-    for lo, hi in zip(edges[:-1], edges[1:]):
-        m = (p >= lo) & (p < hi)
+    last_idx = len(edges) - 2
+    for idx, (lo, hi) in enumerate(zip(edges[:-1], edges[1:])):
+        m = (p >= lo) & (p <= hi if idx == last_idx else p < hi)
         n = int(m.sum())
         if not n:
             continue
