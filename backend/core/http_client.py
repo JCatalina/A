@@ -26,6 +26,8 @@ class HostRateLimiter:
     """
 
     DEFAULT_RULES: Tuple[Tuple[Tuple[str, ...], Tuple[int, float]], ...] = (
+        (("qt.gtimg.cn",), (6, 0.04)),
+        (("web.ifzq.gtimg.cn",), (4, 0.06)),
         (("gtimg.cn", "finance.qq.com"), (4, 0.06)),
         (("eastmoney.com",), (3, 0.10)),
         (("sina.com.cn", "sinajs.cn"), (4, 0.05)),

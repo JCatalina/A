@@ -881,6 +881,25 @@ class TestAtlasColdStartOptimization(unittest.TestCase):
         qm_div = dict(qm_ok, prev_close=12.0)
         self.assertIsNone(ape.AtlasPickerEngine._build_live_kline_from_panel(bundle, "600406", qm_div, today_str))
 
+    def test_default_thresholds_and_qt_ifzq_circuit_isolation(self):
+        from core.http_client import HostCircuitBreaker
+
+        self.assertEqual(ape.DEFAULT_MIN_FLOAT_YI, 50.0)
+        self.assertEqual(ape.DEFAULT_MIN_AMOUNT_YI, 5.0)
+
+        cb = HostCircuitBreaker(failure_threshold=3, recovery_timeout=30.0)
+        kline_url = "https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param=sh600406,day,,,80,qfq"
+        quote_url = "http://qt.gtimg.cn/q=sh600406"
+        for _ in range(4):
+            cb.record_failure(kline_url)
+
+        allow_kline, bucket_kline, _ = cb.allow_request(kline_url)
+        allow_quote, bucket_quote, _ = cb.allow_request(quote_url)
+        self.assertFalse(allow_kline)
+        self.assertEqual(bucket_kline, "web.ifzq.gtimg.cn")
+        self.assertTrue(allow_quote)
+        self.assertEqual(bucket_quote, "qt.gtimg.cn")
+
 
 if __name__ == "__main__":
     unittest.main()

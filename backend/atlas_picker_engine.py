@@ -55,8 +55,8 @@ HISTORY_SNAPSHOT_DIR = os.path.join(os.path.dirname(__file__), "cache", "atlas_h
 HISTORY_SNAPSHOT_SCHEMA = "v4.6.0"
 LIVE_SNAPSHOT_PATH = os.path.join(os.path.dirname(__file__), "cache", "atlas_live_snapshot.json")
 LIVE_SNAPSHOT_MAX_AGE_SEC = 7 * 86400
-DEFAULT_MIN_FLOAT_YI = 100.0
-DEFAULT_MIN_AMOUNT_YI = 8.0
+DEFAULT_MIN_FLOAT_YI = 50.0
+DEFAULT_MIN_AMOUNT_YI = 5.0
 PREFILTER_MIN_FLOAT_YI = 50.0
 PREFILTER_MIN_AMOUNT_YI = 3.0
 MAX_DEEP_FETCH_STOCKS = 40
@@ -1663,7 +1663,9 @@ class AtlasPickerEngine:
         self.snapshot_dir = snapshot_dir
         if live_snapshot_path is not None:
             self.live_snapshot_path: Optional[str] = live_snapshot_path or None
-        elif os.path.normpath(panel_path) == os.path.normpath(DEFAULT_PANEL_PATH):
+        elif os.path.normpath(os.path.abspath(panel_path)) == os.path.normpath(
+            os.path.join(os.path.dirname(os.path.abspath(__file__)), "cache", "factor_panel.npz")
+        ):
             self.live_snapshot_path = LIVE_SNAPSHOT_PATH
         else:
             self.live_snapshot_path = None

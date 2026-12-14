@@ -133,8 +133,8 @@ def get_global_style_bar(force: bool = Query(False, description="是否跳过短
 @router.get("/api/atlas/picks")
 def get_atlas_picks(
     date: Optional[str] = Query(None, description="可选历史交易日 YYYY-MM-DD（点时间截断复盘）"),
-    min_float_yi: float = Query(100.0, ge=0, description="最低流通市值门槛(亿元，默认100)"),
-    min_amount_yi: float = Query(8.0, ge=0, description="最低当日成交额门槛(亿元，默认8)"),
+    min_float_yi: float = Query(50.0, ge=0, description="最低流通市值门槛(亿元，默认50)"),
+    min_amount_yi: float = Query(5.0, ge=0, description="最低当日成交额门槛(亿元，默认5)"),
     pattern: Literal["ALL", "1-1", "2-2", "REVERSAL", "BREAKOUT", "ACCUM"] = Query("ALL", description="攻击图谱类型筛选"),
     force: bool = Query(False, description="是否跳过短TTL缓存强制重算"),
 ):

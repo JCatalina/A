@@ -10,8 +10,8 @@ import { toggleWatchlistStock, isInWatchlist, onWatchlistChange } from "../../co
 import { atlasTemplate } from "./template.js";
 
 let currentPattern = "ALL";
-let currentMinFloat = 100;
-let currentMinAmount = 8;
+let currentMinFloat = 50;
+let currentMinAmount = 5;
 let currentSectorFilter = "";
 let currentWatchZone = "ALL";
 let currentBtRegime = "all";

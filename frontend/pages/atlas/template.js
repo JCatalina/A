@@ -100,8 +100,8 @@ export const atlasTemplate = `
                     <div class="atlas-filter-group">
                         <span class="afg-label">流通市值</span>
                         <div class="atlas-chip-row" id="atlasFloatFilters">
-                            <button type="button" class="atlas-chip" data-atlas-float="50">≥ 50亿</button>
-                            <button type="button" class="atlas-chip active" data-atlas-float="100">≥ 100亿 (默认)</button>
+                            <button type="button" class="atlas-chip active" data-atlas-float="50">≥ 50亿 (默认)</button>
+                            <button type="button" class="atlas-chip" data-atlas-float="100">≥ 100亿</button>
                             <button type="button" class="atlas-chip" data-atlas-float="200">≥ 200亿</button>
                             <button type="button" class="atlas-chip" data-atlas-float="500">≥ 500亿</button>
                         </div>
@@ -109,8 +109,8 @@ export const atlasTemplate = `
                     <div class="atlas-filter-group">
                         <span class="afg-label">成交额</span>
                         <div class="atlas-chip-row" id="atlasAmountFilters">
-                            <button type="button" class="atlas-chip" data-atlas-amt="5">≥ 5亿</button>
-                            <button type="button" class="atlas-chip active" data-atlas-amt="8">≥ 8亿 (默认)</button>
+                            <button type="button" class="atlas-chip active" data-atlas-amt="5">≥ 5亿 (默认)</button>
+                            <button type="button" class="atlas-chip" data-atlas-amt="8">≥ 8亿</button>
                             <button type="button" class="atlas-chip" data-atlas-amt="15">≥ 15亿</button>
                         </div>
                     </div>
