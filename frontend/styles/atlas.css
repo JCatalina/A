@@ -500,3 +500,182 @@
 .atlas-bt-dual th, .atlas-bt-dual td { font-size: 11.5px; padding: 6px 7px; text-align: center; }
 .atlas-bt-dual th:first-child, .atlas-bt-dual td:first-child { text-align: left; }
 .bt-stop-sub { display: block; font-size: 10px; color: #64748b; font-weight: 500; }
+
+/* 池内查股实时搜索栏与诊断结果 */
+.atlas-search-card {
+    background: var(--bg-card);
+    border: 1px solid var(--border-color);
+    border-radius: var(--radius-lg);
+    padding: 12px 18px;
+    box-shadow: var(--shadow-card);
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+}
+.atlas-search-bar {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    flex-wrap: wrap;
+}
+.atlas-search-label {
+    font-size: 13px;
+    font-weight: 800;
+    color: var(--color-text-main);
+    white-space: nowrap;
+}
+.atlas-search-input-wrap {
+    position: relative;
+    flex: 1 1 320px;
+    display: flex;
+    align-items: center;
+}
+.atlas-search-input {
+    width: 100%;
+    height: 36px;
+    padding: 0 34px 0 12px;
+    border-radius: var(--radius-md);
+    border: 1px solid var(--border-color);
+    background: var(--bg-subtle);
+    color: var(--color-text-main);
+    font-size: 13px;
+    font-family: var(--font-sans);
+    outline: none;
+    transition: border-color 0.15s ease, background 0.15s ease;
+}
+.atlas-search-input:focus {
+    border-color: var(--neon-cyan);
+    background: #fff;
+}
+.atlas-search-clear {
+    position: absolute;
+    right: 8px;
+    border: none;
+    background: rgba(148, 163, 184, 0.22);
+    color: var(--color-text-muted);
+    width: 22px;
+    height: 22px;
+    border-radius: 50%;
+    font-size: 12px;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+}
+.atlas-search-clear:hover {
+    background: rgba(148, 163, 184, 0.36);
+    color: var(--color-text-main);
+}
+.atlas-search-result {
+    border-radius: var(--radius-md);
+    padding: 10px 14px;
+    font-size: 12.5px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+}
+.atlas-search-result.is-hit {
+    background: rgba(220, 38, 38, 0.05);
+    border: 1px solid rgba(220, 38, 38, 0.25);
+}
+.atlas-search-result.is-miss {
+    background: rgba(100, 116, 139, 0.07);
+    border: 1px solid rgba(100, 116, 139, 0.25);
+}
+.asr-head {
+    font-weight: 800;
+    color: var(--color-text-main);
+    font-size: 13px;
+}
+.asr-miss-meta {
+    font-size: 12px;
+    color: var(--color-text-muted);
+}
+.asr-list {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+}
+.asr-item {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+    padding: 6px 10px;
+    border-radius: var(--radius-sm);
+    background: #fff;
+    border: 1px solid var(--border-color);
+}
+.asr-item-main {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px;
+}
+.asr-pool-badge {
+    font-size: 11px;
+    font-weight: 700;
+    padding: 2px 8px;
+    border-radius: 999px;
+}
+.asr-pool-badge.pool-cand {
+    background: rgba(2, 132, 199, 0.12);
+    color: #0369a1;
+}
+.asr-pool-badge.pool-watch {
+    background: rgba(124, 58, 237, 0.12);
+    color: #6d28d9;
+}
+.asr-chg {
+    font-weight: 700;
+    font-family: var(--font-mono);
+}
+.asr-meta {
+    font-size: 11.5px;
+    color: var(--color-text-dim);
+    font-family: var(--font-mono);
+}
+.asr-item-ops,
+.asr-actions {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px;
+}
+.asr-action-btn {
+    border: 1px solid var(--border-color);
+    background: #fff;
+    color: var(--color-text-body);
+    border-radius: 999px;
+    padding: 4px 11px;
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+    font-family: var(--font-sans);
+}
+.asr-action-btn:hover {
+    border-color: var(--neon-cyan);
+    color: var(--neon-cyan);
+}
+.asr-action-btn.primary {
+    background: var(--neon-cyan);
+    border-color: var(--neon-cyan);
+    color: #fff;
+}
+.asr-action-btn.primary:hover {
+    opacity: 0.92;
+    color: #fff;
+}
+.asr-more-hint {
+    font-size: 11.5px;
+    color: var(--color-text-dim);
+}
+@keyframes atlasLocateFlash {
+    0% { box-shadow: 0 0 0 3px rgba(2, 132, 199, 0.65); }
+    100% { box-shadow: 0 0 0 0 rgba(2, 132, 199, 0); }
+}
+.atlas-locate-flash {
+    animation: atlasLocateFlash 1.6s ease-out;
+    border-color: var(--neon-cyan) !important;
+}

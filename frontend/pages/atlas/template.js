@@ -36,6 +36,17 @@ export const atlasTemplate = `
                 </div>
             </section>
 
+            <section class="atlas-search-card" id="atlasSearchCard">
+                <div class="atlas-search-bar">
+                    <span class="atlas-search-label">🔍 池内查股</span>
+                    <div class="atlas-search-input-wrap">
+                        <input type="text" id="atlasSearchInput" class="atlas-search-input" placeholder="输入股票代码或简称（如 600406 / 比亚迪 / 国电南瑞），实时查询是否在当日图谱池或近3日低吸池中..." autocomplete="off">
+                        <button type="button" id="atlasSearchClearBtn" class="atlas-search-clear" style="display: none;" title="清空搜索">✕</button>
+                    </div>
+                </div>
+                <div class="atlas-search-result" id="atlasSearchResult" style="display: none;"></div>
+            </section>
+
             <section class="atlas-graph-card">
                 <div class="atlas-section-head">
                     <div>

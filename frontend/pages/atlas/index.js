@@ -15,12 +15,14 @@ let currentMinAmount = 8;
 let currentSectorFilter = "";
 let currentWatchZone = "ALL";
 let currentBtRegime = "all";
+let currentSearchQuery = "";
 let btExpanded = false;
 let onlyBuyable = false;
 let latestPayload = null;
 let latestFetchedAt = 0;
 let latestFetchedDate = "__init__";
 let atlasRequestId = 0;
+let staleRefreshTimer = null;
 let mountedEl = null;
 
 function fmtPct(v) {
@@ -41,6 +43,121 @@ function patternBadgeClass(pat) {
     if (pat === "BREAKOUT") return "pat-brk";
     if (pat === "ACCUM") return "pat-acc";
     return "pat-plain";
+}
+
+function normalizeSearchCode(raw) {
+    const m = String(raw || "").trim().match(/^(?:sh|sz|bj)?(\d{6})$/i);
+    return m ? m[1] : "";
+}
+
+function matchAtlasItem(item, rawQuery) {
+    const q = String(rawQuery || "").trim().toLowerCase();
+    if (!q) return true;
+    const stripped = q.replace(/^(sh|sz|bj)/, "");
+    const code = String(item?.code || "").toLowerCase();
+    const name = String(item?.name || "").toLowerCase();
+    const board = String(item?.board_name || "").toLowerCase();
+    if (code.includes(q) || name.includes(q) || board.includes(q)) return true;
+    if (stripped && code.includes(stripped)) return true;
+    return false;
+}
+
+function renderAtlasSearchResult(data) {
+    const box = document.getElementById("atlasSearchResult");
+    if (!box) return;
+    const raw = currentSearchQuery.trim();
+    if (!raw) {
+        box.style.display = "none";
+        box.innerHTML = "";
+        return;
+    }
+
+    const candList = Array.isArray(data?.candidates) ? data.candidates : [];
+    const watchList = Array.isArray(data?.watchlist?.items) ? data.watchlist.items : [];
+    const candHits = candList.filter(c => matchAtlasItem(c, raw));
+    const watchHits = watchList.filter(w => matchAtlasItem(w, raw));
+
+    const mergedMap = new Map();
+    for (const c of candHits) {
+        mergedMap.set(c.code, { code: c.code, name: c.name, inCandidates: true, inWatchlist: false, cand: c, watch: null });
+    }
+    for (const w of watchHits) {
+        const existing = mergedMap.get(w.code);
+        if (existing) {
+            existing.inWatchlist = true;
+            existing.watch = w;
+        } else {
+            mergedMap.set(w.code, { code: w.code, name: w.name, inCandidates: false, inWatchlist: true, cand: null, watch: w });
+        }
+    }
+    const merged = Array.from(mergedMap.values());
+
+    box.style.display = "block";
+    box.classList.remove("is-hit", "is-miss");
+
+    if (merged.length > 0) {
+        box.classList.add("is-hit");
+        const shown = merged.slice(0, 10);
+        const rowsHtml = shown.map(entry => {
+            const ref = entry.cand || entry.watch || {};
+            const pools = [];
+            if (entry.inCandidates) pools.push(`<span class="asr-pool-badge pool-cand">🧭 当日攻击图谱</span>`);
+            if (entry.inWatchlist) pools.push(`<span class="asr-pool-badge pool-watch">🎯 近3日低吸池</span>`);
+            const pat = ref.primary_pattern || "";
+            const patLbl = ref.primary_label || pat || "--";
+            const dipTxt = Array.isArray(ref.dip_zone) && ref.dip_zone.length === 2
+                ? `${Number(ref.dip_zone[0]).toFixed(2)}~${Number(ref.dip_zone[1]).toFixed(2)}`
+                : "--";
+            const defTxt = ref.defense_price != null ? Number(ref.defense_price).toFixed(2) : "--";
+            return `
+            <div class="asr-item">
+                <div class="asr-item-main">
+                    <button type="button" class="asc-stock-link" data-jump-code="${escapeHtml(entry.code)}" title="打开个股量化看板">
+                        ${escapeHtml(entry.name || entry.code)} <small>${escapeHtml(entry.code)}</small>
+                    </button>
+                    ${pools.join("")}
+                    <span class="asc-pat-badge ${patternBadgeClass(pat)}">${escapeHtml(patLbl)}</span>
+                    <span class="asr-chg ${pctToneClass(ref.pct)}">${fmtPct(ref.pct)}</span>
+                    <span class="asr-meta">低吸 ${dipTxt} · 防守 ${defTxt}</span>
+                </div>
+                <div class="asr-item-ops">
+                    <button type="button" class="asr-action-btn" data-locate-code="${escapeHtml(entry.code)}">📍 定位</button>
+                    <button type="button" class="asr-action-btn" data-peek-code="${escapeHtml(entry.code)}">👁 速览</button>
+                </div>
+            </div>`;
+        }).join("");
+        const moreHint = merged.length > 10
+            ? `<div class="asr-more-hint">还有 ${merged.length - 10} 只匹配标的，已在下方列表中过滤展示。</div>`
+            : "";
+        box.innerHTML = `
+            <div class="asr-head">✅ 已在池子中：找到 <strong>${merged.length}</strong> 只匹配标的（当日攻击图谱池 ${candHits.length} 只 · 近3日分歧低吸池 ${watchHits.length} 只）</div>
+            <div class="asr-list">${rowsHtml}</div>
+            ${moreHint}`;
+        return;
+    }
+
+    box.classList.add("is-miss");
+    const patLabel = currentPattern === "ALL" ? "全部形态" : currentPattern;
+    const extraFilters = [];
+    if (currentSectorFilter) extraFilters.push(`板块：${currentSectorFilter}`);
+    if (onlyBuyable) extraFilters.push("仅看未涨停");
+    const extraTxt = extraFilters.length ? ` · ${extraFilters.join(" · ")}` : "";
+    const canRelax = currentMinFloat > 50 || currentMinAmount > 5 || currentPattern !== "ALL" || Boolean(currentSectorFilter) || onlyBuyable;
+    const code6 = normalizeSearchCode(raw);
+
+    const actions = [];
+    if (canRelax) {
+        actions.push(`<button type="button" class="asr-action-btn primary" data-atlas-relax-search="1">放宽至最低门槛重查（≥50亿 / ≥5亿 / 全部形态）</button>`);
+    }
+    if (code6) {
+        actions.push(`<button type="button" class="asr-action-btn" data-peek-code="${escapeHtml(code6)}">👁 速览 ${escapeHtml(code6)}</button>`);
+        actions.push(`<button type="button" class="asr-action-btn" data-jump-code="${escapeHtml(code6)}">📊 打开个股看板</button>`);
+    }
+
+    box.innerHTML = `
+        <div class="asr-head">❌ 「${escapeHtml(raw)}」当前不在「当日攻击图谱池」和「近3日分歧低吸监控池」中</div>
+        <div class="asr-miss-meta">当前门槛：流通市值 ≥ ${currentMinFloat}亿 · 成交额 ≥ ${currentMinAmount}亿 · 形态：${escapeHtml(patLabel)}${escapeHtml(extraTxt)}</div>
+        ${actions.length ? `<div class="asr-actions">${actions.join("")}</div>` : ""}`;
 }
 
 /**
@@ -330,9 +447,10 @@ export function renderAtlasPage(data, opts = {}) {
     if (timeEl) {
         const srcBadge = data.panel_source === "seed_120d" ? "120日种子包" : (data.panel_source === "full" ? "完整面板" : "");
         const panelBadge = srcBadge ? ` · ${srcBadge}至 ${data.panel_asof_date || "--"}` : "";
+        const staleBadge = data.is_stale_refreshing ? " · 后台刷新中..." : "";
         timeEl.textContent = (data.mode === "history"
             ? `历史截面 ${data.target_date || "--"}`
-            : `更新于 ${data.updated_at || "--"}`) + panelBadge;
+            : `更新于 ${data.updated_at || "--"}`) + panelBadge + staleBadge;
     }
 
     const replayBanner = document.getElementById("atlasReplayBanner");
@@ -370,10 +488,12 @@ export function renderAtlasPage(data, opts = {}) {
     }
 
     if (!opts.skipGraph) renderTopologyChart(data.graph);
+    renderAtlasSearchResult(data);
 
     let list = Array.isArray(data.candidates) ? data.candidates : [];
     if (currentSectorFilter) list = list.filter(c => c.board_name === currentSectorFilter);
     if (onlyBuyable) list = list.filter(c => !c.is_limit_up);
+    if (currentSearchQuery.trim()) list = list.filter(c => matchAtlasItem(c, currentSearchQuery));
 
     const clearBtn = document.getElementById("atlasSectorClearBtn");
     if (clearBtn) {
@@ -384,13 +504,16 @@ export function renderAtlasPage(data, opts = {}) {
     const sumEl = document.getElementById("atlasCountSummary");
     const patCounts = data.summary?.pattern_counts || {};
     if (sumEl) {
-        sumEl.textContent = `当前筛选共 ${list.length} 只中大盘核心标的 · 2-2 双阳 ${patCounts["2-2"] || 0} 只 · 1-1 首阳 ${patCounts["1-1"] || 0} 只 · 反包 ${patCounts.REVERSAL || 0} 只 · 突破 ${patCounts.BREAKOUT || 0} 只 · 潜伏 ${patCounts.ACCUM || 0} 只`;
+        const searchHint = currentSearchQuery.trim() ? ` · 搜索「${currentSearchQuery.trim()}」过滤中` : "";
+        sumEl.textContent = `当前筛选共 ${list.length} 只中大盘核心标的 · 2-2 双阳 ${patCounts["2-2"] || 0} 只 · 1-1 首阳 ${patCounts["1-1"] || 0} 只 · 反包 ${patCounts.REVERSAL || 0} 只 · 突破 ${patCounts.BREAKOUT || 0} 只 · 潜伏 ${patCounts.ACCUM || 0} 只${searchHint}`;
     }
 
     const cardsEl = document.getElementById("atlasCardsGrid");
     if (cardsEl) {
         if (!list.length) {
-            cardsEl.innerHTML = `<div class="atlas-empty-box">当前门槛（流通市值 ≥ ${currentMinFloat}亿 / 成交额 ≥ ${currentMinAmount}亿）下暂无命中该图谱的标的；可点击上方「全部形态」或调低至「≥ 50亿」查看扩展观察池。</div>`;
+            cardsEl.innerHTML = currentSearchQuery.trim()
+                ? `<div class="atlas-empty-box">当日攻击图谱池中暂无匹配「${escapeHtml(currentSearchQuery.trim())}」的标的；可查看上方诊断提示或清空搜索查看全部标的。</div>`
+                : `<div class="atlas-empty-box">当前门槛（流通市值 ≥ ${currentMinFloat}亿 / 成交额 ≥ ${currentMinAmount}亿）下暂无命中该图谱的标的；可点击上方「全部形态」或调低至「≥ 50亿」查看扩展观察池。</div>`;
         } else {
             cardsEl.innerHTML = list.map(c => {
                 const patCls = patternBadgeClass(c.primary_pattern);
@@ -478,8 +601,13 @@ export function renderWatchlist(wl, mode = "live") {
     if (currentWatchZone !== "ALL") {
         items = items.filter(w => w.zone_code === currentWatchZone);
     }
+    if (currentSearchQuery.trim()) {
+        items = items.filter(w => matchAtlasItem(w, currentSearchQuery));
+    }
     if (!items.length) {
-        body.innerHTML = `<div class="atlas-empty-mini">当前门槛或分歧状态下暂无未破位的近 3 日起爆标的，可切换「全部有效」或调整上方市值/形态条件。</div>`;
+        body.innerHTML = currentSearchQuery.trim()
+            ? `<div class="atlas-empty-mini">近 3 日分歧低吸监控池中暂无匹配「${escapeHtml(currentSearchQuery.trim())}」的标的。</div>`
+            : `<div class="atlas-empty-mini">当前门槛或分歧状态下暂无未破位的近 3 日起爆标的，可切换「全部有效」或调整上方市值/形态条件。</div>`;
         return;
     }
 
@@ -492,7 +620,7 @@ export function renderWatchlist(wl, mode = "live") {
             ? `<span class="awl-excess ${Number(w.excess_vs_sh_pct) >= 0 ? "up" : "down"}">较上证 ${fmtPct(w.excess_vs_sh_pct)}</span>`
             : "";
         return `
-        <tr>
+        <tr data-watch-code="${escapeHtml(w.code)}">
             <td>
                 <button type="button" class="asc-stock-link" data-jump-code="${escapeHtml(w.code)}">${escapeHtml(w.name)} <small>${escapeHtml(w.code)}</small></button>
                 <div class="awl-sub-meta">流通 ${floatTxt} · 成交 ${w.amount_yi ?? "--"}亿</div>
@@ -567,6 +695,18 @@ export async function loadAtlasPicks(force = false) {
         latestFetchedDate = store.selectedDate || null;
         store.atlasData = json.data;
         renderAtlasPage(json.data);
+        if (staleRefreshTimer) {
+            clearTimeout(staleRefreshTimer);
+            staleRefreshTimer = null;
+        }
+        if (json.data.is_stale_refreshing && !store.selectedDate) {
+            staleRefreshTimer = setTimeout(() => {
+                staleRefreshTimer = null;
+                if (store.activeTab === "atlas" && !store.selectedDate) {
+                    loadAtlasPicks(false);
+                }
+            }, 6000);
+        }
     } catch (err) {
         if (reqId !== atlasRequestId) return;
         console.warn("loadAtlasPicks failed:", err);
@@ -574,6 +714,75 @@ export async function loadAtlasPicks(force = false) {
 }
 
 function bindAtlasEvents() {
+    const searchInput = document.getElementById("atlasSearchInput");
+    const searchClearBtn = document.getElementById("atlasSearchClearBtn");
+    const clearAtlasSearch = (focusInput = false) => {
+        currentSearchQuery = "";
+        if (searchInput) searchInput.value = "";
+        if (searchClearBtn) searchClearBtn.style.display = "none";
+        if (latestPayload) renderAtlasPage(latestPayload, { skipGraph: true });
+        if (focusInput) searchInput?.focus();
+    };
+    searchInput?.addEventListener("input", (e) => {
+        currentSearchQuery = String(e.target.value || "");
+        if (searchClearBtn) searchClearBtn.style.display = currentSearchQuery.trim() ? "inline-flex" : "none";
+        if (latestPayload) renderAtlasPage(latestPayload, { skipGraph: true });
+    });
+    searchInput?.addEventListener("keydown", (e) => {
+        if (e.key === "Escape" && currentSearchQuery) {
+            e.preventDefault();
+            clearAtlasSearch(false);
+        }
+    });
+    searchClearBtn?.addEventListener("click", () => clearAtlasSearch(true));
+
+    document.getElementById("atlasSearchResult")?.addEventListener("click", (e) => {
+        const relaxBtn = e.target.closest("[data-atlas-relax-search]");
+        if (relaxBtn) {
+            currentMinFloat = 50;
+            currentMinAmount = 5;
+            currentPattern = "ALL";
+            currentSectorFilter = "";
+            onlyBuyable = false;
+            document.querySelectorAll("#atlasPatternFilters .atlas-chip").forEach(b => {
+                b.classList.toggle("active", (b.dataset.atlasPattern || "ALL") === "ALL");
+            });
+            document.querySelectorAll("#atlasFloatFilters .atlas-chip").forEach(b => {
+                b.classList.toggle("active", Number(b.dataset.atlasFloat) === 50);
+            });
+            document.querySelectorAll("#atlasAmountFilters .atlas-chip").forEach(b => {
+                b.classList.toggle("active", Number(b.dataset.atlasAmt) === 5);
+            });
+            const buyableCb = document.getElementById("atlasOnlyBuyable");
+            if (buyableCb) buyableCb.checked = false;
+            loadAtlasPicks(false);
+            return;
+        }
+        const locateBtn = e.target.closest("[data-locate-code]");
+        if (locateBtn?.dataset.locateCode) {
+            const code = locateBtn.dataset.locateCode;
+            const targetEl = document.querySelector(`.atlas-stock-card[data-code="${code}"]`)
+                || document.querySelector(`tr[data-watch-code="${code}"]`);
+            if (targetEl) {
+                targetEl.scrollIntoView({ behavior: "smooth", block: "center" });
+                targetEl.classList.remove("atlas-locate-flash");
+                void targetEl.offsetWidth;
+                targetEl.classList.add("atlas-locate-flash");
+                setTimeout(() => targetEl.classList.remove("atlas-locate-flash"), 1800);
+            }
+            return;
+        }
+        const peekBtn = e.target.closest("[data-peek-code]");
+        if (peekBtn?.dataset.peekCode) {
+            openStockQuickView(peekBtn.dataset.peekCode);
+            return;
+        }
+        const jumpBtn = e.target.closest("[data-jump-code]");
+        if (jumpBtn?.dataset.jumpCode) {
+            navigateToStock(jumpBtn.dataset.jumpCode);
+        }
+    });
+
     document.querySelectorAll("#atlasPatternFilters .atlas-chip").forEach(btn => {
         btn.addEventListener("click", () => {
             document.querySelectorAll("#atlasPatternFilters .atlas-chip").forEach(b => b.classList.remove("active"));

@@ -384,7 +384,7 @@ class TestConfluenceScoringAndHistory(unittest.TestCase):
         self.assertEqual(summary["broken_count"], 1)
         self.assertEqual(len(summary["watchlist_top"]), 1)
 
-        with tempfile.TemporaryDirectory() as td:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
             panel_path = os.path.join(td, "mini_panel.npz")
             T, N = 50, 35
             rng = np.random.default_rng(42)
@@ -417,7 +417,7 @@ class TestConfluenceScoringAndHistory(unittest.TestCase):
         from unittest.mock import patch
         from atlas_picker_engine import AtlasPickerEngine, compute_atlas_pit_backtest
 
-        with tempfile.TemporaryDirectory() as td:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
             seed_path = os.path.join(td, "atlas_seed_120d.npz")
             snap_dir = os.path.join(td, "snaps")
             T, N = 50, 12
@@ -487,7 +487,7 @@ class TestConfluenceScoringAndHistory(unittest.TestCase):
         from unittest.mock import patch
         from atlas_picker_engine import AtlasPickerEngine
 
-        with tempfile.TemporaryDirectory() as td:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
             seed_path = os.path.join(td, "atlas_seed_120d.npz")
             T, N = 45, 8
             dates = [f"2026-11-{i+1:02d}" for i in range(30)] + [f"2026-12-{i+1:02d}" for i in range(15)]
@@ -522,7 +522,7 @@ class TestConfluenceScoringAndHistory(unittest.TestCase):
         from unittest.mock import patch
         from atlas_picker_engine import AtlasPickerEngine
 
-        with tempfile.TemporaryDirectory() as td:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
             seed_path = os.path.join(td, "atlas_seed_120d.npz")
             snap_dir = os.path.join(td, "snaps")
             T, N = 40, 6
@@ -635,7 +635,7 @@ class TestConfluenceScoringAndHistory(unittest.TestCase):
         import numpy as np
         from atlas_picker_engine import _load_panel_matrix_cached, _quick_attack_prefilter, compute_atlas_pit_backtest
 
-        with tempfile.TemporaryDirectory() as td:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
             panel_path = os.path.join(td, "panel.npz")
             T, N = 65, 35
             dates = [f"2026-{(i // 28) + 1:02d}-{(i % 28) + 1:02d}" for i in range(T)]
@@ -664,7 +664,7 @@ class TestConfluenceScoringAndHistory(unittest.TestCase):
     def test_backtest_does_not_overwrite_prod_report_on_custom_panel(self):
         from unittest.mock import patch
 
-        with tempfile.TemporaryDirectory() as td:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
             sentinel = os.path.join(td, "prod_backtest.json")
             sentinel_txt = '{"sentinel": "keep_me", "universe_size": 794}'
             with open(sentinel, "w", encoding="utf-8") as fh:
@@ -688,7 +688,7 @@ class TestConfluenceScoringAndHistory(unittest.TestCase):
                     self.assertEqual(fh.read(), sentinel_txt)
 
     def test_prefilter_zero_miss_with_suspended_nan_bars(self):
-        with tempfile.TemporaryDirectory() as td:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
             panel_path = os.path.join(td, "nan_accum.npz")
             T, N = 60, 4
             dates = pd.bdate_range("2026-08-01", periods=T).strftime("%Y-%m-%d").tolist()
@@ -717,7 +717,7 @@ class TestConfluenceScoringAndHistory(unittest.TestCase):
             self.assertTrue(ape._quick_attack_prefilter(bundle, 49, 0))
 
     def test_live_and_backtest_pattern_hits_identical_and_20cm_supported(self):
-        with tempfile.TemporaryDirectory() as td:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
             panel_path = os.path.join(td, "aligned.npz")
             T, N = 50, 32
             dates = pd.bdate_range("2026-08-01", periods=T).strftime("%Y-%m-%d").tolist()
@@ -764,6 +764,122 @@ class TestConfluenceScoringAndHistory(unittest.TestCase):
 
             rep = ape.compute_atlas_pit_backtest(panel_path=panel_path, min_samples=1, force=True)
             self.assertEqual(rep["dual_comparison"]["all"]["1-1"]["chase_next_open"]["n"], 1)
+
+
+class TestAtlasColdStartOptimization(unittest.TestCase):
+    def test_live_snapshot_swr_and_single_flight(self):
+        import threading
+        import time
+
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+            snap_path = os.path.join(td, "atlas_live_snapshot.json")
+            panel_path = os.path.join(td, "missing_panel.npz")
+
+            eng1 = ape.AtlasPickerEngine(panel_path=panel_path, snapshot_dir="", live_snapshot_path=snap_path)
+            calls = []
+
+            def fake_compute_live():
+                calls.append(1)
+                time.sleep(0.08)
+                return {
+                    "mode": "live",
+                    "target_date": "2026-12-14",
+                    "updated_at": "2026-12-14 14:30:00",
+                    "panel_asof_date": "2026-12-11",
+                    "panel_source": "full",
+                    "index_turn_time": "10:15",
+                    "market_context": {"window_code": "rebound_day1", "window_label": "测试窗口", "indices": []},
+                    "sectors": [{"name": "电网设备", "pct": 2.1, "net_yi": 10.0}],
+                    "pool": [{
+                        "code": "600406", "name": "国电南瑞", "board_name": "电网设备",
+                        "score": 88.0, "pct": 4.2, "amount_yi": 18.0, "float_yi": 1500.0,
+                        "primary_pattern": "1-1", "primary_label": "1-1 破冰首阳",
+                        "matched_patterns": ["1-1"], "dip_zone": [24.0, 24.5], "defense_price": 23.2,
+                        "buy_status": "分歧低吸区",
+                    }],
+                    "watchlist_pool": [],
+                    "watchlist_broken_base": 0,
+                    "backtest": {"available": False},
+                    "disclaimer": "test",
+                }
+
+            eng1._compute_live = fake_compute_live
+
+            # 无快照时并发调用 build(), Single-Flight 确保仅执行 1 次 _compute_live
+            results = []
+            def worker():
+                results.append(eng1.build(min_float_yi=50, min_amount_yi=5))
+            threads = [threading.Thread(target=worker) for _ in range(4)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(len(results), 4)
+            self.assertTrue(os.path.exists(snap_path))
+
+            # 模拟服务重启后新实例从磁盘快照毫秒级恢复, 且过期快照走 SWR 立即返回并异步刷新
+            eng2 = ape.AtlasPickerEngine(panel_path=panel_path, snapshot_dir="", live_snapshot_path=snap_path)
+            self.assertIsNotNone(eng2._live_cache)
+            eng2._live_cache = (time.time() - 3600.0, eng2._live_cache[1])
+            refresh_started = threading.Event()
+            refresh_done = threading.Event()
+
+            def fake_compute_live_2():
+                refresh_started.set()
+                time.sleep(0.05)
+                d = fake_compute_live()
+                d["updated_at"] = "2026-12-14 15:00:00"
+                refresh_done.set()
+                return d
+
+            eng2._compute_live = fake_compute_live_2
+            t0 = time.perf_counter()
+            swr_res = eng2.build(min_float_yi=50, min_amount_yi=5)
+            elapsed = time.perf_counter() - t0
+            self.assertLess(elapsed, 0.2)
+            self.assertTrue(swr_res["is_stale_refreshing"])
+            self.assertEqual(swr_res["candidates"][0]["code"], "600406")
+            self.assertTrue(refresh_started.wait(timeout=2.0))
+            self.assertTrue(refresh_done.wait(timeout=2.0))
+            for _ in range(40):
+                if not eng2._building:
+                    break
+                time.sleep(0.02)
+
+    def test_build_live_kline_from_panel_and_ex_dividend_fallback(self):
+        dates = pd.bdate_range("2026-09-01", periods=40).strftime("%Y-%m-%d").tolist()
+        today_str = (datetime.strptime(dates[-1], "%Y-%m-%d") + timedelta(days=1)).strftime("%Y-%m-%d")
+        T, N = len(dates), 1
+        # 后复权价格是真实价的 2 倍
+        O = np.full((T, N), 40.0, dtype=np.float64)
+        H = np.full((T, N), 41.0, dtype=np.float64)
+        L = np.full((T, N), 39.0, dtype=np.float64)
+        C = np.full((T, N), 40.0, dtype=np.float64)
+        V = np.full((T, N), 1e6, dtype=np.float64)
+        A = np.full((T, N), 2e8, dtype=np.float64)
+        RC = np.full((T, N), 20.0, dtype=np.float64)
+        bundle = {
+            "dates": dates, "codes": ["600406"], "code_to_idx": {"600406": 0},
+            "O": O, "H": H, "L": L, "C": C, "V": V, "A": A, "RC": RC,
+        }
+
+        qm_ok = {
+            "price": 21.0, "prev_close": 20.0, "open": 20.1, "high": 21.2, "low": 20.0,
+            "volume": 2_000_000.0, "amount": 42_000_000.0,
+        }
+        res = ape.AtlasPickerEngine._build_live_kline_from_panel(bundle, "600406", qm_ok, today_str)
+        self.assertIsNotNone(res)
+        df, disp_ratio = res
+        self.assertEqual(len(df), 41)
+        self.assertEqual(df["date"].iloc[-1], today_str)
+        self.assertAlmostEqual(float(df["close"].iloc[-1]), 42.0, places=4)
+        self.assertAlmostEqual(float(df["close"].iloc[-1]) * disp_ratio, 21.0, places=4)
+
+        # 除权跳变 (>12%) 时必须返回 None 回退网络抓 K 线
+        qm_div = dict(qm_ok, prev_close=12.0)
+        self.assertIsNone(ape.AtlasPickerEngine._build_live_kline_from_panel(bundle, "600406", qm_div, today_str))
 
 
 if __name__ == "__main__":

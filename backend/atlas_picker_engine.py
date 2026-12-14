@@ -53,6 +53,8 @@ SEED_PANEL_PATH = os.path.join(os.path.dirname(__file__), "eval_reports", "atlas
 BACKTEST_REPORT_PATH = os.path.join(os.path.dirname(__file__), "eval_reports", "atlas_backtest_latest.json")
 HISTORY_SNAPSHOT_DIR = os.path.join(os.path.dirname(__file__), "cache", "atlas_history")
 HISTORY_SNAPSHOT_SCHEMA = "v4.6.0"
+LIVE_SNAPSHOT_PATH = os.path.join(os.path.dirname(__file__), "cache", "atlas_live_snapshot.json")
+LIVE_SNAPSHOT_MAX_AGE_SEC = 7 * 86400
 DEFAULT_MIN_FLOAT_YI = 100.0
 DEFAULT_MIN_AMOUNT_YI = 8.0
 PREFILTER_MIN_FLOAT_YI = 50.0
@@ -156,6 +158,7 @@ def _load_panel_matrix_cached(panel_path: str) -> Optional[Dict[str, Any]]:
         "panel_asof_date": dates[-1] if dates else None,
         "dates": dates,
         "codes": codes,
+        "code_to_idx": {c: idx for idx, c in enumerate(codes) if c},
         "O": O, "H": H, "L": L, "C": C, "V": V, "A": A, "RC": RC,
         "ma5": ma5, "bbi": bbi,
         "vol_ma5_prev": vol_ma5_prev, "vol_ma5_prev2": vol_ma5_prev2,
@@ -1649,6 +1652,7 @@ class AtlasPickerEngine:
         data_fetcher: Any = None,
         panel_path: str = DEFAULT_PANEL_PATH,
         snapshot_dir: str = HISTORY_SNAPSHOT_DIR,
+        live_snapshot_path: Optional[str] = None,
     ) -> None:
         self.index_engine = index_engine
         self.resonance_engine = resonance_engine
@@ -1657,9 +1661,16 @@ class AtlasPickerEngine:
         self.data_fetcher = data_fetcher
         self.panel_path = panel_path
         self.snapshot_dir = snapshot_dir
+        if live_snapshot_path is not None:
+            self.live_snapshot_path: Optional[str] = live_snapshot_path or None
+        elif os.path.normpath(panel_path) == os.path.normpath(DEFAULT_PANEL_PATH):
+            self.live_snapshot_path = LIVE_SNAPSHOT_PATH
+        else:
+            self.live_snapshot_path = None
 
         self._lock = threading.Lock()
         self._building = False
+        self._build_event: Optional[threading.Event] = None
         self._live_cache: Optional[Tuple[float, Dict[str, Any]]] = None
         self._history_cache: Dict[str, Dict[str, Any]] = {}
         self._quote_meta_cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
@@ -1667,6 +1678,7 @@ class AtlasPickerEngine:
 
         self._local = threading.local()
         self.QQ_MINUTE_URL = "https://web.ifzq.gtimg.cn/appstock/app/minute/query"
+        self._load_live_snapshot()
 
     def _session(self) -> requests.Session:
         s = getattr(self._local, "session", None)
@@ -1725,16 +1737,23 @@ class AtlasPickerEngine:
                         nm = str(parts[1]).strip() if parts[1] else ""
                         p_val = _f(parts[3])
                         pc_val = _f(parts[4])
+                        open_val = _f(parts[5])
                         pct_val = _f(parts[32])
+                        high_val = _f(parts[33])
                         low_val = _f(parts[34])
+                        vol_shou = _f(parts[36])
                         amt_wan = _f(parts[37])
                         f_yi = _f(parts[44])
                         entry = {
                             "name": nm or None,
                             "price": p_val,
                             "prev_close": pc_val,
+                            "open": open_val,
+                            "high": high_val,
                             "pct": round(float(pct_val), 2) if pct_val is not None else None,
                             "low": low_val,
+                            "volume": round(float(vol_shou) * 100.0, 2) if vol_shou is not None else None,
+                            "amount": round(float(amt_wan) * 10000.0, 2) if amt_wan is not None else None,
                             "amount_yi": round(float(amt_wan) / 10000.0, 2) if amt_wan is not None else None,
                             "float_yi": round(f_yi, 1) if (f_yi is not None and f_yi > 0) else None,
                         }
@@ -1763,7 +1782,7 @@ class AtlasPickerEngine:
         """复用轻量 1 分钟分时抓取用于识别领先指数拐点的先手启动时间"""
         try:
             with throttled_request(self.QQ_MINUTE_URL) as probe:
-                resp = self._session().get(self.QQ_MINUTE_URL, params={"code": full_sym}, timeout=4)
+                resp = self._session().get(self.QQ_MINUTE_URL, params={"code": full_sym}, timeout=2.5)
                 if resp.status_code >= 400:
                     probe.mark_error(f"HTTP {resp.status_code}")
                     return [], None
@@ -1797,15 +1816,133 @@ class AtlasPickerEngine:
             _NAME_CACHE.update(names)
             return dict(_NAME_CACHE)
 
-    def _compute_live(self) -> Dict[str, Any]:
-        market_ctx = detect_market_rebound_window(self.index_engine, self.resonance_engine, target_date=None)
+    @staticmethod
+    def _scale_candidate_prices(cand: Dict[str, Any], ratio: float) -> None:
+        """将后复权空间算出的展示价位按比例折算回当前真实不复权价"""
+        if not cand or not math.isfinite(ratio) or ratio <= 0 or abs(ratio - 1.0) <= 1e-4:
+            return
+        if cand.get("price") is not None:
+            cand["price"] = round(float(cand["price"]) * ratio, 2)
+        if isinstance(cand.get("dip_zone"), list) and len(cand["dip_zone"]) == 2:
+            cand["dip_zone"] = [
+                round(float(cand["dip_zone"][0]) * ratio, 2),
+                round(float(cand["dip_zone"][1]) * ratio, 2),
+            ]
+        if cand.get("defense_price") is not None:
+            cand["defense_price"] = round(float(cand["defense_price"]) * ratio, 2)
+        if isinstance(cand.get("mini_kline"), list):
+            for mk in cand["mini_kline"]:
+                if isinstance(mk, dict):
+                    for f_k in ("o", "c", "h", "l", "bbi"):
+                        if mk.get(f_k) is not None:
+                            mk[f_k] = round(float(mk[f_k]) * ratio, 2)
 
-        intraday = None
-        if self.intraday_engine is not None:
-            try:
-                intraday = self.intraday_engine.build_intraday()
-            except Exception as e:
-                logger.warning(f"atlas intraday fetch failed: {e}")
+    @staticmethod
+    def _build_live_kline_from_panel(
+        bundle: Optional[Dict[str, Any]],
+        code: str,
+        quote_meta: Optional[Dict[str, Any]],
+        today_str: str,
+    ) -> Optional[Tuple[pd.DataFrame, float]]:
+        """
+        优先利用本地 factor_panel.npz 历史日K + 腾讯实时快照零网络合成近80日K线，
+        避免冷启动对 40 只股逐个发起腾讯前复权日K请求引发限流/501断连；
+        遇到面板过期(>7天)、缺失或除权跳变(>12%)时返回 None 回退网络抓 K 线。
+        """
+        if not bundle:
+            return None
+        code_map = bundle.get("code_to_idx") or {}
+        j = code_map.get(code)
+        if j is None:
+            return None
+        dates = bundle.get("dates") or []
+        if not dates:
+            return None
+        last_date = str(dates[-1])[:10]
+        try:
+            gap_days = (datetime.strptime(today_str, "%Y-%m-%d") - datetime.strptime(last_date, "%Y-%m-%d")).days
+        except ValueError:
+            return None
+        if gap_days > 7 or gap_days < -1:
+            return None
+
+        t_end = len(dates) - 1
+        t_start = max(0, t_end - 78)
+        df_hist = pd.DataFrame({
+            "date": dates[t_start:t_end + 1],
+            "open": bundle["O"][t_start:t_end + 1, j],
+            "high": bundle["H"][t_start:t_end + 1, j],
+            "low": bundle["L"][t_start:t_end + 1, j],
+            "close": bundle["C"][t_start:t_end + 1, j],
+            "volume": bundle["V"][t_start:t_end + 1, j],
+            "amount": bundle["A"][t_start:t_end + 1, j],
+        }).dropna(subset=["open", "high", "low", "close", "volume"]).reset_index(drop=True)
+        if len(df_hist) < 25:
+            return None
+
+        c_last = float(df_hist["close"].iloc[-1])
+        if not (math.isfinite(c_last) and c_last > 0):
+            return None
+        RC = bundle.get("RC")
+        rc_last = float(RC[t_end, j]) if RC is not None and math.isfinite(float(RC[t_end, j])) else None
+
+        if last_date == today_str:
+            ratio = (rc_last / c_last) if (rc_last and rc_last > 0) else 1.0
+            return df_hist, ratio
+
+        if last_date > today_str:
+            return None
+        if not quote_meta:
+            return None
+        p_now = _f(quote_meta.get("price"))
+        pc_now = _f(quote_meta.get("prev_close"))
+        o_now = _f(quote_meta.get("open"))
+        h_now = _f(quote_meta.get("high"))
+        l_now = _f(quote_meta.get("low"))
+        v_now = _f(quote_meta.get("volume"))
+        a_now = _f(quote_meta.get("amount"))
+        if not (p_now and p_now > 0 and pc_now and pc_now > 0 and o_now and o_now > 0 and h_now and h_now > 0 and l_now and l_now > 0):
+            return None
+        if v_now is None or v_now <= 0:
+            return None
+        if rc_last is not None and rc_last > 0:
+            if abs(pc_now / rc_last - 1.0) > 0.12:
+                return None
+
+        hfq_mult = c_last / pc_now
+        if not (0.01 <= hfq_mult <= 1000.0):
+            return None
+        vol_today = v_now
+        if code.startswith(("688", "689")):
+            v_prev = float(df_hist["volume"].iloc[-1])
+            if v_prev > 0 and vol_today / v_prev > 20.0:
+                vol_today = vol_today / 100.0
+
+        today_row = pd.DataFrame([{
+            "date": today_str,
+            "open": o_now * hfq_mult,
+            "high": h_now * hfq_mult,
+            "low": l_now * hfq_mult,
+            "close": p_now * hfq_mult,
+            "volume": vol_today,
+            "amount": a_now if (a_now is not None and a_now > 0) else 0.0,
+        }])
+        df_full = pd.concat([df_hist, today_row], ignore_index=True)
+        return df_full, 1.0 / hfq_mult
+
+    def _compute_live(self) -> Dict[str, Any]:
+        with ThreadPoolExecutor(max_workers=3) as ex_pre:
+            fut_mkt = ex_pre.submit(detect_market_rebound_window, self.index_engine, self.resonance_engine, None)
+            fut_intra = ex_pre.submit(self.intraday_engine.build_intraday) if self.intraday_engine is not None else None
+            fut_bt = ex_pre.submit(compute_atlas_pit_backtest, self.panel_path)
+            market_ctx = fut_mkt.result()
+            intraday = None
+            if fut_intra is not None:
+                try:
+                    intraday = fut_intra.result()
+                except Exception as e:
+                    logger.warning(f"atlas intraday fetch failed: {e}")
+            bt = fut_bt.result()
 
         th = (intraday or {}).get("themes") or {}
         boards: List[Dict[str, Any]] = list(th.get("main_attack") or [])
@@ -1891,10 +2028,30 @@ class AtlasPickerEngine:
         shortlist.sort(key=lambda x: (x.get("board_rank", 6), -(x.get("amount_yi") or 0.0)))
         shortlist = shortlist[:MAX_DEEP_FETCH_STOCKS]
 
+        today_str = now_cn().strftime("%Y-%m-%d")
+        bundle_meta = _load_panel_matrix_cached(self.panel_path)
+        quote_meta_map = self._fetch_quote_meta_batch([info["code"] for info in shortlist]) if shortlist else {}
+
         kline_map: Dict[str, pd.DataFrame] = {}
-        if self.data_fetcher is not None and shortlist:
-            with ThreadPoolExecutor(max_workers=6) as ex:
-                futs = {info["code"]: ex.submit(self.data_fetcher.get_kline, info["code"], "daily", 80) for info in shortlist}
+        disp_ratio_map: Dict[str, float] = {}
+        net_fallback_codes: List[str] = []
+        for info in shortlist:
+            c = info["code"]
+            qm = quote_meta_map.get(c)
+            if qm:
+                if qm.get("float_yi") is not None and info.get("float_yi") is None:
+                    info["float_yi"] = qm["float_yi"]
+                if qm.get("amount_yi") is not None:
+                    info["amount_yi"] = qm["amount_yi"]
+            synth = self._build_live_kline_from_panel(bundle_meta, c, qm, today_str)
+            if synth is not None:
+                kline_map[c], disp_ratio_map[c] = synth
+            else:
+                net_fallback_codes.append(c)
+
+        if self.data_fetcher is not None and net_fallback_codes:
+            with ThreadPoolExecutor(max_workers=4) as ex:
+                futs = {c: ex.submit(self.data_fetcher.get_kline, c, "daily", 80) for c in net_fallback_codes}
                 for code, fut in futs.items():
                     try:
                         kline_map[code] = fut.result()
@@ -1913,12 +2070,14 @@ class AtlasPickerEngine:
         idx_turn = idx_timing.get("turn_time")
 
         timing_map: Dict[str, Dict[str, Any]] = {}
-        with ThreadPoolExecutor(max_workers=6) as ex:
-            f_min = {info["code"]: ex.submit(self._fetch_minute, _full_symbol(info["code"])) for info in shortlist[:25]}
+        with ThreadPoolExecutor(max_workers=5) as ex:
+            fut_wl = ex.submit(self._build_divergence_watchlist, "live", market_ctx)
+            f_min = {info["code"]: ex.submit(self._fetch_minute, _full_symbol(info["code"])) for info in shortlist[:15]}
             for code, fut in f_min.items():
                 rows, pc = fut.result()
                 if rows:
                     timing_map[code] = detect_stock_launch_time(rows, pc, idx_turn)
+            wl_items, wl_broken = fut_wl.result()
 
         candidates: List[Dict[str, Any]] = []
         for info in shortlist:
@@ -1927,6 +2086,9 @@ class AtlasPickerEngine:
                 continue
             cand = score_atlas_candidate(info, df, market_ctx, timing=timing_map.get(info["code"]))
             if cand is not None:
+                ratio = disp_ratio_map.get(info["code"])
+                if ratio is not None:
+                    self._scale_candidate_prices(cand, ratio)
                 candidates.append(cand)
 
         _apply_sector_resonance_bonus(candidates)
@@ -1942,16 +2104,13 @@ class AtlasPickerEngine:
             }
             for b in boards
         ]
-        bt = compute_atlas_pit_backtest(self.panel_path)
-        wl_items, wl_broken = self._build_divergence_watchlist(mode="live", market_ctx=market_ctx)
-        bundle_meta = _load_panel_matrix_cached(self.panel_path) or {}
         now_dt = now_cn()
         return {
             "mode": "live",
             "target_date": now_dt.strftime("%Y-%m-%d"),
             "updated_at": now_dt.strftime("%Y-%m-%d %H:%M:%S"),
-            "panel_asof_date": bundle_meta.get("panel_asof_date"),
-            "panel_source": bundle_meta.get("panel_source"),
+            "panel_asof_date": (bundle_meta or {}).get("panel_asof_date"),
+            "panel_source": (bundle_meta or {}).get("panel_source"),
             "index_turn_time": idx_turn,
             "market_context": market_ctx,
             "sectors": sectors_out,
@@ -2395,6 +2554,75 @@ class AtlasPickerEngine:
         except Exception as e:
             logger.debug("save atlas history snapshot failed (%s): %s", cutoff, e)
 
+    def _load_live_snapshot(self) -> None:
+        """冷启动毫秒级恢复最近一次实时图谱快照，配合 SWR 实现重启秒开"""
+        path = self.live_snapshot_path
+        if not path or not os.path.exists(path):
+            return
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                snap = json.load(fh)
+            if not isinstance(snap, dict):
+                return
+            if snap.get("_schema") != HISTORY_SNAPSHOT_SCHEMA:
+                return
+            saved_at = float(snap.get("_saved_at") or 0.0)
+            if saved_at <= 0 or (time.time() - saved_at) > LIVE_SNAPSHOT_MAX_AGE_SEC:
+                return
+            if not isinstance(snap.get("market_context"), dict):
+                return
+            clean = {k: v for k, v in snap.items() if k not in ("_schema", "_saved_at")}
+            clean["backtest"] = compute_atlas_pit_backtest(self.panel_path)
+            with self._lock:
+                self._live_cache = (saved_at, clean)
+        except Exception as e:
+            logger.debug("load atlas live snapshot failed: %s", e)
+
+    def _save_live_snapshot(self, base: Dict[str, Any]) -> None:
+        """将有效实时图谱原子落盘，供下次重启秒开使用"""
+        path = self.live_snapshot_path
+        if not path or not isinstance(base, dict) or base.get("mode") != "live":
+            return
+        if not (base.get("pool") or base.get("watchlist_pool")):
+            return
+        try:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            to_save = {k: v for k, v in base.items() if k != "backtest"}
+            to_save["_schema"] = HISTORY_SNAPSHOT_SCHEMA
+            to_save["_saved_at"] = time.time()
+            tmp = f"{path}.tmp"
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump(to_save, fh, ensure_ascii=False)
+            os.replace(tmp, path)
+        except Exception as e:
+            logger.debug("save atlas live snapshot failed: %s", e)
+
+    def _trigger_background_live_refresh(self) -> None:
+        """单飞(Single-Flight)后台异步刷新实时图谱，绝不阻塞当前 HTTP 请求"""
+        with self._lock:
+            if self._building:
+                return
+            self._building = True
+            ev = threading.Event()
+            self._build_event = ev
+
+        def _worker() -> None:
+            try:
+                base = self._compute_live()
+                with self._lock:
+                    self._live_cache = (time.time(), base)
+                self._save_live_snapshot(base)
+            except Exception as e:
+                logger.warning("atlas background refresh failed: %s", e)
+            finally:
+                with self._lock:
+                    self._building = False
+                    if self._build_event is ev:
+                        self._build_event = None
+                ev.set()
+
+        threading.Thread(target=_worker, daemon=True, name="atlas-swr-refresh").start()
+
     def build(
         self,
         force: bool = False,
@@ -2404,6 +2632,7 @@ class AtlasPickerEngine:
         pattern: str = "ALL",
     ) -> Dict[str, Any]:
         cutoff = str(target_date).strip()[:10] if target_date else None
+        is_stale_refreshing = False
         if cutoff:
             base = None if force else self._history_cache.get(cutoff)
             if base is None and not force:
@@ -2421,20 +2650,44 @@ class AtlasPickerEngine:
             cached = self._live_cache
             if cached and not force and (time.time() - cached[0]) < ttl:
                 base = cached[1]
+            elif cached and not force:
+                # SWR: 先毫秒级返回磁盘/内存旧快照，同时后台单飞静默刷新
+                base = cached[1]
+                is_stale_refreshing = True
+                self._trigger_background_live_refresh()
             else:
+                wait_ev: Optional[threading.Event] = None
+                my_ev: Optional[threading.Event] = None
                 with self._lock:
-                    if self._building and cached:
-                        base = cached[1]
+                    if self._building and self._build_event is not None:
+                        wait_ev = self._build_event
                     else:
                         self._building = True
-                        base = None
-                if base is None:
+                        my_ev = threading.Event()
+                        self._build_event = my_ev
+                if wait_ev is not None:
+                    wait_ev.wait(timeout=90.0)
+                    cached_after = self._live_cache
+                    if cached_after:
+                        base = cached_after[1]
+                    else:
+                        base = self._compute_live()
+                        with self._lock:
+                            self._live_cache = (time.time(), base)
+                        self._save_live_snapshot(base)
+                else:
                     try:
                         base = self._compute_live()
-                        self._live_cache = (time.time(), base)
+                        with self._lock:
+                            self._live_cache = (time.time(), base)
+                        self._save_live_snapshot(base)
                     finally:
                         with self._lock:
                             self._building = False
+                            if self._build_event is my_ev:
+                                self._build_event = None
+                        if my_ev is not None:
+                            my_ev.set()
 
         pool = base.get("pool") or []
         pat_u = str(pattern or "ALL").upper()
@@ -2480,6 +2733,7 @@ class AtlasPickerEngine:
             "mode": base.get("mode", "live"),
             "target_date": base.get("target_date"),
             "updated_at": base.get("updated_at"),
+            "is_stale_refreshing": bool(is_stale_refreshing),
             "panel_asof_date": base.get("panel_asof_date"),
             "panel_source": base.get("panel_source"),
             "index_turn_time": base.get("index_turn_time"),
