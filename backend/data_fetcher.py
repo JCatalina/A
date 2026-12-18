@@ -326,8 +326,9 @@ class DataFetcher:
                     real_turnover = round(vol / float_shares * 100, 4) if float_shares > 0 and vol > 0 else 0.0
                     turnover_provenance = {"status": "estimated", "basis": "current_float_shares"}
 
-                # 涨跌停检测 (主板10%, 创业板/科创板20%, 北交所30%)
-                limit_pct = self._limit_pct_for_code(code, self.get_stock_name(code, fallback=""))
+                # 涨跌停检测 (主板10%, 创业板/科创板20%, 北交所30%, ST/*ST 5%)
+                live_name = (parts[1].strip() if len(parts) > 1 and parts[1] else "") or self.get_stock_name(code, fallback="")
+                limit_pct = self._limit_pct_for_code(code, live_name)
                 change_pct_val = float(parts[32]) if parts[32] else 0.0
                 is_limit_up = change_pct_val >= (limit_pct - 0.5) and price >= prev_close * (1 + limit_pct / 100 - 0.001)
                 is_limit_down = change_pct_val <= -(limit_pct - 0.5) and price <= prev_close * (1 - limit_pct / 100 + 0.001)

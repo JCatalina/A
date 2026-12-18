@@ -29,6 +29,28 @@ class TestAuditFixesRegressions(unittest.TestCase):
         self.assertTrue(is_limit_up_pct(4.85, "600001", "*ST测试"))
         self.assertTrue(is_limit_down_pct(-4.85, "600001", "*ST测试"))
 
+        # 验证实时行情快照优先使用腾讯返回体 parts[1] 识别 ST/*ST 5% 涨停（即使不在 STOCK_META_MAP 中）
+        from data_fetcher import DataFetcher
+        parts = ["0"] * 45
+        parts[1] = "*ST样例"
+        parts[3] = "10.50"   # price (+5.0%)
+        parts[4] = "10.00"   # prev_close
+        parts[5] = "10.10"   # open
+        parts[6] = "1000"    # vol (hands)
+        parts[30] = "20261218150000"
+        parts[32] = "5.00"   # change_pct
+        parts[33] = "10.50"  # high
+        parts[34] = "10.05"  # low
+        parts[37] = "105"    # amount (wan)
+        parts[38] = "1.20"   # turnover
+        fake_resp = MagicMock(text="~".join(parts))
+        fetcher = DataFetcher()
+        with patch.object(fetcher, "_http_get", return_value=fake_resp):
+            quote = fetcher.get_realtime_quote("600999")
+        self.assertIsNotNone(quote)
+        self.assertTrue(quote["is_limit_up"])
+        self.assertFalse(quote["is_limit_down"])
+
     def test_atlas_scale_candidate_prices_scales_mini_kline_ohlc(self):
         from atlas_picker_engine import AtlasPickerEngine
 
@@ -265,6 +287,7 @@ class TestAuditFixesRegressions(unittest.TestCase):
             state, _ = cb.state_snapshot(bucket)
             self.assertEqual(state, "closed")
         finally:
+            cb.reset()
             tracker.reset()
 
     def test_auth_non_ascii_cookie_jti_revocation_and_xff_rightmost(self):
@@ -341,15 +364,19 @@ class TestAuditFixesRegressions(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 asyncio.run(_run_lifespan())
 
-        with TestClient(app_mod.app) as client:
-            r = client.get("/api/health")
-            self.assertEqual(r.status_code, 200)
-            body = r.json()
-            self.assertIn(body["status"], ("ok", "degraded"))
-            self.assertNotIn("version", body)
-            self.assertNotIn("http_health", body)
-            # 未登录访问 /api/health/detail 返回 401
-            self.assertEqual(client.get("/api/health/detail").status_code, 401)
+        with (
+            patch.object(app_mod, "start_prewarm_threads"),
+            patch.object(app_mod, "RefreshScheduler", return_value=MagicMock()),
+        ):
+            with TestClient(app_mod.app) as client:
+                r = client.get("/api/health")
+                self.assertEqual(r.status_code, 200)
+                body = r.json()
+                self.assertIn(body["status"], ("ok", "degraded"))
+                self.assertNotIn("version", body)
+                self.assertNotIn("http_health", body)
+                # 未登录访问 /api/health/detail 返回 401
+                self.assertEqual(client.get("/api/health/detail").status_code, 401)
 
         # 直接以 ASGI Request 模拟客户端发送原始非 ASCII Cookie，中间件必须返回 401 而非 500
         from fastapi import Request
