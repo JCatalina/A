@@ -13,7 +13,7 @@ import {
     renderIntradayTEnvHtml,
     renderIntradayTSignalsHtml,
 } from "../../core/intraday_t_chart.js";
-import { store, on, navigateToMacroSubView, returnToOriginWorkspace } from "../../core/store.js";
+import { store, on, navigateTo, navigateToMacroSubView, returnToOriginWorkspace } from "../../core/store.js";
 import { registerWorkspace } from "../../core/poller.js";
 import { toggleWatchlistStock, isInWatchlist, onWatchlistChange } from "../../core/watchlist.js";
 import { stockTemplate } from "./template.js";
@@ -680,6 +680,7 @@ export async function loadScreenerResults(strategy = store.currentScreenerStrate
                 "BREAKOUT_PRESSURE": "放量突破",
                 "MAIN_WAVE_TREND": "主升浪",
                 "OVERSOLD_DIVERGENCE": "超跌背离",
+                "VOLUME_SURGE": "放量激增",
             };
 
             listEl.innerHTML = json.data.map(item => {
@@ -871,6 +872,11 @@ function bindStockEvents() {
             navigateToMacroSubView("resonance");
             if (typeof window !== "undefined") window.scrollTo({ top: 0, behavior: "smooth" });
         }
+    });
+
+    document.getElementById("screenerGotoVsBtn")?.addEventListener("click", () => {
+        navigateTo("volume_surge");
+        if (typeof window !== "undefined") window.scrollTo({ top: 0, behavior: "smooth" });
     });
 
     on("scan:state", () => {

@@ -10,6 +10,7 @@ export const REPLAY_SUPPORTED_TABS = new Set([
     "focus",
     "stock",
     "atlas",
+    "volume_surge",
 ]);
 
 export const store = {
@@ -42,6 +43,7 @@ export const store = {
     bottomSignalData: null,
     intradayData: null,
     atlasData: null,
+    volumeSurgeData: null,
     lastNonStockOrigin: null,   // { tabKey, label, macroSubView, scrollY }
     pendingScrollRestore: null, // { tabKey, scrollY }
 };
@@ -61,6 +63,7 @@ export function getWorkspaceLabel(tabKey, macroSubView = "single") {
         review: "A股复盘",
         focus: "明日重点",
         atlas: "图谱选股",
+        volume_surge: "放量选股",
         guide: "专业解说",
         stock: "个股量化看板",
     };

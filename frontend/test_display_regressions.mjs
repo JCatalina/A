@@ -155,6 +155,7 @@ const reportReviewMod = await import("./pages/report/review_view.js");
 const reportFocusMod = await import("./pages/report/focus_view.js");
 const journalMod = await import("./pages/report/journal_view.js");
 const atlasMod = await import("./pages/atlas/index.js");
+const volumeSurgeMod = await import("./pages/volume_surge/index.js");
 const guideMod = await import("./pages/guide/index.js");
 
 const { stockTemplate } = await import("./pages/stock/template.js");
@@ -166,6 +167,7 @@ const { intradayTemplate } = await import("./pages/intraday/template.js");
 const { reviewTemplate } = await import("./pages/report/review_template.js");
 const { focusTemplate } = await import("./pages/report/focus_template.js");
 const { atlasTemplate } = await import("./pages/atlas/template.js");
+const { volumeSurgeTemplate } = await import("./pages/volume_surge/template.js");
 const { guideTemplate } = await import("./pages/guide/template.js");
 
 async function main() {
@@ -191,9 +193,10 @@ async function main() {
     assert.ok(allCss.includes("@media (max-width: 768px)"));
 
     const shellHtml = fs.readFileSync(path.join(__dirname, "index.html"), "utf8");
-    assert.ok(shellHtml.includes('/static/styles/main.css?v=4.9.1'));
-    assert.ok(shellHtml.includes('type="module" src="/static/main.js?v=4.9.1"'));
+    assert.ok(shellHtml.includes('/static/styles/main.css?v=4.10.0'));
+    assert.ok(shellHtml.includes('type="module" src="/static/main.js?v=4.10.0"'));
     assert.ok(shellHtml.includes('id="tabAtlasView"'));
+    assert.ok(shellHtml.includes('id="tabVolumeSurgeView"'));
     assert.ok(shellHtml.includes('id="globalDateBar"'));
     assert.ok(shellHtml.includes('id="globalDateBtn"'));
     assert.ok(shellHtml.includes('id="globalPrevDayBtn"'));
@@ -207,7 +210,7 @@ async function main() {
 
     const allMarkup = [
         shellHtml, stockTemplate, macroTemplate, usMacroTemplate, mrdiTemplate,
-        newsTemplate, intradayTemplate, reviewTemplate, focusTemplate, atlasTemplate, guideTemplate,
+        newsTemplate, intradayTemplate, reviewTemplate, focusTemplate, atlasTemplate, volumeSurgeTemplate, guideTemplate,
     ].join("\n");
     assert.ok(allMarkup.includes('id="intradayReplayBanner"'));
 
@@ -231,6 +234,9 @@ async function main() {
     assert.deepEqual(mainMod.parseHashRoute("#/intraday"), { tab: "intraday", opts: {} });
     assert.deepEqual(mainMod.parseHashRoute("#/guide"), { tab: "guide", opts: {} });
     assert.deepEqual(mainMod.parseHashRoute("#/atlas"), { tab: "atlas", opts: {} });
+    assert.deepEqual(mainMod.parseHashRoute("#/volume-surge"), { tab: "volume_surge", opts: {} });
+    assert.deepEqual(mainMod.parseHashRoute("#/volume-surge?date=2026-11-27"), { tab: "volume_surge", opts: { date: "2026-11-27" } });
+    assert.equal(mainMod.buildHashRoute("volume_surge", { date: "2026-11-27" }), "#/volume-surge?date=2026-11-27");
     assert.deepEqual(mainMod.parseHashRoute("#/atlas?date=2026-11-27"), { tab: "atlas", opts: { date: "2026-11-27" } });
     assert.deepEqual(mainMod.parseHashRoute("#/review?date=2026-11-27"), { tab: "review", opts: { date: "2026-11-27" } });
     assert.deepEqual(mainMod.parseHashRoute("#/stock/600519?date=2026-11-27"), { tab: "stock", opts: { code: "600519", date: "2026-11-27" } });
@@ -1271,6 +1277,52 @@ async function main() {
     assert.match(element("intradayCoreInflowTable").innerHTML, /白酒/);
     assert.match(element("intradayCoreOutflowTable").innerHTML, /通信设备/);
     assert.doesNotMatch(element("intradayCoreFlowHero").innerHTML + element("intradayCoreOutflowTable").innerHTML, /undefined|NaN|高胜率|多头期望/);
+
+    // v4.10.0: 异常放量突击选股工作区 & 雷达池 VOLUME_SURGE 双入口断言
+    assert.ok(stockTemplate.includes('data-strategy="VOLUME_SURGE"'), "缺少个股雷达池 VOLUME_SURGE 策略按钮");
+    assert.ok(stockTemplate.includes('id="screenerGotoVsBtn"'), "缺少雷达池自由调参跳转按钮");
+    const miniSvg = volumeSurgeMod.buildMiniVolSvg([
+        { date: "2026-12-03", ratio: 0.9, is_up: false, in_recent: false },
+        { date: "2026-12-04", ratio: 2.8, is_up: true, in_recent: true },
+    ]);
+    assert.match(miniSvg, /<svg/);
+    assert.match(miniSvg, /<rect/);
+    volumeSurgeMod.renderVolumeSurgeData({
+        available: true,
+        asof_date: "2026-12-07",
+        is_replay: false,
+        is_projected: true,
+        intraday_progress: 0.58,
+        elapsed_minutes: 120,
+        early_warning: false,
+        universe_size: 800,
+        params: { multiplier: 2.0, recent_days: 3, baseline_label: "前5日均量", mode_label: "🔥 有效放量进攻" },
+        stage_counts: { ALL: 1, early: 1, mid: 0, late: 0 },
+        items: [{
+            code: "600519", name: "贵州茅台", industry: "白酒", date: "2026-12-07",
+            price: 1500.0, change_pct: 3.6, amount_yi: 42.5, turnover: 1.8,
+            surge_ratio: 2.65, median_ratio: 2.7,
+            stage: "early", stage_label: "🌱 起涨点", stage_tone: "early",
+            stage_reason: "连续2天放量 · 启动累涨 +4.1%", behavior_tag: "🔥 底部倍量点火",
+            pos_60_pct: 32.0, close_pos_pct: 88.0, defense_price: 1445.0, score: 84.5,
+            vol_bars_10d: [{ date: "2026-12-07", ratio: 2.65, is_up: true, in_recent: true }],
+        }],
+    });
+    assert.equal(element("vsKpiEarly").textContent, "1");
+    assert.match(element("vsResultBody").innerHTML, /贵州茅台/);
+    assert.match(element("vsResultBody").innerHTML, /起涨点/);
+    assert.doesNotMatch(element("vsResultBody").innerHTML, /undefined|NaN|高胜率|多头期望/);
+    volumeSurgeMod.renderVolumeSurgeBacktest({
+        status: "sufficient_data",
+        window: "2026-06-01 ~ 2026-12-01",
+        cost_pct: 0.25,
+        overall: { status: "sufficient_data", sample_count: 50, t1_median_pct: 0.5, t1_pos_rate_pct: 54, t3_median_pct: 1.1, t3_pos_rate_pct: 56, t5_median_pct: 1.6, t5_mean_pct: 1.8, t5_pos_rate_pct: 58, t10_median_pct: 2.4, t10_pos_rate_pct: 60, t5_max_dd_median_pct: -3.1 },
+        by_stage: { early: { status: "sufficient_data", sample_count: 20, t1_median_pct: 0.8, t1_pos_rate_pct: 60, t3_median_pct: 1.6, t3_pos_rate_pct: 62, t5_median_pct: 2.1, t5_mean_pct: 2.3, t5_pos_rate_pct: 64, t10_median_pct: 3.1, t10_pos_rate_pct: 65, t5_max_dd_median_pct: -2.6 } },
+        by_position: { low_pos: { status: "insufficient_data", sample_count: 5 }, high_pos: { status: "insufficient_data", sample_count: 4 } },
+        caveats: ["含幸存者偏差"],
+    });
+    assert.match(element("vsBtContent").innerHTML, /起涨点阶段/);
+    assert.doesNotMatch(element("vsBtContent").innerHTML, /undefined|NaN|高胜率|多头期望/);
 
     console.log("PASS: ESM architecture, hash router, active-tab poller, modular CSS, score/ICE/factor/screener/news/intraday/journal/guide/resonance/rebound-picks/volume-pulse/atlas display regressions");
     process.exit(0);

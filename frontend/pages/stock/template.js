@@ -218,9 +218,12 @@ export const stockTemplate = `
 
                 <!-- 3. 规则筛选选股雷达池 (Screener Radar) -->
                 <div class="glass-card screener-card">
-                    <div class="card-header">
-                        <span class="header-badge gold">SCREENER</span>
-                        <h2>规则筛选选股雷达池</h2>
+                    <div class="card-header screener-card-head">
+                        <div class="screener-head-left">
+                            <span class="header-badge gold">SCREENER</span>
+                            <h2>规则筛选选股雷达池</h2>
+                        </div>
+                        <button type="button" class="sc-vs-goto-btn" id="screenerGotoVsBtn" title="前往放量选股工作区自由调节倍数、观察周期与阶段">自由调参 →</button>
                     </div>
 
                     <!-- 全局环境联动提示条 (v3.8.0: 同步大周期 + 小周期共振 + 情绪闸门) -->
@@ -233,6 +236,7 @@ export const stockTemplate = `
                         <button class="sc-tab" data-strategy="BREAKOUT_PRESSURE">放量突破</button>
                         <button class="sc-tab" data-strategy="MAIN_WAVE_TREND">中线主升浪</button>
                         <button class="sc-tab" data-strategy="OVERSOLD_DIVERGENCE">超跌背离</button>
+                        <button class="sc-tab" data-strategy="VOLUME_SURGE">💥 放量激增</button>
                     </div>
 
                     <!-- 选股列表 -->

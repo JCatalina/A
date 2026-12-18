@@ -43,6 +43,7 @@ prediction_journal = services.prediction_journal
 resonance_engine = services.resonance_engine
 rebound_picks_engine = services.rebound_picks_engine
 volume_pulse_engine = services.volume_pulse_engine
+volume_surge_engine = services.volume_surge_engine
 bottom_signal_engine = services.bottom_signal_engine
 
 
@@ -81,7 +82,7 @@ async def lifespan(_app: FastAPI):
 
 app = FastAPI(
     title="A股规则筛选技术指标与多维支撑压力位量化分析系统",
-    version="4.9.1",
+    version="4.10.0",
     lifespan=lifespan,
 )
 

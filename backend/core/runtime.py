@@ -27,6 +27,7 @@ from signal_journal import SignalJournal
 from smart_money_engine import SmartMoneyEngine
 from us_index_engine import USIndexEngine
 from volume_pulse_engine import VolumePulseEngine
+from volume_surge_engine import VolumeSurgeEngine
 from watchlist_engine import WatchlistEngine
 
 logger = logging.getLogger("A-Stock-Quant-Server")
@@ -57,6 +58,7 @@ class ServiceContainer:
             data_fetcher=self.data_fetcher,
         )
         self.volume_pulse_engine = VolumePulseEngine()
+        self.volume_surge_engine = VolumeSurgeEngine(data_fetcher=self.data_fetcher)
         self.global_style_engine = GlobalStyleEngine()
         self.atlas_picker_engine = AtlasPickerEngine(
             index_engine=self.index_engine,

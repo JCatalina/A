@@ -12,7 +12,7 @@ from core.runtime import EVAL_DIR, services
 
 router = APIRouter(tags=["stock"])
 
-StrategyName = Literal["ALL", "SUPPORT_PULLBACK", "BREAKOUT_PRESSURE", "MAIN_WAVE_TREND", "OVERSOLD_DIVERGENCE"]
+StrategyName = Literal["ALL", "SUPPORT_PULLBACK", "BREAKOUT_PRESSURE", "MAIN_WAVE_TREND", "OVERSOLD_DIVERGENCE", "VOLUME_SURGE"]
 
 
 @router.get("/api/stock/list")
@@ -108,7 +108,7 @@ def sync_eastmoney_history():
 @router.post("/api/screener/run")
 def trigger_screener(
     background_tasks: BackgroundTasks,
-    strategy: StrategyName = Query("ALL", description="策略类别: ALL, SUPPORT_PULLBACK, BREAKOUT_PRESSURE, MAIN_WAVE_TREND, OVERSOLD_DIVERGENCE"),
+    strategy: StrategyName = Query("ALL", description="策略类别: ALL, SUPPORT_PULLBACK, BREAKOUT_PRESSURE, MAIN_WAVE_TREND, OVERSOLD_DIVERGENCE, VOLUME_SURGE"),
     limit: int = Query(120, ge=1, le=500, description="扫描股票数量 (1~500)"),
 ):
     """启动后台全市场/活跃池批量扫描选股"""
@@ -150,6 +150,58 @@ def get_screener_results(strategy: StrategyName = Query("ALL")):
         "total": len(res),
         "data": res,
     }
+
+
+@router.get("/api/screener/volume-surge")
+def get_volume_surge_picks(
+    multiplier: float = Query(2.0, ge=1.1, le=20.0, description="放量倍数下限 (如 2.0 代表 ≥2倍)"),
+    recent_days: int = Query(1, ge=1, le=10, description="观察窗口天数: 1=今日单日, 2/3/5/10=近M日均量"),
+    baseline: Literal["prev_1d", "ma5", "ma10", "ma20", "ma60", "max20"] = Query("ma5", description="历史对比基准(严格不含观察窗口)"),
+    mode: Literal["bullish_surge", "low_accum", "breakout_surge", "all_anomaly"] = Query("bullish_surge", description="量价形态模式"),
+    stage: Literal["ALL", "early", "mid", "late", "divergence"] = Query("ALL", description="阶段过滤: ALL/early/mid/late/divergence"),
+    min_amount_yi: float = Query(3.0, ge=0.0, le=200.0, description="最低成交额(亿元)"),
+    use_projected: bool = Query(True, description="盘中是否按A股去U型交易进度折算全日量"),
+    exclude_limit_up: bool = Query(True, description="是否排除已涨停封死标的"),
+    sort_by: Literal["surge_ratio", "score", "amount_yi", "change_pct", "streak_days"] = Query("surge_ratio", description="排序字段"),
+    limit: int = Query(80, ge=10, le=200, description="最多返回条数"),
+    date: Optional[str] = Query(None, description="可选历史交易日 YYYY-MM-DD（点时间截断回放）"),
+):
+    """异常放量突击选股与起涨点/中期/后期量价阶段判定"""
+    data = services.volume_surge_engine.scan(
+        multiplier=multiplier,
+        recent_days=recent_days,
+        baseline=baseline,
+        mode=mode,
+        stage=stage,
+        min_amount_yi=min_amount_yi,
+        use_projected=use_projected,
+        exclude_limit_up=exclude_limit_up,
+        target_date=date,
+        sort_by=sort_by,
+        limit=limit,
+    )
+    return {"status": "success", "data": data}
+
+
+@router.get("/api/screener/volume-surge/backtest")
+def get_volume_surge_backtest(
+    multiplier: float = Query(2.0, ge=1.1, le=20.0),
+    recent_days: int = Query(1, ge=1, le=10),
+    baseline: Literal["prev_1d", "ma5", "ma10", "ma20", "ma60", "max20"] = Query("ma5"),
+    mode: Literal["bullish_surge", "low_accum", "breakout_surge", "all_anomaly"] = Query("bullish_surge"),
+    min_amount_yi: float = Query(3.0, ge=0.0, le=200.0),
+    exclude_limit_up: bool = Query(True),
+):
+    """异常放量突击策略 · 参数化 Point-in-Time 历史统计体检（含起涨点/中期/后期对比）"""
+    data = services.volume_surge_engine.run_backtest(
+        multiplier=multiplier,
+        recent_days=recent_days,
+        baseline=baseline,
+        mode=mode,
+        min_amount_yi=min_amount_yi,
+        exclude_limit_up=exclude_limit_up,
+    )
+    return {"status": "success", "data": data}
 
 
 @router.get("/api/factor/latest")

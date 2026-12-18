@@ -180,6 +180,8 @@ class ScannerEngine:
             daily_snapshot = {
                 "open": round(float(d_last["open"]), 2),
                 "close": round(float(d_last["close"]), 2),
+                "high": round(float(d_last["high"]), 2),
+                "low": round(float(d_last["low"]), 2),
                 "prev_close": round(float(d_prev["close"]), 2),
                 "kdj_j": round(float(d_last["kdj_j"]), 1) if pd.notna(d_last.get("kdj_j")) else 50.0,
                 "boll_lower": round(float(d_last["boll_lower"]), 2) if pd.notna(d_last.get("boll_lower")) else None,
@@ -290,6 +292,23 @@ class ScannerEngine:
         has_bullish_div = divs.get("bullish_divergence", False)
         if (near_boll_lower or has_bullish_div) and kdj_j < 15 and vol_ratio <= 1.2:
             matched.append("OVERSOLD_DIVERGENCE")
+
+        # 策略5: 异常放量激增 (v4.10.0)
+        # 放量≥2.0×前5日均量(vol_ratio口径已排除当日), 当日上涨收阳且收盘实体位置>=45%(过滤长上影墓碑线与放量巨阴)
+        snap_high = snap.get("high")
+        snap_low = snap.get("low")
+        close_pos_ok = True
+        if snap_high is not None and snap_low is not None and snap_high > snap_low and snap_close is not None:
+            close_pos_ok = ((snap_close - snap_low) / (snap_high - snap_low)) >= 0.45
+        if (
+            vol_ratio >= 2.0
+            and res.get("change_pct", 0) > 0
+            and snap_open is not None
+            and snap_close is not None
+            and snap_close >= snap_open
+            and close_pos_ok
+        ):
+            matched.append("VOLUME_SURGE")
 
         return matched
 
