@@ -1,6 +1,7 @@
 import json
 import logging
 import os
+import re
 import threading
 import time
 import requests
@@ -8,8 +9,8 @@ import pandas as pd
 from typing import Dict, List, Optional, Any
 from datetime import datetime
 from core.cn_calendar import now_cn
-
-from core.http_client import throttled_request
+from core.http_client import ThreadLocalHttpClient, throttled_request
+from core.market_rules import get_limit_pct, normalize_a_share_code
 
 logger = logging.getLogger(__name__)
 
@@ -77,13 +78,15 @@ class DataFetcher:
     INDICES_SNAPSHOT_TTL = 15       # 大盘指数条快照缓存 15s (前端 30s 轮询, 秒回且不打爆数据源)
 
     def __init__(self):
-        self.session = requests.Session()
-        self.session.trust_env = False
-        self.session.headers.update({
+        default_headers = {
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
             "Referer": "https://finance.sina.com.cn"
-        })
-        self._http_lock = threading.RLock()
+        }
+        self._http = ThreadLocalHttpClient(
+            pool_size=12,
+            default_timeout=6.0,
+            default_headers=default_headers,
+        )
         self._cache_lock = threading.RLock()
         self._stock_list_cache = None
         self._stock_list_cache_time = 0
@@ -91,20 +94,28 @@ class DataFetcher:
         self._indices_cache: Optional[List[Dict[str, Any]]] = None
         self._indices_cache_time = 0.0
 
+    @property
+    def session(self) -> requests.Session:
+        """向后兼容旧调用方与单测对 fetcher.session 的访问。"""
+        return self._http.get_session()
+
     def _http_get(self, url: str, timeout: int = 6):
-        """线程安全的限流 HTTP GET"""
-        with throttled_request(url):
-            with self._http_lock:
-                return self.session.get(url, timeout=timeout)
+        """线程局部连接池 + 限流熔断 HTTP GET（不加全局串行锁，并上报 429/5xx 至熔断器）"""
+        sess = self._http.get_session()
+        with throttled_request(url) as probe:
+            resp = sess.get(url, timeout=timeout)
+            sc = getattr(resp, "status_code", None)
+            if isinstance(sc, int):
+                if sc == 429 or sc >= 500:
+                    probe.mark_error(f"HTTP {sc}")
+                    resp.raise_for_status()
+                elif sc >= 400:
+                    probe.mark_client_error(f"HTTP {sc}")
+            return resp
 
     @staticmethod
-    def _limit_pct_for_code(code: str) -> float:
-        code = str(code).strip()
-        if code.startswith(('8', '4', '92')):
-            return 30.0
-        if code.startswith(('300', '301', '688', '689')):
-            return 20.0
-        return 10.0
+    def _limit_pct_for_code(code: str, name: str = "") -> float:
+        return get_limit_pct(code, name)
 
     # ------------------------------------------------------------
     # 基础元数据
@@ -126,13 +137,15 @@ class DataFetcher:
         return "主板"
 
     def _get_symbol_prefix(self, code: str) -> str:
-        """获取证券代码格式 (sh/sz/bj)。北交所(92/4/8开头)需先于沪市9xx B股判断"""
-        code = str(code).strip()
-        if code.startswith(('92', '4', '8')):
-            return f"bj{code}"
-        if code.startswith(('60', '68', '90', '11', '51')):
-            return f"sh{code}"
-        return f"sz{code}"
+        """获取证券代码格式 (sh/sz/bj)。校验 6 位数字防参数注入，北交所(92/4/8开头)先于沪市9xx判断"""
+        norm = normalize_a_share_code(code)
+        if not re.fullmatch(r"\d{6}", norm):
+            raise ValueError(f"Invalid A-share stock code: {code!r}")
+        if norm.startswith(('92', '4', '8')):
+            return f"bj{norm}"
+        if norm.startswith(('60', '68', '90', '11', '51')):
+            return f"sh{norm}"
+        return f"sz{norm}"
 
     # ------------------------------------------------------------
     # 股票列表
@@ -161,7 +174,7 @@ class DataFetcher:
         stocks: List[Dict[str, Any]] = []
         try:
             for page in range(1, 4):
-                url = ("http://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php/"
+                url = ("https://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php/"
                        f"Market_Center.getHQNodeData?page={page}&num=80&sort=amount&asc=0&node=hs_a")
                 resp = self._http_get(url, timeout=6)
                 data = resp.json()
@@ -209,7 +222,7 @@ class DataFetcher:
             })
         try:
             symbols = [f"s_{self._get_symbol_prefix(s['code'])}" for s in stocks]
-            url = f"http://qt.gtimg.cn/q={','.join(symbols)}"
+            url = f"https://qt.gtimg.cn/q={','.join(symbols)}"
             resp = self._http_get(url, timeout=5)
             lines = resp.text.strip().split(";")
             price_map = {}
@@ -248,7 +261,7 @@ class DataFetcher:
                     return cached
 
         sym = self._get_symbol_prefix(code)
-        url = f"http://qt.gtimg.cn/q={sym}"
+        url = f"https://qt.gtimg.cn/q={sym}"
         try:
             resp = self._http_get(url, timeout=4)
             resp.encoding = "gbk"
@@ -275,7 +288,7 @@ class DataFetcher:
     def get_realtime_quote(self, code: str) -> Optional[Dict[str, Any]]:
         """获取个股当天最新实时行情快照（含官方换手率与涨跌停检测，全部单位已归一）"""
         sym = self._get_symbol_prefix(code)
-        url = f"http://qt.gtimg.cn/q={sym}"
+        url = f"https://qt.gtimg.cn/q={sym}"
         try:
             resp = self._http_get(url, timeout=4)
             resp.encoding = "gbk"
@@ -314,7 +327,7 @@ class DataFetcher:
                     turnover_provenance = {"status": "estimated", "basis": "current_float_shares"}
 
                 # 涨跌停检测 (主板10%, 创业板/科创板20%, 北交所30%)
-                limit_pct = self._limit_pct_for_code(code)
+                limit_pct = self._limit_pct_for_code(code, self.get_stock_name(code, fallback=""))
                 change_pct_val = float(parts[32]) if parts[32] else 0.0
                 is_limit_up = change_pct_val >= (limit_pct - 0.5) and price >= prev_close * (1 + limit_pct / 100 - 0.001)
                 is_limit_down = change_pct_val <= -(limit_pct - 0.5) and price <= prev_close * (1 - limit_pct / 100 + 0.001)
@@ -415,7 +428,7 @@ class DataFetcher:
     def _fetch_sina_records(self, sym: str, period: str, count: int) -> List[Dict[str, Any]]:
         """新浪K线 (不复权回退源)，行序: day,open,high,low,close,volume(股)"""
         scale = "240" if period == "daily" else "1200"
-        url = (f"http://money.finance.sina.com.cn/quotes_service/api/json_v2.php/"
+        url = (f"https://money.finance.sina.com.cn/quotes_service/api/json_v2.php/"
                f"CN_MarketData.getKLineData?symbol={sym}&scale={scale}&ma=no&datalen={count}")
         resp = self._http_get(url, timeout=6)
         if resp.status_code != 200:
@@ -441,7 +454,7 @@ class DataFetcher:
         """由原始行情记录构建标准K线DataFrame (成交量统一为股, 日线含涨跌停标记与估算换手率)"""
         rows = []
         prev_c = None
-        limit_pct = self._limit_pct_for_code(code)
+        limit_pct = self._limit_pct_for_code(code, self.get_stock_name(code, fallback=""))
         is_daily = (period == "daily")
         for r in records:
             o, c, h, l = r["o"], r["c"], r["h"], r["l"]
@@ -586,7 +599,7 @@ class DataFetcher:
             if self._indices_cache and (now - self._indices_cache_time) < self.INDICES_SNAPSHOT_TTL:
                 return self._indices_cache
 
-        url = "http://qt.gtimg.cn/q=s_sh000001,s_sz399001,s_sz399006,s_sh000688"
+        url = "https://qt.gtimg.cn/q=s_sh000001,s_sz399001,s_sz399006,s_sh000688"
         try:
             resp = self._http_get(url, timeout=5)
             lines = resp.text.strip().split(";")
@@ -621,7 +634,12 @@ class DataFetcher:
         except Exception as e:
             logger.warning(f"Fetch indices error: {e}")
 
-        # 兜底静态数据，显式标记 is_demo，前端不与真实行情混淆
+        # 断网或上游瞬断时优先降级复用最近一份真实缓存，避免直接覆写假指数
+        with self._cache_lock:
+            if self._indices_cache:
+                return [dict(item, stale=True) for item in self._indices_cache]
+
+        # 仅当从未成功获取过真实行情时才回退静态演示数据
         return [
             {"code": "000001", "name": "上证指数", "price": 3285.6, "change_pct": 0.58, "is_demo": True},
             {"code": "399001", "name": "深证成指", "price": 10588.3, "change_pct": 0.92, "is_demo": True},

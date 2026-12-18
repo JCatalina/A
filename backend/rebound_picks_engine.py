@@ -27,6 +27,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, time as dtime
 from core.cn_calendar import now_cn
+from core.market_rules import is_limit_up_pct
 from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
@@ -186,7 +187,8 @@ def sina_kline_to_minute_rows(kline_rows: Any) -> Tuple[List[str], Optional[floa
             interp_p = start_p + (close_p - start_p) * frac
             cum_vol += step_vol
             cum_amt += step_amt
-            out_rows.append(f"{hm_str} {interp_p:.3f} {int(cum_vol)} {cum_amt:.2f}")
+            # 新浪 volume 为股，折算为手(100股)以统一对齐腾讯分时量纲
+            out_rows.append(f"{hm_str} {interp_p:.3f} {int(round(cum_vol / 100.0))} {cum_amt:.2f}")
         last_close = close_p
     return out_rows, prev_close
 
@@ -265,7 +267,7 @@ def detect_stock_launch_time(
     识别个股 1 分钟级别「首次放量拉升启动时间」与「高点/封板时间」, 并对照指数共振时刻分级标注。
     """
     empty = {"launch_time": None, "peak_time": None, "delta_min": None, "sync_code": "none", "sync_label": "—"}
-    times, prices, _, cum_amts = _parse_minute_rows(minute_rows)
+    times, prices, cum_vols, cum_amts = _parse_minute_rows(minute_rows)
     if len(times) < 8:
         return empty
     pc = _f(prev_close) or float(prices[0])
@@ -276,10 +278,25 @@ def detect_stock_launch_time(
     bar_amt = np.empty(len(cum_amts), dtype=float)
     bar_amt[0] = max(0.0, cum_amts[0])
     bar_amt[1:] = np.maximum(0.0, np.diff(cum_amts))
-    # 分时成交额加权均价(VWAP), 与价格天然同量纲
-    cum_pa = np.cumsum(prices * bar_amt)
-    cum_a = np.cumsum(bar_amt)
-    vwap = np.where(cum_a > 0, cum_pa / np.where(cum_a > 0, cum_a, 1.0), prices)
+    bar_vol = np.empty(len(cum_vols), dtype=float)
+    bar_vol[0] = max(0.0, cum_vols[0])
+    bar_vol[1:] = np.maximum(0.0, np.diff(cum_vols))
+
+    # 真实分时成交量加权均价(VWAP = Σamt / Σshares); 若缺失股数或量纲不匹配则退化为 Σ(p*v)/Σv
+    med_p = float(np.median(prices[prices > 0])) if np.any(prices > 0) else pc
+    cum_v_mon = np.cumsum(bar_vol)
+    cum_a_mon = np.cumsum(bar_amt)
+    vwap_vol_px = np.where(cum_v_mon > 0, np.cumsum(prices * bar_vol) / np.where(cum_v_mon > 0, cum_v_mon, 1.0), prices)
+    vwap = vwap_vol_px
+    if np.any(cum_v_mon > 0) and np.any(cum_a_mon > 0) and med_p > 0:
+        v_last = float(cum_v_mon[-1])
+        a_last = float(cum_a_mon[-1])
+        cand_hands = a_last / (v_last * 100.0)
+        cand_shares = a_last / v_last
+        if 0.5 * med_p <= cand_hands <= 1.5 * med_p:
+            vwap = np.where(cum_v_mon > 0, cum_a_mon / np.where(cum_v_mon > 0, cum_v_mon * 100.0, 1.0), prices)
+        elif 0.5 * med_p <= cand_shares <= 1.5 * med_p:
+            vwap = np.where(cum_v_mon > 0, cum_a_mon / np.where(cum_v_mon > 0, cum_v_mon, 1.0), prices)
 
     peak_idx = int(np.argmax(prices))
     peak_time = times[peak_idx]
@@ -344,9 +361,10 @@ def detect_stock_launch_time(
 def _calc_panel_arrays(z) -> Dict[str, Any]:
     dates = [str(x) for x in z["dates"]]
     codes = [_norm_code(c) for c in z["codes"]]
+    C = np.asarray(z["close"], dtype=float)
+    O = np.asarray(z["open"], dtype=float) if "open" in z else C.copy()
     H = np.asarray(z["high"], dtype=float)
     L = np.asarray(z["low"], dtype=float)
-    C = np.asarray(z["close"], dtype=float)
     V = np.asarray(z["volume"], dtype=float)
     A = np.asarray(z["amount"], dtype=float)
     T, N = C.shape
@@ -367,7 +385,7 @@ def _calc_panel_arrays(z) -> Dict[str, Any]:
     amp20 = pd.DataFrame((H - L) / np.where(C > 0, C, np.nan)).rolling(20, min_periods=10).mean().to_numpy()
     return {
         "dates": dates, "codes": codes, "T": T, "N": N,
-        "H": H, "L": L, "C": C, "V": V, "A": A,
+        "O": O, "H": H, "L": L, "C": C, "V": V, "A": A,
         "ret1": ret1, "ret5": ret5, "ret20": ret20, "ret60": ret60,
         "amt_ratio": amt_ratio, "ma5": ma5_s, "dist_ma20": dist_ma20, "amp20": amp20,
     }
@@ -448,7 +466,7 @@ def backtest_rebound_strategies(
 
     dates, codes = arr["dates"], arr["codes"]
     T, N = arr["T"], arr["N"]
-    H, L, C, V, A = arr["H"], arr["L"], arr["C"], arr["V"], arr["A"]
+    O, H, L, C, V, A = arr["O"], arr["H"], arr["L"], arr["C"], arr["V"], arr["A"]
     ret1, ret5, ret60 = arr["ret1"], arr["ret5"], arr["ret60"]
     amt_ratio, dist_ma20, amp20 = arr["amt_ratio"], arr["dist_ma20"], arr["amp20"]
 
@@ -487,6 +505,63 @@ def backtest_rebound_strategies(
     zt_cap = np.where(is_30cm, 0.285, np.where(is_20cm, 0.185, 0.092))
     buyable = np.isfinite(C) & np.isfinite(ret1) & (V > 0) & (A > 0) & (ret1 < zt_cap) & (L < H)
 
+    def _compute_forward_exit_arrays(t: int) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        """按 T+1 次日开盘 O[t+1] 建仓，并在卖出日遇停牌/一字跌停封死时顺延至首个可卖日结算。"""
+        e = t + 1
+        entry_o = O[e]
+        # 次日可买校验：开盘价与成交量有效且非一字涨停封死
+        locked_up_next = (
+            np.isfinite(C[t]) & (C[t] > 0)
+            & (L[e] == H[e])
+            & (entry_o >= C[t] * (1.0 + zt_cap))
+        )
+        entry_ok = (
+            np.isfinite(entry_o) & (entry_o > 0)
+            & np.isfinite(V[e]) & (V[e] > 0)
+            & (~locked_up_next)
+        )
+
+        def _horizon_ret(target_d: int, min_sell_d: int) -> np.ndarray:
+            res = np.full(N, np.nan)
+            max_d = min(T - 1, target_d + 5)
+            for j in np.flatnonzero(entry_ok):
+                epx = float(entry_o[j])
+                cap_j = float(zt_cap[j])
+                sold_px = np.nan
+                for d in range(min_sell_d, max_d + 1):
+                    vd = V[d, j]
+                    cd = C[d, j]
+                    od = O[d, j]
+                    if not (np.isfinite(vd) and vd > 0 and np.isfinite(cd) and cd > 0):
+                        continue
+                    prev_cd = C[d - 1, j] if d > 0 else np.nan
+                    is_locked_dn = (
+                        np.isfinite(prev_cd) and prev_cd > 0
+                        and np.isfinite(L[d, j]) and np.isfinite(H[d, j])
+                        and H[d, j] <= L[d, j]
+                        and cd <= prev_cd * (1.0 - cap_j)
+                    )
+                    if not is_locked_dn:
+                        # 正常到期日按收盘结算，因跌停/停牌顺延至后续打开日按开盘(若有效)结算
+                        if d > target_d and np.isfinite(od) and od > 0:
+                            sold_px = float(od)
+                        else:
+                            sold_px = float(cd)
+                        break
+                if np.isfinite(sold_px):
+                    res[j] = sold_px / epx - 1.0 - ROUND_TRIP_COST
+            return res
+
+        f1 = _horizon_ret(t + 1, t + 1)
+        f3 = _horizon_ret(t + 3, max(t + 2, t + 3))
+        f5 = _horizon_ret(t + 5, max(t + 2, t + 5))
+        h_win = H[t + 1:t + 4]
+        has_h = entry_ok & np.any(np.isfinite(h_win), axis=0)
+        mfe3 = np.full(N, np.nan)
+        if bool(has_h.any()):
+            mfe3[has_h] = np.nanmax(h_win[:, has_h], axis=0) / entry_o[has_h] - 1.0 - ROUND_TRIP_COST
+        return f1, f3, f5, mfe3
+
     def _run_scenario(days: List[int], title: str, desc: str) -> Dict[str, Any]:
         keys = ("trend_pullback", "capacity_leader", "oversold_bounce", "benchmark")
         rows_map: Dict[str, List[Tuple[float, float, float, float]]] = {k: [] for k in keys}
@@ -494,7 +569,7 @@ def backtest_rebound_strategies(
         paired_alpha_map: Dict[str, List[float]] = {k: [] for k in keys if k != "benchmark"}
 
         def _eval_basket(sel: np.ndarray, f1: np.ndarray, f3: np.ndarray, f5: np.ndarray, mfe3: np.ndarray) -> Optional[Tuple[float, float, float, float]]:
-            # 严格点时间：先用 t 日信息选出标的，再在未来收益结算阶段剔除缺失收益项，杜绝选股前看未来停牌
+            # 严格点时间：先用 t 日信息选出标的，再在未来收益结算阶段剔除次日不可买或连续跌停截尾项
             v1 = f1[sel][np.isfinite(f1[sel])]
             v3 = f3[sel][np.isfinite(f3[sel])]
             v5 = f5[sel][np.isfinite(f5[sel])]
@@ -504,14 +579,7 @@ def backtest_rebound_strategies(
             return (float(np.mean(v1)), float(np.mean(v3)), float(np.mean(v5)), float(np.mean(vm)))
 
         for t in days:
-            f1 = C[t + 1] / C[t] - 1.0 - ROUND_TRIP_COST
-            f3 = C[t + 3] / C[t] - 1.0 - ROUND_TRIP_COST
-            f5 = C[t + 5] / C[t] - 1.0 - ROUND_TRIP_COST
-            h_win = H[t + 1:t + 4]
-            has_h = np.any(np.isfinite(h_win), axis=0) & (C[t] > 0)
-            mfe3 = np.full(N, np.nan)
-            if bool(has_h.any()):
-                mfe3[has_h] = np.nanmax(h_win[:, has_h], axis=0) / C[t, has_h] - 1.0 - ROUND_TRIP_COST
+            f1, f3, f5, mfe3 = _compute_forward_exit_arrays(t)
             # 严格仅使用 t 日及以前信息构筑横截面可买池，彻底清除未来 f1/f3/f5/V[t+1] 前视泄漏
             ok = buyable[t]
             if int(ok.sum()) < min(50, N // 2):
@@ -689,7 +757,7 @@ def classify_board_candidates(
             continue
 
         is_20cm = code.startswith(("30", "68"))
-        is_limit_up = pct is not None and pct >= (19.2 if is_20cm else 9.5)
+        is_limit_up = is_limit_up_pct(pct, code, name)
         is_overheated = (not is_limit_up) and (pct is not None and pct >= 7.5)
         if is_limit_up:
             buy_status, buy_tone = "涨停难买(情绪锚)", "limit"

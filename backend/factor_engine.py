@@ -452,8 +452,10 @@ def update_panel_incremental(
 # ---------------------------------------------------------------- 因子
 def compute_factors(panel: Panel) -> Dict[str, pd.DataFrame]:
     """原始因子 (未标准化), 全部只使用 ≤t 的数据。符号方向不预设, 由走前 IC 决定。"""
-    close, high, vol, amt = panel["close"], panel["high"], panel["volume"], panel["amount"]
+    close, high, amt = panel["close"], panel["high"], panel["amount"]
     r1 = close / close.shift(1) - 1.0
+    # 成交额与后复权等效股数(amt/close_hfq): 消除250/60日窗内送转股引发的未复权volume倍增失真
+    adj_vol = amt / close.replace(0, np.nan)
     with np.errstate(divide="ignore", invalid="ignore"):
         f = {
             "rev_5d": -(close / close.shift(5) - 1.0),
@@ -461,12 +463,12 @@ def compute_factors(panel: Panel) -> Dict[str, pd.DataFrame]:
             "mom_12_1": close.shift(21) / close.shift(252) - 1.0,
             "vol_20": -r1.rolling(20, min_periods=15).std(),
             "max_20": -r1.rolling(20, min_periods=15).max(),
-            "turn_abn": -(vol.rolling(20, min_periods=15).mean() / vol.rolling(250, min_periods=200).mean()),
+            "turn_abn": -(amt.rolling(20, min_periods=15).mean() / amt.rolling(250, min_periods=200).mean()),
             "amihud_20": np.log((r1.abs() / amt.replace(0, np.nan)).rolling(20, min_periods=15).mean() * 1e8),
             "high52": close / high.rolling(252, min_periods=200).max(),
-            # 60 日 VWAP 需要与 close 同一复权基准: 用后复权 close 的 60 日成交量加权均价
-            "vwap60_prem": -(close / ((close * vol).rolling(60, min_periods=45).sum()
-                                      / vol.rolling(60, min_periods=45).sum()) - 1.0),
+            # 60 日 VWAP 需要与 close 同一复权基准: 使用成交额与后复权等效股数相除
+            "vwap60_prem": -(close / (amt.rolling(60, min_periods=45).sum()
+                                      / adj_vol.rolling(60, min_periods=45).sum()) - 1.0),
         }
     return {k: v.replace([np.inf, -np.inf], np.nan) for k, v in f.items()}
 
@@ -873,10 +875,10 @@ class FactorEngine:
         return report
 
     # ---- 最新截面打分
-    def _refresh_scores(self, pit_store: Optional[Any] = None) -> None:
+    def _refresh_scores(self, pit_store: Optional[Any] = None, use_default_pit: bool = True) -> None:
         panel = self.panel
         raw = compute_factors(panel)
-        if pit_store is None:
+        if pit_store is None and use_default_pit:
             try:
                 from core.pit_store import get_default_pit_store
                 cand_store = get_default_pit_store()

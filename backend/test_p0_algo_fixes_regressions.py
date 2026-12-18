@@ -177,9 +177,14 @@ class TestP0AlgorithmFixes(unittest.TestCase):
                 })
             records[c] = rows
         panel = Panel.from_records(records)
-        eng = FactorEngine(fetcher=None)
+        eng = FactorEngine.__new__(FactorEngine)
+        eng.fetcher = None
+        eng.universe_size = len(codes)
+        eng.bars = n_dates
         eng.panel = panel
-        eng._refresh_scores()
+        eng.report = None
+        eng._scores = eng._raw_latest = eng._weights = eng._asof = None
+        eng._refresh_scores(use_default_pit=False)
         self.assertIsNotNone(eng._scores)
         # 150天次新股应成功获得有限 composite 分数，而非被 NaN 丢弃
         young_code = codes[-1]

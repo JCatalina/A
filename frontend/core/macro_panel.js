@@ -410,8 +410,8 @@ export function renderMacroKlineChart(klineData, levels, panel) {
             textStyle: { color: "#0f172a", fontSize: 12 },
             formatter: function (params) {
                 if (!params || params.length === 0) return "";
-                const dateStr = params[0].axisValue;
-                const curScaleName = scaleNameMap[panel.scale] || "日K线";
+                const dateStr = escapeHtml(String(params[0].axisValue ?? ""));
+                const curScaleName = escapeHtml(scaleNameMap[panel.scale] || "日K线");
                 let resHtml = `<div style="font-weight:800; color:var(--neon-cyan); margin-bottom:4px; border-bottom:1px solid #e2e8f0; padding-bottom:3px;">
                     ${dateStr} <span style="font-size:11px; color:#64748b; font-weight:normal;">(${curScaleName})</span>
                 </div>`;
@@ -432,18 +432,24 @@ export function renderMacroKlineChart(klineData, levels, panel) {
                             </div>
                         `;
                     } else if (p.seriesType === "line" && p.value !== undefined && p.value !== null && !String(p.seriesName || "").startsWith("🌊 ")) {
+                        const safeColor = escapeHtml(String(p.color || "#0f172a"));
+                        const safeName = escapeHtml(String(p.seriesName || ""));
+                        const safeVal = typeof p.value === "number" ? p.value.toFixed(2) : escapeHtml(String(p.value));
                         resHtml += `
                             <div style="display:flex; justify-content:space-between; gap:16px; margin:1px 0; font-size:11px;">
-                                <span style="color:${p.color}; font-weight:600;">● ${p.seriesName}:</span>
-                                <span style="font-family:var(--font-mono); font-weight:600; color:#0f172a;">${typeof p.value === "number" ? p.value.toFixed(2) : p.value}</span>
+                                <span style="color:${safeColor}; font-weight:600;">● ${safeName}:</span>
+                                <span style="font-family:var(--font-mono); font-weight:600; color:#0f172a;">${safeVal}</span>
                             </div>
                         `;
                     } else if (p.seriesType === "bar" && p.value !== undefined) {
                         const val = typeof p.value === "object" ? p.value.value : p.value;
+                        const safeColor = escapeHtml(String(p.color || "#0f172a"));
+                        const safeName = escapeHtml(String(p.seriesName || ""));
+                        const safeVal = typeof val === "number" ? val.toFixed(3) : escapeHtml(String(val ?? ""));
                         resHtml += `
                             <div style="display:flex; justify-content:space-between; gap:16px; margin:1px 0; font-size:11px;">
-                                <span style="color:${p.color}; font-weight:600;">■ ${p.seriesName}:</span>
-                                <span style="font-family:var(--font-mono); font-weight:700; color:${val >= 0 ? "#e11d48" : "#059669"}">${typeof val === "number" ? val.toFixed(3) : val}</span>
+                                <span style="color:${safeColor}; font-weight:600;">■ ${safeName}:</span>
+                                <span style="font-family:var(--font-mono); font-weight:700; color:${val >= 0 ? "#e11d48" : "#059669"}">${safeVal}</span>
                             </div>
                         `;
                     }

@@ -317,8 +317,11 @@ class ArchitectureContractTests(unittest.TestCase):
 
         limiter = HostRateLimiter()
         b1, c1, g1 = limiter._bucket_and_rule("https://web.ifzq.gtimg.cn/appstock/app/fqkline/get")
+        b1_qt, c1_qt, _ = limiter._bucket_and_rule("https://qt.gtimg.cn/q=sh000001")
         b2, c2, g2 = limiter._bucket_and_rule("https://push2his.eastmoney.com/api/qt/stock/kline/get")
-        self.assertEqual(b1, "gtimg.cn")
+        self.assertEqual(b1, "web.ifzq.gtimg.cn")
+        self.assertEqual(b1_qt, "qt.gtimg.cn")
+        self.assertEqual(c1_qt, 6)
         self.assertEqual(c1, 4)
         self.assertGreater(g1, 0)
         self.assertEqual(b2, "eastmoney.com")

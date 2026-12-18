@@ -430,8 +430,9 @@ export function renderChipsDistribution(chips, currentPrice) {
             extraCssText: "box-shadow: 0 8px 24px rgba(15, 23, 42, 0.08); border-radius: 8px;",
             textStyle: { color: "#0f172a", fontSize: 12 },
             formatter: (params) => {
-                const p = params[0];
-                return `价位: <strong>${p.name}元</strong><br/>筹码占比: <strong style="color:var(--neon-green)">${p.value}%</strong>`;
+                const p = params && params[0];
+                if (!p) return "";
+                return `价位: <strong>${escapeHtml(String(p.name ?? ""))}元</strong><br/>筹码占比: <strong style="color:var(--neon-green)">${escapeHtml(String(p.value ?? ""))}%</strong>`;
             },
         },
         grid: { left: 5, right: 10, top: 25, bottom: 20 },
@@ -560,8 +561,8 @@ export function renderPredictionAndPlan(data) {
     const setPlanHtml = (id, html) => { const el = document.getElementById(id); if (el) el.innerHTML = html; };
     if (plan.entry_range) {
         setPlanText("planEntry", `${plan.entry_range[0]} ~ ${plan.entry_range[1]}`);
-        setPlanHtml("planTp1", `${plan.target_tp1} (<span class="cyan">${plan.target_tp1_gain}</span>)`);
-        setPlanHtml("planSl", `${plan.stop_loss} (<span class="red">${plan.stop_loss_risk}</span>)`);
+        setPlanHtml("planTp1", `${escapeHtml(String(plan.target_tp1 ?? ""))} (<span class="cyan">${escapeHtml(String(plan.target_tp1_gain ?? ""))}</span>)`);
+        setPlanHtml("planSl", `${escapeHtml(String(plan.stop_loss ?? ""))} (<span class="red">${escapeHtml(String(plan.stop_loss_risk ?? ""))}</span>)`);
         setPlanText("planRr", `${plan.rr_ratio} : 1 (${plan.rr_quality})`);
         setPlanText("planPeriod", plan.holding_period || "3~10个交易日");
     } else {

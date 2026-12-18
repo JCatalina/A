@@ -19,14 +19,16 @@ import os
 import re
 import threading
 import time
+from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
+from core.atomic_io import atomic_write_json
 from core.cn_calendar import now_cn
 from typing import Any, Dict, List, Optional, Tuple
 
 import requests
 
-from core.http_client import throttled_request
+from core.http_client import ThreadLocalHttpClient, throttled_request
 
 logger = logging.getLogger(__name__)
 
@@ -121,17 +123,22 @@ def evaluate_watchlist_alert(item: Dict[str, Any], quote: Optional[Dict[str, Any
 class WatchlistEngine:
     """个人自选盯盘池管理与实时预警引擎"""
 
+    MAX_QUOTE_CACHE = 500
+
     def __init__(self, store_path: str = DEFAULT_WATCHLIST_PATH, smart_money_engine=None) -> None:
         self.store_path = store_path
         self.smart_money_engine = smart_money_engine
         self._lock = threading.RLock()
-        self._session = requests.Session()
-        self._session.trust_env = False
-        self._session.headers.update({
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
-            "Referer": "https://gu.qq.com/",
-        })
-        self._quote_cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
+        self._cache_lock = threading.Lock()
+        self._http = ThreadLocalHttpClient(
+            pool_size=8,
+            default_timeout=5.0,
+            default_headers={
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+                "Referer": "https://gu.qq.com/",
+            },
+        )
+        self._quote_cache: "OrderedDict[str, Tuple[float, Dict[str, Any]]]" = OrderedDict()
 
     def _read_store(self) -> Dict[str, Any]:
         with self._lock:
@@ -151,13 +158,7 @@ class WatchlistEngine:
 
     def _write_store(self, data: Dict[str, Any]) -> None:
         with self._lock:
-            parent = os.path.dirname(self.store_path)
-            if parent:
-                os.makedirs(parent, exist_ok=True)
-            tmp = f"{self.store_path}.tmp"
-            with open(tmp, "w", encoding="utf-8") as fh:
-                json.dump(data, fh, ensure_ascii=False, indent=2)
-            os.replace(tmp, self.store_path)
+            atomic_write_json(self.store_path, data, indent=2)
 
     def _fetch_quotes_batch(self, codes: List[str]) -> Dict[str, Dict[str, Any]]:
         normed = [_norm_code(c) for c in codes if _norm_code(c)]
@@ -166,23 +167,32 @@ class WatchlistEngine:
         now = time.time()
         out: Dict[str, Dict[str, Any]] = {}
         missing: List[str] = []
-        for c in normed:
-            cached = self._quote_cache.get(c)
-            if cached and (now - cached[0]) < 15.0:
-                out[c] = cached[1]
-            else:
-                missing.append(c)
+        with self._cache_lock:
+            for c in normed:
+                cached = self._quote_cache.get(c)
+                if cached and (now - cached[0]) < 15.0:
+                    self._quote_cache.move_to_end(c)
+                    out[c] = cached[1]
+                else:
+                    if cached is not None:
+                        self._quote_cache.pop(c, None)
+                    missing.append(c)
 
         for i in range(0, len(missing), 40):
             chunk = missing[i:i + 40]
             syms = [_symbol_prefix(c) for c in chunk if _symbol_prefix(c)]
             if not syms:
                 continue
-            url = f"http://qt.gtimg.cn/q={','.join(syms)}"
+            url = f"https://qt.gtimg.cn/q={','.join(syms)}"
             try:
-                with throttled_request(url):
-                    resp = self._session.get(url, timeout=5)
+                sess = self._http.get_session()
+                with throttled_request(url) as probe:
+                    resp = sess.get(url, timeout=5)
+                    if resp.status_code == 429 or resp.status_code >= 500:
+                        probe.mark_error(f"HTTP {resp.status_code}")
+                        resp.raise_for_status()
                 resp.encoding = "gbk"
+                parsed_chunk: Dict[str, Dict[str, Any]] = {}
                 for line in resp.text.strip().split(";"):
                     parts = line.split("~")
                     if len(parts) < 38:
@@ -207,8 +217,18 @@ class WatchlistEngine:
                         "pct": _r(pct, 2),
                         "amount_yi": amt_yi,
                     }
-                    self._quote_cache[code] = (now, q)
+                    parsed_chunk[code] = q
                     out[code] = q
+                if parsed_chunk:
+                    with self._cache_lock:
+                        for ck, qv in parsed_chunk.items():
+                            self._quote_cache[ck] = (now, qv)
+                            self._quote_cache.move_to_end(ck)
+                        expired_keys = [k for k, (ts, _) in self._quote_cache.items() if (now - ts) >= 15.0]
+                        for ek in expired_keys:
+                            self._quote_cache.pop(ek, None)
+                        while len(self._quote_cache) > self.MAX_QUOTE_CACHE:
+                            self._quote_cache.popitem(last=False)
             except Exception as e:
                 logger.warning("watchlist batch quote error: %s", e)
         return out

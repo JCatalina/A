@@ -784,10 +784,16 @@ class VolumeSurgeEngine:
                     hist_idx = len(c_col) - 1
                 c_hist = _f(c_col[hist_idx]) if hist_idx >= 0 else None
                 rc_hist = _f(rc_col[hist_idx]) if (rc_col is not None and hist_idx >= 0) else None
-                if c_hist and rc_hist and rc_hist > 0:
+                prev_close_q = _f(q.get("prev_close"))
+                # 新交易日(或含当日行时对齐昨收)优先用除权后实时 prev_close 算复权因子，防止除权日出现假暴跌断崖
+                if (
+                    c_hist and c_hist > 0
+                    and prev_close_q and prev_close_q > 0
+                    and (q_date > last_panel_date or (q_date == last_panel_date and len(c_col) >= 2))
+                ):
+                    hfq_k = c_hist / prev_close_q
+                elif c_hist and rc_hist and rc_hist > 0:
                     hfq_k = c_hist / rc_hist
-                elif c_hist and q.get("prev_close") and q["prev_close"] > 0 and q_date > last_panel_date:
-                    hfq_k = c_hist / float(q["prev_close"])
                 else:
                     hfq_k = 1.0
 

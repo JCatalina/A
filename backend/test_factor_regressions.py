@@ -133,7 +133,7 @@ class EngineScoringTests(unittest.TestCase):
         eng.panel = panel
         eng.report = fe.walk_forward_evaluate(panel)
         eng._scores = eng._raw_latest = eng._weights = eng._asof = None
-        eng._refresh_scores()
+        eng._refresh_scores(use_default_pit=False)
         return eng
 
     def test_panel_roundtrip_and_scores(self):

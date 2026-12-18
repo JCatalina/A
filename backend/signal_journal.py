@@ -29,6 +29,8 @@ class SignalJournal:
         os.makedirs(os.path.dirname(os.path.abspath(self.db_path)), exist_ok=True)
         conn = sqlite3.connect(self.db_path, timeout=10.0)
         conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode=WAL;")
+        conn.execute("PRAGMA busy_timeout=10000;")
         return conn
 
     @contextmanager
@@ -126,7 +128,7 @@ class SignalJournal:
     ) -> Dict[str, Any]:
         """自动回填尚未完成 T+5 核验的历史信号真实收益与 5 日最大回撤"""
         with self._tx() as conn:
-            rows = conn.execute(
+            raw_rows = conn.execute(
                 """
                 SELECT id, signal_date, code, entry_price
                 FROM signals
@@ -137,69 +139,80 @@ class SignalJournal:
                 (max(1, int(max_items)),),
             ).fetchall()
 
-        if not rows:
+        if not raw_rows:
             return {"checked": 0, "updated": 0, "completed": 0}
 
+        rows = [
+            {
+                "id": r["id"],
+                "signal_date": r["signal_date"],
+                "code": r["code"],
+                "entry_price": r["entry_price"],
+            }
+            for r in raw_rows
+        ]
+
+        # 锁与写事务外批量拉取全部 K 线并计算待更新字段，避免长时间持有 SQLite 写锁与 RLock
         kline_cache: Dict[str, List[Dict[str, Any]]] = {}
+        for code in {r["code"] for r in rows}:
+            try:
+                bars = self._extract_bars(kline_provider(code))
+                bars.sort(key=lambda x: str(x["date"])[:10])
+                kline_cache[code] = bars
+            except Exception:
+                kline_cache[code] = []
+
         now_s = now_cn().strftime("%Y-%m-%d %H:%M:%S")
-        updated = 0
+        updates: List[tuple] = []
         completed = 0
 
-        with self._tx() as conn:
-            for r in rows:
-                code = r["code"]
-                if code not in kline_cache:
-                    try:
-                        bars = self._extract_bars(kline_provider(code))
-                        bars.sort(key=lambda x: str(x["date"])[:10])
-                        kline_cache[code] = bars
-                    except Exception:
-                        kline_cache[code] = []
-
-                bars = kline_cache[code]
-                if not bars:
-                    continue
-                s_date = r["signal_date"]
-                entry = r["entry_price"]
-                if entry is None or entry <= 0:
-                    same_day = [b for b in bars if str(b["date"])[:10] == s_date]
-                    if same_day and float(same_day[-1].get("close") or 0.0) > 0:
-                        entry = float(same_day[-1]["close"])
-                    else:
-                        continue
-
-                future = [b for b in bars if str(b["date"])[:10] > s_date]
-                if not future:
+        for r in rows:
+            bars = kline_cache.get(r["code"], [])
+            if not bars:
+                continue
+            s_date = r["signal_date"]
+            entry = r["entry_price"]
+            if entry is None or entry <= 0:
+                same_day = [b for b in bars if str(b["date"])[:10] == s_date]
+                if same_day and float(same_day[-1].get("close") or 0.0) > 0:
+                    entry = float(same_day[-1]["close"])
+                else:
                     continue
 
-                def _ret(idx: int) -> Optional[float]:
-                    if len(future) <= idx:
-                        return None
-                    c = float(future[idx].get("close") or 0.0)
-                    return round((c / entry - 1.0) * 100.0, 2) if c > 0 else None
+            future = [b for b in bars if str(b["date"])[:10] > s_date]
+            if not future:
+                continue
 
-                r1 = _ret(0)
-                r3 = _ret(2)
-                r5 = _ret(4)
-                win5 = future[:5]
-                lows = [float(b.get("low") or b.get("close") or 0.0) for b in win5 if float(b.get("low") or b.get("close") or 0.0) > 0]
-                max_dd5 = round((min(lows) / entry - 1.0) * 100.0, 2) if lows else None
-                ver_ts = now_s if r5 is not None else None
+            def _ret(idx: int) -> Optional[float]:
+                if len(future) <= idx:
+                    return None
+                c = float(future[idx].get("close") or 0.0)
+                return round((c / entry - 1.0) * 100.0, 2) if c > 0 else None
 
-                conn.execute(
+            r1 = _ret(0)
+            r3 = _ret(2)
+            r5 = _ret(4)
+            win5 = future[:5]
+            lows = [float(b.get("low") or b.get("close") or 0.0) for b in win5 if float(b.get("low") or b.get("close") or 0.0) > 0]
+            max_dd5 = round((min(lows) / entry - 1.0) * 100.0, 2) if lows else None
+            ver_ts = now_s if r5 is not None else None
+            updates.append((entry, r1, r3, r5, max_dd5, ver_ts, r["id"]))
+            if ver_ts is not None:
+                completed += 1
+
+        if updates:
+            with self._tx() as conn:
+                conn.executemany(
                     """
                     UPDATE signals
                     SET entry_price = ?, ret_1d_pct = ?, ret_3d_pct = ?, ret_5d_pct = ?,
                         max_dd_5d_pct = ?, verified_at = ?
-                    WHERE id = ?
+                    WHERE id = ? AND verified_at IS NULL
                     """,
-                    (entry, r1, r3, r5, max_dd5, ver_ts, r["id"]),
+                    updates,
                 )
-                updated += 1
-                if ver_ts is not None:
-                    completed += 1
 
-        return {"checked": len(rows), "updated": updated, "completed": completed}
+        return {"checked": len(rows), "updated": len(updates), "completed": completed}
 
     def list_signals(self, module: Optional[str] = None, limit: int = 100) -> List[Dict[str, Any]]:
         with self._tx() as conn:

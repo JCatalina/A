@@ -1,6 +1,7 @@
 /**
  * 智能分域轮询器：仅在页面可见且工作区处于当前激活 Tab 时触发对应轮询任务
  */
+import { handleUnauthorized } from "./api.js";
 
 const globalJobs = new Map();
 const workspaceJobs = new Map();
@@ -14,14 +15,33 @@ function isPageVisible() {
     return document.visibilityState !== "hidden";
 }
 
-function runSafe(fn, key) {
+function runSafe(job) {
+    if (!job || job.inFlight) return;
+    job.inFlight = true;
     try {
-        const res = fn();
-        if (res && typeof res.catch === "function") {
-            res.catch((err) => console.warn(`[poller] job "${key}" failed:`, err));
+        const res = job.fn();
+        if (res && typeof res.then === "function") {
+            res.catch((err) => {
+                if (err?.status === 401) {
+                    resetPoller();
+                    handleUnauthorized();
+                    return;
+                }
+                console.warn(`[poller] job "${job.key}" failed:`, err);
+            }).finally(() => {
+                job.inFlight = false;
+            });
+        } else {
+            job.inFlight = false;
         }
     } catch (err) {
-        console.warn(`[poller] job "${key}" threw:`, err);
+        job.inFlight = false;
+        if (err?.status === 401) {
+            resetPoller();
+            handleUnauthorized();
+            return;
+        }
+        console.warn(`[poller] job "${job.key}" threw:`, err);
     }
 }
 
@@ -32,7 +52,7 @@ function createTimerForJob(job, shouldRun) {
     job.timerId = setInterval(() => {
         if (!started || !isPageVisible()) return;
         if (shouldRun()) {
-            runSafe(job.fn, job.key);
+            runSafe(job);
         }
     }, job.intervalMs);
 }
@@ -46,7 +66,7 @@ function createTimerForJob(job, shouldRun) {
 export function registerGlobal(key, fn, intervalMs) {
     const existing = globalJobs.get(key);
     if (existing?.timerId) clearInterval(existing.timerId);
-    const job = { key, fn, intervalMs, timerId: null };
+    const job = { key, fn, intervalMs, timerId: null, inFlight: false };
     globalJobs.set(key, job);
     if (started) {
         createTimerForJob(job, () => true);
@@ -63,7 +83,7 @@ export function registerGlobal(key, fn, intervalMs) {
 export function registerWorkspace(tabKey, fn, intervalMs, jobKey = `${tabKey}:${workspaceJobs.size}`) {
     const existing = workspaceJobs.get(jobKey);
     if (existing?.timerId) clearInterval(existing.timerId);
-    const job = { key: jobKey, tabKey, fn, intervalMs, timerId: null };
+    const job = { key: jobKey, tabKey, fn, intervalMs, timerId: null, inFlight: false };
     workspaceJobs.set(jobKey, job);
     if (started) {
         createTimerForJob(job, () => !workspacePaused && currentActiveTab === job.tabKey);
@@ -95,13 +115,13 @@ export function tickPoller(opts = {}) {
     if (!isPageVisible()) return;
     if (opts.includeGlobal !== false) {
         for (const job of globalJobs.values()) {
-            runSafe(job.fn, job.key);
+            runSafe(job);
         }
     }
     if (!workspacePaused) {
         for (const job of workspaceJobs.values()) {
             if (job.tabKey === active) {
-                runSafe(job.fn, job.key);
+                runSafe(job);
             }
         }
     }

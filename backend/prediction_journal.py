@@ -21,7 +21,8 @@ import logging
 import os
 import threading
 import time
-from datetime import datetime, time as dtime
+from datetime import datetime, time as dtime, timedelta
+from core.atomic_io import atomic_write_json
 from core.cn_calendar import now_cn
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -457,12 +458,7 @@ class PredictionJournalEngine:
 
     def _save_one(self, target_date: str, obj: Dict[str, Any]) -> None:
         with self._lock:
-            os.makedirs(self.journal_dir, exist_ok=True)
-            p = self._path(target_date)
-            tmp = p + ".tmp"
-            with open(tmp, "w", encoding="utf-8") as fh:
-                json.dump(obj, fh, ensure_ascii=False, indent=2)
-            os.replace(tmp, p)
+            atomic_write_json(self._path(target_date), obj, indent=2)
 
     def generate_prediction(self, force: bool = False, now: Optional[datetime] = None) -> Dict[str, Any]:
         """
@@ -522,10 +518,22 @@ class PredictionJournalEngine:
         review = self.market_report.build_review(focus.get("base_date"), now=now)
         stage = "盘前终版（已含隔夜美股/A50）" if is_preopen else "盘后初版（未含当夜美股）"
         payload = build_prediction_payload(focus, review, stage=stage)
-        if existing and existing.get("stage", "").startswith("盘后初版") and is_preopen:
-            payload["initial_direction"] = (existing.get("prediction") or {}).get("index_direction")
-            payload["initial_created_at"] = existing.get("created_at")
-        self._save_one(target_date, payload)
+        with self._lock:
+            latest = self._load_one(target_date)
+            if latest and latest.get("status") == "verified":
+                return latest
+            if latest and not force:
+                if is_preopen and "盘前终版" not in str(latest.get("stage") or ""):
+                    pass
+                else:
+                    ex_base = str(latest.get("base_date") or "")[:10]
+                    if not (base_date_cur and ex_base and base_date_cur > ex_base):
+                        return latest
+            ref_entry = latest or existing
+            if ref_entry and str(ref_entry.get("stage") or "").startswith("盘后初版") and is_preopen:
+                payload["initial_direction"] = (ref_entry.get("prediction") or {}).get("index_direction")
+                payload["initial_created_at"] = ref_entry.get("created_at")
+            self._save_one(target_date, payload)
         return payload
 
     def refresh_preopen_prediction(self, now: Optional[datetime] = None) -> Optional[Dict[str, Any]]:
@@ -545,11 +553,16 @@ class PredictionJournalEngine:
             return existing
         review = self.market_report.build_review(focus.get("base_date"), now=now)
         payload = build_prediction_payload(focus, review, stage="盘前终版（已含隔夜美股/A50）")
-        if existing:
-            prev_pred = existing.get("prediction") or {}
-            payload["initial_direction"] = existing.get("initial_direction") or prev_pred.get("index_direction")
-            payload["initial_created_at"] = existing.get("initial_created_at") or existing.get("created_at")
-        self._save_one(target_date, payload)
+        with self._lock:
+            latest = self._load_one(target_date)
+            if latest and latest.get("status") == "verified":
+                return latest
+            ref_entry = latest or existing
+            if ref_entry:
+                prev_pred = ref_entry.get("prediction") or {}
+                payload["initial_direction"] = ref_entry.get("initial_direction") or prev_pred.get("index_direction")
+                payload["initial_created_at"] = ref_entry.get("initial_created_at") or ref_entry.get("created_at")
+            self._save_one(target_date, payload)
         return payload
 
     def verify_prediction(self, target_date: str, force: bool = False, now: Optional[datetime] = None) -> Optional[Dict[str, Any]]:
@@ -597,11 +610,16 @@ class PredictionJournalEngine:
                 pass
 
         res = evaluate_verification(entry, actual_review, news_items=news_items, actual_global=actual_global)
-        entry["status"] = res["status"]
-        entry["verification"] = res["verification"]
-        entry["attribution"] = res["attribution"]
-        self._save_one(target_date, entry)
-        return entry
+        with self._lock:
+            latest = self._load_one(target_date)
+            if latest and latest.get("status") == "verified" and not force:
+                return latest
+            target = latest if latest is not None else entry
+            target["status"] = res["status"]
+            target["verification"] = res["verification"]
+            target["attribution"] = res["attribution"]
+            self._save_one(target_date, target)
+            return target
 
     def sync_and_verify_all(self, now: Optional[datetime] = None) -> Dict[str, Any]:
         """自动验证所有已到收盘时刻的历史待核对预判, 并确保当期预判存在"""

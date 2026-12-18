@@ -13,6 +13,8 @@ from core.runtime import EVAL_DIR, services
 router = APIRouter(tags=["stock"])
 
 StrategyName = Literal["ALL", "SUPPORT_PULLBACK", "BREAKOUT_PRESSURE", "MAIN_WAVE_TREND", "OVERSOLD_DIVERGENCE", "VOLUME_SURGE"]
+_DATE_PATTERN = r"^\d{4}-\d{2}-\d{2}$"
+_CODE_PATTERN = r"^[A-Za-z0-9.]{4,12}$"
 
 
 @router.get("/api/stock/list")
@@ -30,9 +32,9 @@ def get_stocks(query: Optional[str] = Query(None, description="搜索关键词�
 
 @router.get("/api/stock/analysis")
 def get_stock_analysis(
-    code: str = Query(..., description="股票代码，如 600519 或 000001"),
+    code: str = Query(..., pattern=_CODE_PATTERN, description="股票代码，如 600519 或 000001"),
     period: Literal["daily", "weekly"] = Query("daily", description="K线周期: daily 或 weekly"),
-    date: Optional[str] = Query(None, description="可选历史交易日 YYYY-MM-DD（点时间截断回放）"),
+    date: Optional[str] = Query(None, pattern=_DATE_PATTERN, description="可选历史交易日 YYYY-MM-DD（点时间截断回放）"),
 ):
     """获取指定股票的完整多维指标、支撑/压力带与量化交易计划"""
     result = services.scanner_engine.analyze_single_stock(code, period=period, asof_date=date)
@@ -47,8 +49,8 @@ def get_stock_analysis(
 
 @router.get("/api/stock/intraday-t")
 def get_stock_intraday_t(
-    code: str = Query(..., description="股票代码，如 300394 或 600519"),
-    date: Optional[str] = Query(None, description="可选历史交易日 YYYY-MM-DD（支持近5日1m与近22日5m历史分时）"),
+    code: str = Query(..., pattern=_CODE_PATTERN, description="股票代码，如 300394 或 600519"),
+    date: Optional[str] = Query(None, pattern=_DATE_PATTERN, description="可选历史交易日 YYYY-MM-DD（支持近5日1m与近22日5m历史分时）"),
     force: bool = Query(False, description="跳过短缓存强制刷新"),
 ):
     """获取指定股票的分时做T(T+0)买卖点、VWAP乖离通道与大盘联动诊断"""
@@ -58,8 +60,8 @@ def get_stock_intraday_t(
 
 @router.get("/api/stock/smart-money")
 def get_stock_smart_money(
-    code: str = Query(..., description="股票代码，如 600519 或 300750"),
-    date: Optional[str] = Query(None, description="可选历史交易日 YYYY-MM-DD（严格点时间截断）"),
+    code: str = Query(..., pattern=_CODE_PATTERN, description="股票代码，如 600519 或 300750"),
+    date: Optional[str] = Query(None, pattern=_DATE_PATTERN, description="可选历史交易日 YYYY-MM-DD（严格点时间截断）"),
     force: bool = Query(False, description="跳过短缓存强制刷新"),
 ):
     """获取个股四维机构资金建仓/出逃预警分析（分档大单流 + 量价结构 + 龙虎榜机构 + 大宗交易）"""
@@ -69,7 +71,7 @@ def get_stock_smart_money(
 
 @router.get("/api/market/org-leaderboard")
 def get_market_org_leaderboard(
-    date: Optional[str] = Query(None, description="可选历史交易日 YYYY-MM-DD（默认取最新可用交易日）"),
+    date: Optional[str] = Query(None, pattern=_DATE_PATTERN, description="可选历史交易日 YYYY-MM-DD（默认取最新可用交易日）"),
     force: bool = Query(False, description="跳过短缓存强制刷新"),
 ):
     """获取全市场每日龙虎榜「机构专用」席位净买入 TOP10 vs 净卖出 TOP10"""
@@ -79,7 +81,7 @@ def get_market_org_leaderboard(
 
 @router.get("/api/market/core-flow")
 def get_market_core_flow(
-    date: Optional[str] = Query(None, description="可选历史交易日 YYYY-MM-DD（默认取最新可用交易日）"),
+    date: Optional[str] = Query(None, pattern=_DATE_PATTERN, description="可选历史交易日 YYYY-MM-DD（默认取最新可用交易日）"),
     limit: int = Query(240, ge=40, le=240, description="核心活跃股统计样本数（默认240）"),
     force: bool = Query(False, description="跳过短缓存强制刷新"),
 ):
@@ -91,7 +93,7 @@ def get_market_core_flow(
 @router.get("/api/market/flow-history")
 def get_market_flow_history(
     days: int = Query(60, ge=1, le=500, description="返回最近 N 个已存档交易日（默认60）"),
-    date: Optional[str] = Query(None, description="可选历史截止日 YYYY-MM-DD"),
+    date: Optional[str] = Query(None, pattern=_DATE_PATTERN, description="可选历史截止日 YYYY-MM-DD"),
 ):
     """获取盘后永久锁定存档的全A每日资金流入流出历史台账"""
     rows = services.smart_money_engine.get_ths_flow_history(days=days, asof_date=date)
@@ -164,7 +166,7 @@ def get_volume_surge_picks(
     exclude_limit_up: bool = Query(True, description="是否排除已涨停封死标的"),
     sort_by: Literal["surge_ratio", "score", "amount_yi", "change_pct", "streak_days"] = Query("surge_ratio", description="排序字段"),
     limit: int = Query(80, ge=10, le=200, description="最多返回条数"),
-    date: Optional[str] = Query(None, description="可选历史交易日 YYYY-MM-DD（点时间截断回放）"),
+    date: Optional[str] = Query(None, pattern=_DATE_PATTERN, description="可选历史交易日 YYYY-MM-DD（点时间截断回放）"),
 ):
     """异常放量突击选股与起涨点/中期/后期量价阶段判定"""
     data = services.volume_surge_engine.scan(

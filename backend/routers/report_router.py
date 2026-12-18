@@ -14,19 +14,24 @@ logger = logging.getLogger("A-Stock-Quant-Server")
 router = APIRouter(tags=["report"])
 
 
+_DATE_PATTERN = r"^\d{4}-\d{2}-\d{2}$"
+
+
 @router.get("/api/report/review")
-def get_market_review(date: Optional[str] = Query(None, description="交易日 YYYY-MM-DD, 缺省取最近完整收盘日")):
+def get_market_review(date: Optional[str] = Query(None, pattern=_DATE_PATTERN, description="交易日 YYYY-MM-DD, 缺省取最近完整收盘日")):
     """A股多维数据统计日报: 市场概览/情绪/北向/申万/估值/恐贪/两融/平均股价"""
     try:
         data = services.market_report.build_review(date)
         return {"status": "success", "data": data}
-    except Exception as e:
+    except ValueError:
+        return JSONResponse(status_code=400, content={"status": "error", "message": "无效的日期参数"})
+    except Exception:
         logger.exception("review report failed")
-        return JSONResponse(status_code=500, content={"status": "error", "message": str(e)})
+        return JSONResponse(status_code=500, content={"status": "error", "message": "服务内部异常，请稍后重试"})
 
 
 @router.get("/api/report/focus")
-def get_market_focus(date: Optional[str] = Query(None, description="历史复盘交易日 YYYY-MM-DD, 缺省取最新前瞻晨报")):
+def get_market_focus(date: Optional[str] = Query(None, pattern=_DATE_PATTERN, description="历史复盘交易日 YYYY-MM-DD, 缺省取最新前瞻晨报")):
     """次日(或今日盘前)重点关注晨报: 全球定调 / A股盘面 / 核心板块龙头 / 盯盘要点"""
     try:
         data = services.market_report.build_focus(target_date=date)
@@ -35,9 +40,11 @@ def get_market_focus(date: Optional[str] = Query(None, description="历史复盘
         except Exception:
             data["atlas_summary"] = {"available": False}
         return {"status": "success", "data": data}
-    except Exception as e:
+    except ValueError:
+        return JSONResponse(status_code=400, content={"status": "error", "message": "无效的日期参数"})
+    except Exception:
         logger.exception("focus report failed")
-        return JSONResponse(status_code=500, content={"status": "error", "message": str(e)})
+        return JSONResponse(status_code=500, content={"status": "error", "message": "服务内部异常，请稍后重试"})
 
 
 @router.get("/api/market/trading-dates")
@@ -95,9 +102,9 @@ def get_trading_dates(limit: int = Query(30, ge=1, le=90, description="返回最
                 "dates": items,
             },
         }
-    except Exception as e:
+    except Exception:
         logger.exception("trading dates failed")
-        return JSONResponse(status_code=500, content={"status": "error", "message": str(e)})
+        return JSONResponse(status_code=500, content={"status": "error", "message": "服务内部异常，请稍后重试"})
 
 
 @router.get("/api/report/dates")
@@ -112,8 +119,9 @@ def get_report_dates():
                 "archived": services.market_report.archived_dates(),
             },
         }
-    except Exception as e:
-        return JSONResponse(status_code=500, content={"status": "error", "message": str(e)})
+    except Exception:
+        logger.exception("report dates failed")
+        return JSONResponse(status_code=500, content={"status": "error", "message": "服务内部异常，请稍后重试"})
 
 
 @router.post("/api/report/archive-snapshot")
@@ -124,8 +132,9 @@ def archive_market_snapshot(force: bool = Query(False)):
         if not snap:
             return {"status": "skipped", "message": "未到收盘或抓取失败"}
         return {"status": "success", "data": snap}
-    except Exception as e:
-        return JSONResponse(status_code=500, content={"status": "error", "message": str(e)})
+    except Exception:
+        logger.exception("archive snapshot failed")
+        return JSONResponse(status_code=500, content={"status": "error", "message": "服务内部异常，请稍后重试"})
 
 
 @router.get("/api/prediction/journal")
@@ -134,9 +143,9 @@ def get_prediction_journal():
     try:
         data = services.prediction_journal.sync_and_verify_all()
         return {"status": "success", "data": data}
-    except Exception as e:
+    except Exception:
         logger.exception("prediction journal failed")
-        return JSONResponse(status_code=500, content={"status": "error", "message": str(e)})
+        return JSONResponse(status_code=500, content={"status": "error", "message": "服务内部异常，请稍后重试"})
 
 
 @router.post("/api/prediction/generate")
@@ -145,9 +154,9 @@ def generate_next_prediction(force: bool = Query(True)):
     try:
         item = services.prediction_journal.generate_prediction(force=force)
         return {"status": "success", "data": item}
-    except Exception as e:
+    except Exception:
         logger.exception("prediction generate failed")
-        return JSONResponse(status_code=500, content={"status": "error", "message": str(e)})
+        return JSONResponse(status_code=500, content={"status": "error", "message": "服务内部异常，请稍后重试"})
 
 
 @router.post("/api/prediction/verify")
@@ -156,6 +165,7 @@ def verify_predictions_now():
     try:
         data = services.prediction_journal.sync_and_verify_all()
         return {"status": "success", "data": data}
-    except Exception as e:
-        return JSONResponse(status_code=500, content={"status": "error", "message": str(e)})
+    except Exception:
+        logger.exception("prediction verify failed")
+        return JSONResponse(status_code=500, content={"status": "error", "message": "服务内部异常，请稍后重试"})
 

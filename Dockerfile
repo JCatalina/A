@@ -8,10 +8,17 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 
+RUN groupadd -r -g 1000 appuser && useradd -r -u 1000 -g appuser -m appuser
+
 COPY requirements-lock.txt /app/requirements-lock.txt
 RUN pip install --no-cache-dir -r /app/requirements-lock.txt
 
 COPY . /app
+
+RUN mkdir -p /app/backend/cache /app/backend/data/pit && \
+    chown -R appuser:appuser /app
+
+USER appuser
 
 EXPOSE 8000
 

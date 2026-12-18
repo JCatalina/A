@@ -20,13 +20,25 @@ import os
 import sqlite3
 import threading
 import time
+from contextlib import contextmanager
 from datetime import date, datetime, time as dtime, timedelta
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple
 
 import numpy as np
 import pandas as pd
 
+from core.atomic_io import atomic_replace
 from core.cn_calendar import is_cn_trading_day, latest_completed_cn_trade_date, now_cn
+
+try:
+    import fcntl as _fcntl
+except ImportError:
+    _fcntl = None
+
+try:
+    import msvcrt as _msvcrt
+except ImportError:
+    _msvcrt = None
 
 logger = logging.getLogger(__name__)
 
@@ -98,8 +110,43 @@ class PITStore:
         self.root_dir = os.path.abspath(root_dir or os.environ.get("PIT_STORE_DIR", "").strip() or DEFAULT_PIT_DIR)
         self.db_path = os.path.join(self.root_dir, "pit_meta.db")
         self.bars_dir = os.path.join(self.root_dir, "bars_daily")
-        self._write_lock = threading.Lock()
+        self._write_lock = threading.RLock()
         self._initialized = False
+
+    @contextmanager
+    def _interprocess_lock(self, timeout: float = 60.0) -> Iterator[None]:
+        """线程可重入 + 跨进程文件锁，防止多进程并发读写 Parquet 造成覆盖丢失或权限冲突。"""
+        with self._write_lock:
+            os.makedirs(self.bars_dir, exist_ok=True)
+            lock_path = os.path.join(self.bars_dir, ".pit_bars.lock")
+            with open(lock_path, "a+b") as fh:
+                deadline = time.monotonic() + max(1.0, float(timeout))
+                acquired = False
+                while True:
+                    try:
+                        if _fcntl is not None:
+                            _fcntl.flock(fh.fileno(), _fcntl.LOCK_EX | _fcntl.LOCK_NB)
+                        elif _msvcrt is not None:
+                            fh.seek(0)
+                            _msvcrt.locking(fh.fileno(), _msvcrt.LK_NBLCK, 1)
+                        acquired = True
+                        break
+                    except (OSError, BlockingIOError):
+                        if time.monotonic() >= deadline:
+                            raise TimeoutError(f"Acquire PIT Parquet lock timeout after {timeout}s: {lock_path}")
+                        time.sleep(0.05)
+                try:
+                    yield
+                finally:
+                    if acquired:
+                        try:
+                            if _fcntl is not None:
+                                _fcntl.flock(fh.fileno(), _fcntl.LOCK_UN)
+                            elif _msvcrt is not None:
+                                fh.seek(0)
+                                _msvcrt.locking(fh.fileno(), _msvcrt.LK_UNLCK, 1)
+                        except OSError:
+                            pass
 
     def exists(self) -> bool:
         return os.path.exists(self.db_path)
@@ -361,7 +408,7 @@ class PITStore:
 
         years = work["trade_date"].str.slice(0, 4).astype(int)
         total_written = 0
-        with self._write_lock:
+        with self._interprocess_lock():
             for yr, grp in work.groupby(years):
                 path = self._year_parquet_path(int(yr))
                 if os.path.exists(path):
@@ -371,10 +418,10 @@ class PITStore:
                     merged = grp.copy()
                 merged = merged.drop_duplicates(subset=["trade_date", "code"], keep="last")
                 merged = merged.sort_values(["trade_date", "code"]).reset_index(drop=True)
-                tmp_path = f"{path}.{os.getpid()}.tmp.parquet"
+                tmp_path = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp.parquet"
                 try:
                     merged.to_parquet(tmp_path, index=False, compression="snappy")
-                    os.replace(tmp_path, path)
+                    atomic_replace(tmp_path, path)
                 except BaseException:
                     if os.path.exists(tmp_path):
                         try:
@@ -402,16 +449,17 @@ class PITStore:
                     req_cols.insert(0, key_c)
         code_set = {_norm_code(c) for c in codes} if codes else None
         parts: List[pd.DataFrame] = []
-        for _, path in files:
-            part = pd.read_parquet(path, columns=req_cols)
-            if start_date:
-                part = part[part["trade_date"] >= str(start_date)[:10]]
-            if end_date:
-                part = part[part["trade_date"] <= str(end_date)[:10]]
-            if code_set is not None:
-                part = part[part["code"].isin(code_set)]
-            if not part.empty:
-                parts.append(part)
+        with self._interprocess_lock():
+            for _, path in files:
+                part = pd.read_parquet(path, columns=req_cols)
+                if start_date:
+                    part = part[part["trade_date"] >= str(start_date)[:10]]
+                if end_date:
+                    part = part[part["trade_date"] <= str(end_date)[:10]]
+                if code_set is not None:
+                    part = part[part["code"].isin(code_set)]
+                if not part.empty:
+                    parts.append(part)
         if not parts:
             return pd.DataFrame(columns=list(columns or BAR_COLUMNS))
         return pd.concat(parts, ignore_index=True)
@@ -951,10 +999,13 @@ class PITStore:
 
 
 _DEFAULT_STORE: Optional[PITStore] = None
+_DEFAULT_STORE_LOCK = threading.Lock()
 
 
 def get_default_pit_store() -> PITStore:
     global _DEFAULT_STORE
     if _DEFAULT_STORE is None:
-        _DEFAULT_STORE = PITStore()
+        with _DEFAULT_STORE_LOCK:
+            if _DEFAULT_STORE is None:
+                _DEFAULT_STORE = PITStore()
     return _DEFAULT_STORE

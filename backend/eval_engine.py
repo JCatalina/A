@@ -192,13 +192,14 @@ def _eligible_quality(code: str, df: pd.DataFrame) -> bool:
     return quality["accepted"]
 
 
-def eval_one_stock(args: Tuple[str, pd.DataFrame, Dict[str, float], int, int, int]) -> List[Dict[str, Any]]:
+def eval_one_stock(args: Tuple[Any, ...]) -> List[Dict[str, Any]]:
     """
     对单只股票做滚动点时间评估。
-    args = (code, df_daily_full, index_close_by_date, warmup, step, max_h)
+    args = (code, df_daily_full, index_close_by_date, warmup, step, max_h[, index_open_by_date])
     返回每个评估日的记录列表。
     """
-    code, df_full, idx_close, warmup, step, max_h = args
+    code, df_full, idx_close, warmup, step, max_h = args[:6]
+    idx_open: Dict[str, float] = args[6] if len(args) > 6 and isinstance(args[6], dict) else {}
     records: List[Dict[str, Any]] = []
     if not _eligible_quality(code, df_full):
         return records
@@ -279,8 +280,8 @@ def eval_one_stock(args: Tuple[str, pd.DataFrame, Dict[str, float], int, int, in
             "weekly_trend": pred.get("weekly_trend_text"),
         }
 
-        # ---- 固定期限 mark-to-market (扣估算双向成本)，不是可执行退出收益 ----
-        idx_e = idx_close.get(dates[e])
+        # ---- 固定期限 mark-to-market (扣估算双向成本)，超额收益统一按 open[e] -> close[e+h] 净超额对齐 ----
+        idx_e = idx_open.get(dates[e]) or idx_close.get(dates[e])
         for h in HORIZONS:
             x = e + h
             if x >= n or not fillable:
@@ -288,9 +289,10 @@ def eval_one_stock(args: Tuple[str, pd.DataFrame, Dict[str, float], int, int, in
                 rec[f"exc_{h}"] = None
                 continue
             gross = (closes[x] - entry) / entry * 100
-            rec[f"ret_{h}"] = round(gross - COST_PCT, 2)
+            net_ret = gross - COST_PCT
+            rec[f"ret_{h}"] = round(net_ret, 2)
             idx_x = idx_close.get(dates[x])
-            rec[f"exc_{h}"] = round(gross - (idx_x - idx_e) / idx_e * 100, 2) if (idx_e and idx_x) else None
+            rec[f"exc_{h}"] = round(net_ret - (idx_x - idx_e) / idx_e * 100, 2) if (idx_e and idx_x) else None
 
         # ---- 路径依赖: 交易计划止损 (10 日) ----
         sl = plan.get("stop_loss")
@@ -423,29 +425,39 @@ class EvalEngine:
                     progress(f"fetched {code}: {len(df)} bars")
         return out
 
-    def fetch_index_close(self) -> Dict[str, float]:
+    def fetch_index_prices(self) -> Tuple[Dict[str, float], Dict[str, float]]:
         if self.index_engine is None:
-            return {}
+            return {}, {}
         try:
             df = self.index_engine.fetch_index_kline(self.index_symbol, scale="240", count=self.bars + 50)
             if df.empty:
-                return {}
-            return {str(d).split(" ")[0]: float(c) for d, c in zip(df["date"], df["close"])}
+                return {}, {}
+            closes = {str(d).split(" ")[0]: float(c) for d, c in zip(df["date"], df["close"])}
+            opens = (
+                {str(d).split(" ")[0]: float(o) for d, o in zip(df["date"], df["open"])}
+                if "open" in df.columns
+                else {}
+            )
+            return closes, opens
         except Exception as e:
             logger.warning(f"fetch index failed: {e}")
-            return {}
+            return {}, {}
+
+    def fetch_index_close(self) -> Dict[str, float]:
+        idx_close, _ = self.fetch_index_prices()
+        return idx_close
 
     # ---------------- 运行 ----------------
     def run(self, codes: List[str], workers: int = 4,
             progress: Optional[Callable[[str], None]] = None) -> Dict[str, Any]:
         t0 = time.time()
         data = self.fetch_universe(codes, progress=progress)
-        idx_close = self.fetch_index_close()
+        idx_close, idx_open = self.fetch_index_prices()
         if progress:
             progress(f"universe ready: {len(data)} stocks with >= {self.warmup + self.max_h + 2} bars")
 
         # 1) 点时间流水线评估 (CPU 密集, 多进程)
-        tasks = [(code, df, idx_close, self.warmup, self.step, self.max_h) for code, df in data.items()]
+        tasks = [(code, df, idx_close, self.warmup, self.step, self.max_h, idx_open) for code, df in data.items()]
         records: List[Dict[str, Any]] = []
         if workers > 1 and len(tasks) > 1:
             with ProcessPoolExecutor(max_workers=workers) as ex:

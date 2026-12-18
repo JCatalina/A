@@ -688,8 +688,21 @@ class VolumePulseEngine:
         self._stale_cache: Optional[Dict[str, Any]] = None
         self._replay_cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
 
+    @staticmethod
+    def _validate_trade_date(trade_date: str) -> str:
+        s = str(trade_date or "").strip()
+        if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", s):
+            raise ValueError(f"Invalid trade_date: {trade_date!r}")
+        datetime.strptime(s, "%Y-%m-%d")
+        return s
+
     def _pulse_disk_path(self, trade_date: str) -> str:
-        return os.path.join(self.cache_dir, f"volume_pulse_{trade_date}.json")
+        safe_d = self._validate_trade_date(trade_date)
+        base = os.path.realpath(self.cache_dir)
+        target = os.path.realpath(os.path.join(base, f"volume_pulse_{safe_d}.json"))
+        if os.path.commonpath([base, target]) != base:
+            raise ValueError(f"Invalid pulse path: {trade_date!r}")
+        return target
 
     def archived_pulse_dates(self) -> List[str]:
         """扫描本地已落盘的量价脉搏收盘快照日期，降序排列。"""
@@ -795,8 +808,8 @@ class VolumePulseEngine:
     ) -> Dict[str, Any]:
         """构建五指数完整分时量价脉搏快照；target_date 非空时优先读本地存档，其次拉 800 根 5m K 线截断重算。"""
         now_dt = now_sh or datetime.now(SHANGHAI_TZ)
-        d = str(target_date).strip()[:10] if target_date else None
-        if d:
+        if target_date is not None and str(target_date).strip():
+            d = self._validate_trade_date(target_date)
             return self._build_replay(d, force=force, now_dt=now_dt)
 
         ttl = self._ttl_seconds(now_dt)

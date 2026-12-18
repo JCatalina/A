@@ -24,6 +24,7 @@ import os
 import threading
 import time
 
+from core.cn_calendar import now_cn
 from core.http_client import throttled_request
 from typing import Dict, List, Optional, Any
 
@@ -401,7 +402,7 @@ class IceEngine:
             logger.warning(f"Ice live sentiment fetch failed: {e}")
         # 权威涨停/跌停家数: 涨跌分布的 10/11 桶会把 20cm 未涨停股计入(高估), 池口径更准
         try:
-            ymd = time.strftime("%Y%m%d")
+            ymd = now_cn().strftime("%Y%m%d")
             zt_url = (
                 "https://push2ex.eastmoney.com/getTopicZTPool?ut=7eea3edcaed734bea9cbfc24409ed989"
                 f"&dpt=wz.ztzt&Pageindex=0&pagesize=1&sort=fbt%3Aasc&date={ymd}"

@@ -10,8 +10,13 @@ services:
       APP_HOST: 0.0.0.0
       APP_PORT: 8000
       APP_AUTH_USER: ${APP_AUTH_USER:-lwj}
+      # 生产/非回环部署必须通过环境变量或 .env 注入 APP_AUTH_PASSWORD 或 APP_AUTH_PASS_SALT（否则启动会被拒绝）
       APP_AUTH_PASS_SALT: ${APP_AUTH_PASS_SALT:-}
       APP_AUTH_PASSWORD: ${APP_AUTH_PASSWORD:-}
       APP_AUTH_SECRET: ${APP_AUTH_SECRET:-}
+    security_opt:
+      - no-new-privileges:true
     volumes:
+      # 注意: 容器以非 root 用户 (UID/GID=1000) 运行，Linux 宿主机请确保 ./backend/cache 与 ./backend/data 属主可写 (chown -R 1000:1000)
       - ./backend/cache:/app/backend/cache
+      - ./backend/data:/app/backend/data

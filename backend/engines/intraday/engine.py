@@ -90,7 +90,11 @@ class IntradaySentimentEngine:
         return val
 
     def _disk_path(self, name: str) -> str:
-        return os.path.join(self.cache_dir, name)
+        base = os.path.realpath(self.cache_dir)
+        target = os.path.realpath(os.path.join(base, name))
+        if os.path.commonpath([base, target]) != base:
+            raise ValueError(f"Invalid intraday cache path: {name!r}")
+        return target
 
     def _disk_load(self, path: str) -> Optional[Any]:
         if not os.path.exists(path):

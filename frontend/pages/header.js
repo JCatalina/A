@@ -2,6 +2,7 @@
  * 全局顶部栏控制器：三大指数行情条、个股检索下拉、盘后全市场扫描与跨页 Tab 触发
  */
 import { escapeHtml } from "../core/format.js";
+import { handleUnauthorized } from "../core/api.js";
 import { store, emit, on, navigateToStock, navigateToMacroIndex, setSelectedDate } from "../core/store.js";
 import { registerGlobal } from "../core/poller.js";
 import { initGlobalWatchlist } from "../core/watchlist.js";
@@ -93,6 +94,11 @@ export async function loadTradingDates(force = false) {
     renderDateDropdown();
     try {
         const res = await fetch("/api/market/trading-dates?limit=30");
+        if (res.status === 401) {
+            handleUnauthorized();
+            return;
+        }
+        if (!res.ok) return;
         const json = await res.json();
         const data = json?.data;
         if (json?.status === "success" && data && Array.isArray(data.dates)) {
@@ -113,6 +119,11 @@ export async function loadMarketIndices() {
     marketIndicesLoading = true;
     try {
         const res = await fetch("/api/market/indices");
+        if (res.status === 401) {
+            handleUnauthorized();
+            return;
+        }
+        if (!res.ok) return;
         const json = await res.json();
         if (json.data) {
             const container = document.getElementById("marketTicker");
@@ -174,7 +185,8 @@ export function renderGlobalStyleBar(data) {
     }
     if (spreadEl) {
         const sc = data.style_compare || {};
-        const tone = sc.tone || "neutral";
+        const rawTone = String(sc.tone || "neutral");
+        const tone = ["neutral", "growth", "defense", "attack", "balanced"].includes(rawTone) ? rawTone : "neutral";
         spreadEl.className = `gsb-spread-pill tone-${tone}`;
         const replaySuffix = store.selectedDate ? " · 实时参考" : "";
         if (sc.available && sc.spread_pct != null) {
@@ -193,6 +205,11 @@ export async function loadGlobalStyleBar() {
     globalStyleLoading = true;
     try {
         const res = await fetch("/api/market/global-style");
+        if (res.status === 401) {
+            handleUnauthorized();
+            return;
+        }
+        if (!res.ok) return;
         const json = await res.json();
         if (json?.status === "success" && json.data) {
             renderGlobalStyleBar(json.data);
@@ -238,6 +255,16 @@ export async function triggerMarketScan() {
 
     try {
         const startRes = await fetch("/api/screener/run?strategy=ALL&limit=120", { method: "POST" });
+        if (startRes.status === 401) {
+            handleUnauthorized();
+            finish(false);
+            return;
+        }
+        if (!startRes.ok) {
+            console.warn("Scan start rejected:", startRes.status);
+            finish(false);
+            return;
+        }
         const startJson = await startRes.json().catch(() => ({}));
         if (startJson.status === "running") {
             sawRunning = true;
@@ -247,6 +274,15 @@ export async function triggerMarketScan() {
             polls += 1;
             try {
                 const res = await fetch("/api/screener/status");
+                if (res.status === 401) {
+                    handleUnauthorized();
+                    finish(false);
+                    return;
+                }
+                if (!res.ok) {
+                    finish(false);
+                    return;
+                }
                 const st = await res.json();
                 if (st.is_scanning || st.progress > 0) sawRunning = true;
 

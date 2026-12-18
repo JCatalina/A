@@ -13,14 +13,16 @@ logger = logging.getLogger("A-Stock-Quant-Server")
 
 router = APIRouter(tags=["macro"])
 
+CNIndexSymbol = Literal["sh000001", "sz399001", "sz399006", "sh000688"]
 USIndexSymbol = Literal["usdji", "usinx", "usixic", "usndx"]
+_DATE_PATTERN = r"^\d{4}-\d{2}-\d{2}$"
 
 
 @router.get("/api/index/analysis")
 def get_index_macro_analysis(
-    symbol: str = Query("sh000001", description="指数代码: sh000001, sz399001, sz399006, sh000688"),
+    symbol: CNIndexSymbol = Query("sh000001", description="指数代码: sh000001, sz399001, sz399006, sh000688"),
     scale: Literal["30", "60", "240", "1200"] = Query("240", description="K线周期: 30, 60, 240, 1200"),
-    date: Optional[str] = Query(None, description="可选历史交易日 YYYY-MM-DD（点时间截断回放）"),
+    date: Optional[str] = Query(None, pattern=_DATE_PATTERN, description="可选历史交易日 YYYY-MM-DD（点时间截断回放）"),
 ):
     """获取大盘指数多周期深度研判数据（含30分/60分/日K/周K、支撑压力、核心结论）"""
     res = services.index_engine.analyze_index_macro(symbol, scale=scale, asof_date=date)
@@ -31,10 +33,10 @@ def get_index_macro_analysis(
 
 @router.get("/api/index/ice")
 def get_index_ice_rebound(
-    symbol: Literal["sh000001", "sz399001", "sz399006", "sh000688"] = Query(
+    symbol: CNIndexSymbol = Query(
         "sh000001", description="指数代码: 每个指数使用各自独立的历史校准表"
     ),
-    date: Optional[str] = Query(None, description="可选历史交易日 YYYY-MM-DD（点时间回放）"),
+    date: Optional[str] = Query(None, pattern=_DATE_PATTERN, description="可选历史交易日 YYYY-MM-DD（点时间回放）"),
 ):
     """大盘冰点反弹概率: 该指数自身历史的分箱校准(近250日相对冰度) + 当日情绪面快照"""
     return services.ice_engine.predict(symbol, asof_date=date)
@@ -46,9 +48,9 @@ def get_index_resonance(force: bool = Query(False, description="是否跳过短T
     try:
         data = services.resonance_engine.build(force=force)
         return {"status": "success", "data": data}
-    except Exception as e:
+    except Exception:
         logger.exception("index resonance failed")
-        return JSONResponse(status_code=500, content={"status": "error", "message": str(e)})
+        return JSONResponse(status_code=500, content={"status": "error", "message": "服务内部异常，请稍后重试"})
 
 
 @router.get("/api/index/rebound-picks")
@@ -57,37 +59,41 @@ def get_rebound_picks(force: bool = Query(False, description="是否跳过短TTL
     try:
         data = services.rebound_picks_engine.build(force=force)
         return {"status": "success", "data": data}
-    except Exception as e:
+    except Exception:
         logger.exception("rebound picks failed")
-        return JSONResponse(status_code=500, content={"status": "error", "message": str(e)})
+        return JSONResponse(status_code=500, content={"status": "error", "message": "服务内部异常，请稍后重试"})
 
 
 @router.get("/api/index/volume-pulse")
 def get_index_volume_pulse(
     force: bool = Query(False, description="是否跳过短TTL缓存强制重算五指数分时量价脉搏"),
-    date: Optional[str] = Query(None, description="可选历史交易日 YYYY-MM-DD（优先读取盘后存档，次选5m窗口截断重算）"),
+    date: Optional[str] = Query(None, pattern=_DATE_PATTERN, description="可选历史交易日 YYYY-MM-DD（优先读取盘后存档，次选5m窗口截断重算）"),
 ):
     """五指数分时量价脉搏: 去U型同时段中位基线、拉升/下跌带量比与连续波段诊断（上证/深成/创指/科创50/中证1000）"""
     try:
         data = services.volume_pulse_engine.build(force=force, target_date=date)
         return {"status": "success", "data": data}
-    except Exception as e:
+    except ValueError:
+        return JSONResponse(status_code=400, content={"status": "error", "message": "无效的日期参数"})
+    except Exception:
         logger.exception("volume pulse failed")
-        return JSONResponse(status_code=500, content={"status": "error", "message": str(e)})
+        return JSONResponse(status_code=500, content={"status": "error", "message": "服务内部异常，请稍后重试"})
 
 
 @router.get("/api/index/bottom-signal")
 def get_index_bottom_signal(
     force: bool = Query(False, description="是否跳过短TTL缓存强制重算周期底部与点火信号"),
-    date: Optional[str] = Query(None, description="可选历史交易日 YYYY-MM-DD（点时间截断回放）"),
+    date: Optional[str] = Query(None, pattern=_DATE_PATTERN, description="可选历史交易日 YYYY-MM-DD（点时间截断回放）"),
 ):
     """周期底部蛛丝马迹与阶梯建仓雷达 (政策底锚定 -> T-1市场底前夜左侧蛛丝马迹 -> T+0突发标志性点火)"""
     try:
         data = services.bottom_signal_engine.build(asof_date=date, force=force)
         return {"status": "success", "data": data}
-    except Exception as e:
+    except ValueError:
+        return JSONResponse(status_code=400, content={"status": "error", "message": "无效的日期参数"})
+    except Exception:
         logger.exception("bottom signal failed")
-        return JSONResponse(status_code=500, content={"status": "error", "message": str(e)})
+        return JSONResponse(status_code=500, content={"status": "error", "message": "服务内部异常，请稍后重试"})
 
 
 @router.get("/api/us/index/analysis")
@@ -125,14 +131,14 @@ def get_global_style_bar(force: bool = Query(False, description="是否跳过短
     try:
         data = services.global_style_engine.get_snapshot(force=force)
         return {"status": "success", "data": data}
-    except Exception as e:
+    except Exception:
         logger.exception("global style bar failed")
-        return JSONResponse(status_code=500, content={"status": "error", "message": str(e)})
+        return JSONResponse(status_code=500, content={"status": "error", "message": "服务内部异常，请稍后重试"})
 
 
 @router.get("/api/atlas/picks")
 def get_atlas_picks(
-    date: Optional[str] = Query(None, description="可选历史交易日 YYYY-MM-DD（点时间截断复盘）"),
+    date: Optional[str] = Query(None, pattern=_DATE_PATTERN, description="可选历史交易日 YYYY-MM-DD（点时间截断复盘）"),
     min_float_yi: float = Query(50.0, ge=0, description="最低流通市值门槛(亿元，默认50)"),
     min_amount_yi: float = Query(5.0, ge=0, description="最低当日成交额门槛(亿元，默认5)"),
     pattern: Literal["ALL", "1-1", "2-2", "REVERSAL", "BREAKOUT", "ACCUM"] = Query("ALL", description="攻击图谱类型筛选"),
@@ -148,9 +154,11 @@ def get_atlas_picks(
             pattern=pattern,
         )
         return {"status": "success", "data": data}
-    except Exception as e:
+    except ValueError:
+        return JSONResponse(status_code=400, content={"status": "error", "message": "无效的日期参数"})
+    except Exception:
         logger.exception("atlas picks failed")
-        return JSONResponse(status_code=500, content={"status": "error", "message": str(e)})
+        return JSONResponse(status_code=500, content={"status": "error", "message": "服务内部异常，请稍后重试"})
 
 
 @router.get("/api/atlas/backtest")
@@ -159,7 +167,7 @@ def get_atlas_backtest(force: bool = Query(False, description="是否跳过缓�
     try:
         data = services.atlas_picker_engine.get_backtest(force=force)
         return {"status": "success", "data": data}
-    except Exception as e:
+    except Exception:
         logger.exception("atlas backtest failed")
-        return JSONResponse(status_code=500, content={"status": "error", "message": str(e)})
+        return JSONResponse(status_code=500, content={"status": "error", "message": "服务内部异常，请稍后重试"})
 

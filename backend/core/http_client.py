@@ -91,10 +91,11 @@ class HostCircuitBreaker:
     def __init__(self, failure_threshold: int = 5, recovery_timeout: float = 30.0) -> None:
         self.failure_threshold = max(1, int(failure_threshold))
         self.recovery_timeout = max(1.0, float(recovery_timeout))
+        self.probe_timeout = max(self.recovery_timeout, 30.0)
         self._lock = threading.Lock()
         self._failures: Dict[str, int] = {}
         self._opened_until: Dict[str, float] = {}
-        self._half_open_probe: Dict[str, bool] = {}
+        self._half_open_probe: Dict[str, float] = {}
 
     def _bucket(self, url: str) -> str:
         bucket, _, _ = HostRateLimiter._bucket_and_rule(url)
@@ -109,11 +110,18 @@ class HostCircuitBreaker:
                 return True, bucket, 0.0
             if now < until:
                 return False, bucket, until - now
-            # 熔断窗口到期 -> 半开状态，仅放行 1 个并发探针
-            if self._half_open_probe.get(bucket, False):
+            # 熔断窗口到期 -> 半开状态，仅放行 1 个并发探针（超时自动自愈防永久锁死）
+            probe_ts = self._half_open_probe.get(bucket)
+            if probe_ts is not None and (now - probe_ts) < self.probe_timeout:
                 return False, bucket, 1.0
-            self._half_open_probe[bucket] = True
+            self._half_open_probe[bucket] = now
             return True, bucket, 0.0
+
+    def release_probe(self, url: str) -> None:
+        """半开探针异常/取消未结算时释放探针锁，防止域名桶永久卡死。"""
+        bucket = self._bucket(url)
+        with self._lock:
+            self._half_open_probe.pop(bucket, None)
 
     def record_success(self, url: str) -> None:
         bucket = self._bucket(url)
@@ -126,7 +134,7 @@ class HostCircuitBreaker:
         bucket = self._bucket(url)
         now = time.monotonic()
         with self._lock:
-            was_half_open = self._half_open_probe.pop(bucket, False)
+            was_half_open = self._half_open_probe.pop(bucket, None) is not None
             cnt = self._failures.get(bucket, 0) + 1
             self._failures[bucket] = cnt
             if was_half_open or cnt >= self.failure_threshold:
@@ -222,15 +230,20 @@ def get_http_health_snapshot() -> Dict[str, Dict[str, Any]]:
 
 
 class _RequestProbe:
-    """单次 HTTP 请求健康采样探针（用于在未抛异常的 HTTP 4xx/5xx 时标记失败）"""
+    """单次 HTTP 请求健康采样探针（用于在未抛异常的 HTTP 4xx/5xx 时区分熔断与非熔断错误）"""
 
-    __slots__ = ("_err",)
+    __slots__ = ("_err", "_client_err")
 
     def __init__(self) -> None:
         self._err: Optional[str] = None
+        self._client_err: Optional[str] = None
 
     def mark_error(self, msg: str = "http_error") -> None:
         self._err = str(msg or "http_error")[:160]
+
+    def mark_client_error(self, msg: str = "http_4xx") -> None:
+        """标记普通 4xx 客户端错误（如 404），释放半开探针但不计入全域名熔断失败。"""
+        self._client_err = str(msg or "http_4xx")[:160]
 
 
 @contextmanager
@@ -241,20 +254,30 @@ def throttled_request(url: str) -> Iterator[_RequestProbe]:
         raise CircuitOpenError(f"Circuit open for {bucket} ({wait_rem:.1f}s remaining)")
     t0 = time.monotonic()
     probe = _RequestProbe()
-    with _HOST_LIMITER.acquire(url):
-        try:
-            yield probe
-            elapsed_ms = (time.monotonic() - t0) * 1000.0
-            if probe._err is not None:
+    settled = False
+    try:
+        with _HOST_LIMITER.acquire(url):
+            try:
+                yield probe
+                elapsed_ms = (time.monotonic() - t0) * 1000.0
+                if probe._err is not None:
+                    _CIRCUIT_BREAKER.record_failure(url)
+                    _HEALTH_TRACKER.record(url, False, elapsed_ms, probe._err)
+                elif probe._client_err is not None:
+                    _CIRCUIT_BREAKER.release_probe(url)
+                    _HEALTH_TRACKER.record(url, False, elapsed_ms, probe._client_err)
+                else:
+                    _CIRCUIT_BREAKER.record_success(url)
+                    _HEALTH_TRACKER.record(url, True, elapsed_ms)
+                settled = True
+            except Exception as exc:
                 _CIRCUIT_BREAKER.record_failure(url)
-                _HEALTH_TRACKER.record(url, False, elapsed_ms, probe._err)
-            else:
-                _CIRCUIT_BREAKER.record_success(url)
-                _HEALTH_TRACKER.record(url, True, elapsed_ms)
-        except Exception as exc:
-            _CIRCUIT_BREAKER.record_failure(url)
-            _HEALTH_TRACKER.record(url, False, (time.monotonic() - t0) * 1000.0, str(exc))
-            raise
+                _HEALTH_TRACKER.record(url, False, (time.monotonic() - t0) * 1000.0, str(exc))
+                settled = True
+                raise
+    finally:
+        if not settled:
+            _CIRCUIT_BREAKER.release_probe(url)
 
 
 class ThreadLocalHttpClient:
@@ -296,12 +319,20 @@ class ThreadLocalHttpClient:
         eff_timeout = timeout if timeout is not None else self.default_timeout
         for i in range(max(1, attempts)):
             try:
+                client_err_code: Optional[int] = None
                 with throttled_request(url) as probe:
                     r = sess.get(url, params=params, timeout=eff_timeout, headers=headers)
-                    if r.status_code >= 400:
+                    if r.status_code == 429 or r.status_code >= 500:
                         probe.mark_error(f"HTTP {r.status_code}")
                         raise requests.HTTPError(f"HTTP {r.status_code}")
-                    return r.json()
+                    if r.status_code >= 400:
+                        probe.mark_client_error(f"HTTP {r.status_code}")
+                        client_err_code = r.status_code
+                    else:
+                        return r.json()
+                if client_err_code is not None:
+                    logger.warning("http json client error %s: HTTP %s", url[:80], client_err_code)
+                    return None
             except CircuitOpenError as e:
                 logger.warning("http json fast-fail (circuit open) %s: %s", url[:80], e)
                 return None
@@ -324,14 +355,22 @@ class ThreadLocalHttpClient:
         eff_timeout = timeout if timeout is not None else self.default_timeout
         for i in range(max(1, attempts)):
             try:
+                client_err_code: Optional[int] = None
                 with throttled_request(url) as probe:
                     r = sess.get(url, timeout=eff_timeout, headers=headers)
-                    if r.status_code >= 400:
+                    if r.status_code == 429 or r.status_code >= 500:
                         probe.mark_error(f"HTTP {r.status_code}")
                         raise requests.HTTPError(f"HTTP {r.status_code}")
-                    if encoding:
-                        r.encoding = encoding
-                    return r.text
+                    if r.status_code >= 400:
+                        probe.mark_client_error(f"HTTP {r.status_code}")
+                        client_err_code = r.status_code
+                    else:
+                        if encoding:
+                            r.encoding = encoding
+                        return r.text
+                if client_err_code is not None:
+                    logger.warning("http text client error %s: HTTP %s", url[:80], client_err_code)
+                    return None
             except CircuitOpenError as e:
                 logger.warning("http text fast-fail (circuit open) %s: %s", url[:80], e)
                 return None

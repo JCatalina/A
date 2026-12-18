@@ -25,6 +25,8 @@ INTRADAY_WARM_INTERVAL = 60
 OFFHOURS_WARM_INTERVAL = 600
 AUTO_SCAN_LIMIT = 240
 POSTCLOSE_CALIB_RETRY_BACKOFF = 600
+POSTCLOSE_DEFAULT_RETRY_BACKOFF = 300
+POSTCLOSE_MAX_RETRIES = 3
 HOLIDAYS = CN_HOLIDAYS
 NEWS_WARM_INTERVAL = 180
 
@@ -71,6 +73,8 @@ class RefreshScheduler(threading.Thread):
         self._preopen_journal_date: Optional[date] = None
         self._pit_gap_date: Optional[date] = None
         self._calib_fail_ts = 0.0
+        self._state_lock = threading.Lock()
+        self._postclose_fail_meta: Dict[str, Tuple[date, float, int]] = {}
         self._stop = threading.Event()
         self._intraday_jobs: List[JobEntry] = []
         self._intraday_slow_jobs: List[JobEntry] = []
@@ -157,18 +161,25 @@ class RefreshScheduler(threading.Thread):
             return
 
         if now.time() >= POST_CLOSE_TIME and not in_startup_grace:
-            if self._scan_date != today:
+            if self._can_launch_postclose("scan", "_scan_date", today, POSTCLOSE_DEFAULT_RETRY_BACKOFF):
                 self._launch_auto_scan(today)
-            if self._calib_date != today and time.time() - self._calib_fail_ts >= POSTCLOSE_CALIB_RETRY_BACKOFF:
+            if self._can_launch_postclose("calib", "_calib_date", today, POSTCLOSE_CALIB_RETRY_BACKOFF):
                 self._launch_postclose_calib(today)
-            if self._report_date != today:
+            if self._can_launch_postclose("report", "_report_date", today, POSTCLOSE_DEFAULT_RETRY_BACKOFF):
                 self._launch_postclose_report(today)
-            if self._smart_money_date != today:
+            if self._can_launch_postclose("smart_money", "_smart_money_date", today, POSTCLOSE_DEFAULT_RETRY_BACKOFF):
                 self._launch_postclose_smart_money(today)
-            if now.time() >= dtime(18, 5) and self._pit_gap_date != today:
+            if now.time() >= dtime(18, 5) and self._can_launch_postclose("pit_gap", "_pit_gap_date", today, POSTCLOSE_DEFAULT_RETRY_BACKOFF):
                 self._launch_pit_gap_fill(today)
-            if self.report is None and self.signal_journal is not None and self._maintenance_date != today:
-                self._maintenance_date = today
+            with self._state_lock:
+                should_maint = (
+                    self.report is None
+                    and self.signal_journal is not None
+                    and self._maintenance_date != today
+                )
+                if should_maint:
+                    self._maintenance_date = today
+            if should_maint:
                 threading.Thread(
                     target=lambda d=today: self._run_postclose_maintenance(d),
                     name="postclose-maintenance",
@@ -278,45 +289,84 @@ class RefreshScheduler(threading.Thread):
             except Exception as e:
                 logger.warning(f"Scheduler warm ice failed {sym}: {e}")
 
+    def _can_launch_postclose(self, task_key: str, attr_name: str, target_day: date, backoff: float) -> bool:
+        now_ts = time.time()
+        with self._state_lock:
+            if getattr(self, attr_name) == target_day:
+                return False
+            if task_key == "calib" and (now_ts - self._calib_fail_ts) < backoff:
+                return False
+            meta = self._postclose_fail_meta.get(task_key)
+            if meta is not None:
+                f_day, f_ts, f_cnt = meta
+                if f_day == target_day:
+                    if f_cnt >= POSTCLOSE_MAX_RETRIES:
+                        return False
+                    if (now_ts - f_ts) < backoff:
+                        return False
+            return True
+
+    def _mark_postclose_failure(self, task_key: str, attr_name: str, target_day: date) -> None:
+        now_ts = time.time()
+        with self._state_lock:
+            if getattr(self, attr_name) == target_day:
+                setattr(self, attr_name, None)
+            prev = self._postclose_fail_meta.get(task_key)
+            prev_cnt = prev[2] if (prev is not None and prev[0] == target_day) else 0
+            self._postclose_fail_meta[task_key] = (target_day, now_ts, prev_cnt + 1)
+            if task_key == "calib":
+                self._calib_fail_ts = now_ts
+
     def _launch_pit_gap_fill(self, target_day: date) -> None:
         """18:05 后（BaoStock 收盘数据就绪）检测本地 PIT 库缺口并自动增量补齐，未初始化 PIT 库时静默跳过。"""
-        self._pit_gap_date = target_day
+        with self._state_lock:
+            self._pit_gap_date = target_day
 
         def _run() -> None:
             try:
+                if self._stop.is_set():
+                    return
                 from core.pit_baostock import run_incremental_gap_fill
                 from core.pit_store import get_default_pit_store
                 store = get_default_pit_store()
                 if not store.exists():
                     return
                 res = run_incremental_gap_fill(store, end_date=target_day.isoformat())
-                if res.get("status") == "ok":
+                status = res.get("status")
+                if status == "ok":
                     logger.info(
                         "PIT incremental gap-fill finished: dates=%s rows=%s",
                         res.get("missing_dates"), res.get("rows_written"),
                     )
+                elif status in ("partial_error", "error"):
+                    logger.warning("PIT incremental gap-fill incomplete (status=%s); scheduling backoff retry", status)
+                    self._mark_postclose_failure("pit_gap", "_pit_gap_date", target_day)
             except Exception as e:
                 logger.warning("PIT incremental gap-fill failed: %s", e)
+                self._mark_postclose_failure("pit_gap", "_pit_gap_date", target_day)
 
         threading.Thread(target=_run, name="pit-gap-fill", daemon=True).start()
 
     def _launch_auto_scan(self, scan_day: date) -> None:
-        self._scan_date = scan_day
+        with self._state_lock:
+            self._scan_date = scan_day
 
         def _run():
             try:
+                if self._stop.is_set():
+                    return
                 logger.info(f"Auto market scan start (date={scan_day}, limit={AUTO_SCAN_LIMIT})")
                 self.scanner.scan_market("ALL", limit_stocks=AUTO_SCAN_LIMIT)
                 logger.info("Auto market scan finished")
             except Exception as e:
                 logger.warning(f"Auto market scan failed: {e}")
-                if self._scan_date == scan_day:
-                    self._scan_date = None
+                self._mark_postclose_failure("scan", "_scan_date", scan_day)
 
         threading.Thread(target=_run, name="auto-scan", daemon=True).start()
 
     def _launch_postclose_calib(self, calib_day: date) -> None:
-        self._calib_date = calib_day
+        with self._state_lock:
+            self._calib_date = calib_day
 
         def _run():
             failed = False
@@ -327,13 +377,17 @@ class RefreshScheduler(threading.Thread):
                 logger.warning("%s failed: %s", what, exc)
 
             try:
+                if self._stop.is_set():
+                    return
                 logger.info(f"Post-close ice calibration start (date={calib_day})")
                 for sym in INDEX_SYMBOLS:
+                    if self._stop.is_set():
+                        return
                     try:
                         self.ice.calibrate(sym)
                     except Exception as e:
                         _note_failure(f"Ice calibration {sym}", e)
-                if self.factor is not None:
+                if self.factor is not None and not self._stop.is_set():
                     try:
                         # 确保盘后 15:15 之后再执行增量补拉，避免 15:05 上游日K未落全抢跑
                         cur_cn = now_cn()
@@ -341,14 +395,17 @@ class RefreshScheduler(threading.Thread):
                             ready_dt = datetime.combine(calib_day, dtime(15, 15))
                             wait_s = (ready_dt - cur_cn).total_seconds()
                             if wait_s > 0:
-                                self._stop.wait(min(wait_s, 900.0))
+                                if self._stop.wait(min(wait_s, 900.0)):
+                                    return
+                        if self._stop.is_set():
+                            return
                         rep = self.factor.rebuild()
                         panel_obj = getattr(self.factor, "panel", None)
                         last_d = str(panel_obj.dates[-1])[:10] if (panel_obj is not None and len(panel_obj.dates) > 0) else ""
                         if calib_day == now_cn().date() and last_d and last_d < calib_day.isoformat():
                             raise RuntimeError(f"incremental panel lagging: last_date={last_d} < {calib_day.isoformat()}")
                         logger.info("Post-close factor rebuild finished: status=%s, last_date=%s", rep.get("status"), last_d)
-                        if self.atlas_picker is not None:
+                        if self.atlas_picker is not None and not self._stop.is_set():
                             threading.Thread(
                                 target=lambda: self.atlas_picker.warm_recent_history_snapshots(
                                     days=5, pause_sec=1.5, yield_during_trading=False
@@ -360,20 +417,21 @@ class RefreshScheduler(threading.Thread):
                         _note_failure("Post-close factor rebuild", e)
             except Exception as e:
                 _note_failure("Post-close calibration orchestration", e)
-            if failed and self._calib_date == calib_day:
-                self._calib_date = None
-                self._calib_fail_ts = time.time()
+            if failed:
+                self._mark_postclose_failure("calib", "_calib_date", calib_day)
 
         threading.Thread(target=_run, name="postclose-calib", daemon=True).start()
 
     def _launch_postclose_report(self, report_day: date) -> None:
-        if self.report is None:
+        with self._state_lock:
             self._report_date = report_day
-            return
-        self._report_date = report_day
+            if self.report is None:
+                return
 
         def _run():
             try:
+                if self._stop.is_set():
+                    return
                 logger.info(f"Post-close market report start (date={report_day})")
                 try:
                     snap = self.report.archive_snapshot(force=True)
@@ -383,7 +441,10 @@ class RefreshScheduler(threading.Thread):
                 ready = datetime.combine(report_day, dtime(15, 30))
                 wait = (ready - now_cn()).total_seconds()
                 if wait > 0:
-                    time.sleep(min(wait, 30 * 60))
+                    if self._stop.wait(min(wait, 30 * 60)):
+                        return
+                if self._stop.is_set():
+                    return
                 try:
                     self.report.build_review()
                     self.report.build_focus()
@@ -397,20 +458,18 @@ class RefreshScheduler(threading.Thread):
                     logger.info("Post-close market report finished")
                 except Exception as e:
                     logger.warning(f"Market report build failed: {e}")
-                    if self._report_date == report_day:
-                        self._report_date = None
+                    self._mark_postclose_failure("report", "_report_date", report_day)
             except Exception as e:
                 logger.warning(f"Post-close market report failed: {e}")
-                if self._report_date == report_day:
-                    self._report_date = None
+                self._mark_postclose_failure("report", "_report_date", report_day)
 
         threading.Thread(target=_run, name="postclose-report", daemon=True).start()
 
     def _launch_postclose_smart_money(self, sm_day: date) -> None:
-        if self.smart_money is None:
+        with self._state_lock:
             self._smart_money_date = sm_day
-            return
-        self._smart_money_date = sm_day
+            if self.smart_money is None:
+                return
 
         def _run():
             try:
@@ -419,7 +478,10 @@ class RefreshScheduler(threading.Thread):
                     ready_dt = datetime.combine(sm_day, dtime(15, 10))
                     wait_s = (ready_dt - cur_cn).total_seconds()
                     if wait_s > 0:
-                        self._stop.wait(min(wait_s, 600.0))
+                        if self._stop.wait(min(wait_s, 600.0)):
+                            return
+                if self._stop.is_set():
+                    return
                 res = self.smart_money.archive_postclose_market_flow(force=True)
                 try:
                     self.smart_money.sync_eastmoney_market_history(force=False)
@@ -433,8 +495,7 @@ class RefreshScheduler(threading.Thread):
                 )
             except Exception as e:
                 logger.warning("Post-close smart money archive failed: %s", e)
-                if self._smart_money_date == sm_day:
-                    self._smart_money_date = None
+                self._mark_postclose_failure("smart_money", "_smart_money_date", sm_day)
 
         threading.Thread(target=_run, name="postclose-smart-money", daemon=True).start()
 

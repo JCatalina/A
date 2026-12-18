@@ -50,10 +50,15 @@ bottom_signal_engine = services.bottom_signal_engine
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     bind_host = os.environ.get("APP_HOST", "127.0.0.1").strip() or "127.0.0.1"
+    allow_weak = os.environ.get("APP_ALLOW_WEAK_PASSWORD", "").strip().lower() in ("1", "true", "yes", "on")
     if bind_host not in ("127.0.0.1", "localhost", "::1") and is_using_default_weak_password():
+        if not allow_weak:
+            raise RuntimeError(
+                f"Refusing to start on non-loopback APP_HOST={bind_host} with default predictable password. "
+                "Please set APP_AUTH_PASSWORD or APP_AUTH_PASS_SALT (or APP_ALLOW_WEAK_PASSWORD=1 for isolated dev)."
+            )
         logger.warning(
-            "SECURITY WARNING: APP_HOST=%s is non-loopback while APP_AUTH_PASSWORD/APP_AUTH_PASS_SALT "
-            "are unset; default daily password is predictable!",
+            "SECURITY WARNING: APP_HOST=%s is non-loopback while APP_ALLOW_WEAK_PASSWORD is enabled!",
             bind_host,
         )
     start_prewarm_threads(services)
@@ -109,7 +114,15 @@ _PUBLIC_PATHS = {"/login", "/api/auth/login", "/api/auth/logout", "/api/auth/sta
 
 @app.get("/api/health", tags=["system"])
 def health_check():
-    """轻量化健康探针与外部数据源连通率看板"""
+    """免鉴权最小探针（供 Docker HEALTHCHECK），不泄露版本号、时间与上游细节"""
+    http_health = get_http_health_snapshot()
+    degraded = [k for k, v in http_health.items() if v.get("status") != "healthy"]
+    return {"status": "degraded" if degraded else "ok"}
+
+
+@app.get("/api/health/detail", tags=["system"])
+def health_detail():
+    """受鉴权保护的系统健康详情与外部数据源连通率看板"""
     http_health = get_http_health_snapshot()
     degraded = [k for k, v in http_health.items() if v.get("status") != "healthy"]
     return {

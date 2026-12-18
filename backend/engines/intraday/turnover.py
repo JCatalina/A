@@ -47,7 +47,7 @@ def qq_multiday_to_trends(days_list: Any) -> List[str]:
             if p is None or cum_amt is None or cum_amt < 0:
                 continue
             bar_amt = cum_amt if prev_cum_amt is None else max(0.0, cum_amt - prev_cum_amt)
-            prev_cum_amt = cum_amt
+            prev_cum_amt = cum_amt if prev_cum_amt is None else max(prev_cum_amt, cum_amt)
             hm_str = f"{hm4[:2]}:{hm4[2:4]}"
             out.append(f"{iso_date} {hm_str},{p:.2f},{p:.2f},{p:.2f},{p:.2f},0,{bar_amt:.2f},{p:.2f}")
     return out

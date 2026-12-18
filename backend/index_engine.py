@@ -176,7 +176,7 @@ class IndexEngine:
             rt = self.fetch_index_realtime(symbol)
             if rt and rt["close"] > 0:
                 last_d = str(df["date"].iloc[-1]).split(" ")[0]
-                if last_d != rt["date"]:
+                if rt["date"] > last_d:
                     new_row = {
                         "date": rt["date"],
                         "open": rt.get("open", rt["close"]),
@@ -188,7 +188,7 @@ class IndexEngine:
                         "change_pct": rt["change_pct"]
                     }
                     df = pd.concat([df, pd.DataFrame([new_row])], ignore_index=True)
-                else:
+                elif rt["date"] == last_d:
                     df.loc[df.index[-1], "close"] = rt["close"]
                     if "high" in rt and rt["high"] > 0:
                         df.loc[df.index[-1], "high"] = max(df["high"].iloc[-1], rt["high"])
@@ -196,6 +196,8 @@ class IndexEngine:
                         df.loc[df.index[-1], "low"] = min(df["low"].iloc[-1], rt["low"])
                     if rt.get("volume", 0) > 0:
                         df.loc[df.index[-1], "volume"] = rt["volume"]
+                    if rt.get("amount", 0) > 0:
+                        df.loc[df.index[-1], "amount"] = rt["amount"]
                     if "change_pct" in rt and rt["change_pct"] is not None:
                         df.loc[df.index[-1], "change_pct"] = rt["change_pct"]
 

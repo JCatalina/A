@@ -19,6 +19,7 @@ from core.auth import (
     SESSION_COOKIE_NAME,
     SESSION_TTL_SECONDS,
     create_session_token,
+    revoke_session_token,
     verify_credentials,
     verify_session_token,
 )
@@ -56,9 +57,31 @@ def _client_ip(request: Request) -> str:
     direct = (request.client.host if request.client else "") or "local"
     trust_proxy = os.environ.get("APP_TRUST_PROXY", "").strip().lower() in ("1", "true", "yes", "on")
     if trust_proxy and _is_trusted_proxy_ip(direct):
-        fwd = (request.headers.get("x-forwarded-for") or "").split(",")[0].strip()
-        if fwd:
-            return fwd
+        xff = request.headers.get("x-forwarded-for") or ""
+        if xff:
+            hops_raw = os.environ.get("APP_TRUSTED_PROXY_HOPS", "1").strip()
+            try:
+                hops = max(1, int(hops_raw))
+            except ValueError:
+                hops = 1
+            valid_ips = []
+            for p in xff.split(","):
+                cand = p.strip()
+                if not cand:
+                    continue
+                try:
+                    valid_ips.append(str(ipaddress.ip_address(cand)))
+                except ValueError:
+                    continue
+            if valid_ips:
+                idx = len(valid_ips) - 1
+                stripped = 0
+                while idx > 0 and (stripped < hops - 1 or _is_trusted_proxy_ip(valid_ips[idx])):
+                    if stripped >= hops and not _is_trusted_proxy_ip(valid_ips[idx]):
+                        break
+                    idx -= 1
+                    stripped += 1
+                return valid_ips[idx]
     return direct
 
 
@@ -124,9 +147,12 @@ async def login(body: LoginRequest, request: Request):
         )
     _clear_login_failures(ip)
     token = create_session_token(body.username.strip())
+    direct_host = (request.client.host if request.client else "") or ""
+    trust_proxy = os.environ.get("APP_TRUST_PROXY", "").strip().lower() in ("1", "true", "yes", "on")
+    fwd_proto = (request.headers.get("x-forwarded-proto") or "").split(",")[0].strip().lower()
     is_https = (
         request.url.scheme == "https"
-        or (request.headers.get("x-forwarded-proto") or "").lower() == "https"
+        or (trust_proxy and _is_trusted_proxy_ip(direct_host) and fwd_proto == "https")
     )
     resp = JSONResponse(content={"status": "success"})
     resp.set_cookie(
@@ -142,9 +168,11 @@ async def login(body: LoginRequest, request: Request):
 
 
 @router.post("/logout")
-def logout():
+def logout(request: Request):
+    token = request.cookies.get(SESSION_COOKIE_NAME)
+    revoke_session_token(token)
     resp = JSONResponse(content={"status": "success"})
-    resp.delete_cookie(key=SESSION_COOKIE_NAME, path="/")
+    resp.delete_cookie(key=SESSION_COOKIE_NAME, path="/", httponly=True, samesite="lax")
     return resp
 
 

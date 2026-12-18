@@ -23,6 +23,7 @@ from requests.adapters import HTTPAdapter
 
 from core.cn_calendar import is_cn_trading_day, now_cn
 from core.http_client import throttled_request
+from core.market_rules import get_limit_pct
 
 logger = logging.getLogger(__name__)
 
@@ -269,9 +270,10 @@ def compute_intraday_t_signals(
     """
     norm = _norm_code(code)
     bench_sym, bench_name = resolve_benchmark_index(norm)
-    is_30cm = norm.startswith(("4", "8", "92"))
-    is_20cm = norm.startswith(("30", "68"))
-    limit_pct = 30.0 if is_30cm else (20.0 if is_20cm else 10.0)
+    limit_pct = get_limit_pct(norm, name)
+    is_30cm = limit_pct >= 29.0
+    is_20cm = 19.0 <= limit_pct < 29.0
+    is_5cm = limit_pct <= 6.0
 
     if not stock_bars or prev_close is None or prev_close <= 0:
         return {
@@ -284,11 +286,11 @@ def compute_intraday_t_signals(
             "message": "暂无可用的分时序列数据。",
         }
 
-    # 自适应均价乖离阈值 (%): 按 30cm(北交所) / 20cm(双创) / 10cm(主板) 分别映射并设上下限
-    default_atr = 8.5 if is_30cm else (6.2 if is_20cm else 3.8)
+    # 自适应均价乖离阈值 (%): 按 30cm(北交所) / 20cm(双创) / 10cm(主板) / 5cm(ST) 分别映射并设上下限
+    default_atr = 8.5 if is_30cm else (6.2 if is_20cm else (2.4 if is_5cm else 3.8))
     atr_val = float(atr_pct) if (atr_pct is not None and math.isfinite(float(atr_pct)) and float(atr_pct) > 0) else default_atr
-    min_thr = 2.0 if is_30cm else (1.6 if is_20cm else 1.2)
-    max_thr = 5.5 if is_30cm else (4.2 if is_20cm else 3.2)
+    min_thr = 2.0 if is_30cm else (1.6 if is_20cm else (0.8 if is_5cm else 1.2))
+    max_thr = 5.5 if is_30cm else (4.2 if is_20cm else (2.0 if is_5cm else 3.2))
     bias_thr = round(max(min_thr, min(max_thr, 0.32 * atr_val)), 2)
 
     # 整理日线关键结构位 (仅保留落在当日合理视窗内的参考线)
@@ -852,12 +854,8 @@ class IntradayTEngine:
         bench_sym, _ = resolve_benchmark_index(norm)
 
         # 严格因果：日线上下文(ATR%、支撑压力带、图谱上下文)一律截断至目标日的前一已完成交易日 (T-1 收盘)
-        # 既彻底杜绝历史回放使用当日收盘价/振幅的前视泄漏，也防止盘中实时随当日振幅重算导致早盘信号闪烁重绘
-        ctx_ref_date = cutoff or now_cn().strftime("%Y-%m-%d")
-        ctx_asof = _prev_cn_trading_date(ctx_ref_date)
-
-        # 并发拉取个股与基准指数分时 + 复用 T-1 日线分析上下文
-        def _load_daily_ctx() -> Dict[str, Any]:
+        # 实时模式下须先获取分时实际交易日 st_date，再反推其前一个交易日 ctx_asof，杜绝周末/休市/盘前当日日线泄漏
+        def _load_daily_ctx(ctx_asof_date: str) -> Dict[str, Any]:
             out: Dict[str, Any] = {"name": "", "atr_pct": None, "levels": None, "atlas": None}
             if self.data_fetcher is not None:
                 try:
@@ -866,46 +864,56 @@ class IntradayTEngine:
                     pass
             if self.scanner_engine is not None:
                 try:
-                    daily_res = self.scanner_engine.analyze_single_stock(norm, period="daily", asof_date=ctx_asof)
+                    daily_res = self.scanner_engine.analyze_single_stock(norm, period="daily", asof_date=ctx_asof_date)
                     if isinstance(daily_res, dict):
                         out["name"] = daily_res.get("name") or out["name"]
                         out["levels"] = daily_res.get("clustered_levels")
                         kline = daily_res.get("kline_chart_data") or []
                         if len(kline) >= 10:
-                            amps = [
-                                (float(k["high"]) - float(k["low"])) / float(k["close"]) * 100.0
-                                for k in kline[-15:]
-                                if k.get("high") and k.get("low") and k.get("close") and float(k["close"]) > 0
-                            ]
-                            if amps:
-                                out["atr_pct"] = float(np.mean(amps))
+                            tail = kline[-16:]
+                            tr_pcts: List[float] = []
+                            for idx_k in range(1, len(tail)):
+                                cur_k = tail[idx_k]
+                                prev_k = tail[idx_k - 1]
+                                try:
+                                    h_k = float(cur_k["high"])
+                                    l_k = float(cur_k["low"])
+                                    prev_c = float(prev_k["close"])
+                                except (KeyError, TypeError, ValueError):
+                                    continue
+                                if prev_c > 0 and h_k > 0 and l_k > 0:
+                                    tr = max(h_k - l_k, abs(h_k - prev_c), abs(l_k - prev_c))
+                                    tr_pcts.append(tr / prev_c * 100.0)
+                            if tr_pcts:
+                                out["atr_pct"] = float(np.mean(tr_pcts[-15:]))
                 except Exception:
                     pass
             if self.atlas_picker_engine is not None:
                 try:
-                    out["atlas"] = self.atlas_picker_engine.lookup_stock_atlas_context(norm, target_date=ctx_asof)
+                    out["atlas"] = self.atlas_picker_engine.lookup_stock_atlas_context(norm, target_date=ctx_asof_date)
                 except Exception:
                     pass
             return out
 
-        with ThreadPoolExecutor(max_workers=3) as ex:
-            if cutoff:
+        if cutoff:
+            ctx_asof = _prev_cn_trading_date(cutoff)
+            with ThreadPoolExecutor(max_workers=3) as ex:
                 f_st = ex.submit(self._fetch_history_minute, full_sym, cutoff)
                 f_idx = ex.submit(self._fetch_history_minute, bench_sym, cutoff)
-            else:
-                f_st = ex.submit(self._fetch_live_minute, full_sym)
-                f_idx = ex.submit(self._fetch_live_minute, bench_sym)
-            f_ctx = ex.submit(_load_daily_ctx)
-
-            if cutoff:
+                f_ctx = ex.submit(_load_daily_ctx, ctx_asof)
                 st_bars, st_pc, gran = f_st.result()
                 idx_bars, idx_pc, _ = f_idx.result()
                 asof_date = cutoff
-            else:
+                ctx = f_ctx.result()
+        else:
+            with ThreadPoolExecutor(max_workers=2) as ex:
+                f_st = ex.submit(self._fetch_live_minute, full_sym)
+                f_idx = ex.submit(self._fetch_live_minute, bench_sym)
                 st_bars, st_pc, st_date, gran = f_st.result()
                 idx_bars, idx_pc, _, _ = f_idx.result()
-                asof_date = st_date or datetime.now(_SH_TZ).strftime("%Y-%m-%d")
-            ctx = f_ctx.result()
+            asof_date = st_date or now_cn().strftime("%Y-%m-%d")
+            ctx_asof = _prev_cn_trading_date(asof_date)
+            ctx = _load_daily_ctx(ctx_asof)
 
         if not st_bars or st_pc is None:
             msg = (

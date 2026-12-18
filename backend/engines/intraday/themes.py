@@ -6,6 +6,7 @@ from __future__ import annotations
 import statistics
 from typing import Any, Dict, List, Optional, Tuple
 
+from core.market_rules import is_limit_up_pct
 from engines.intraday.utils import _THEME_SYNONYM_CLUSTERS, _f, _is_noise_concept, _r, _same_theme_family
 
 
@@ -339,7 +340,7 @@ def build_board_leadership_roles(
         fund_yi = zt_info.get("fund_yi")
         open_times = int(zt_info.get("open_times") or 0)
         is_20cm = code.startswith(("30", "68"))
-        is_zt = bool(zt_info) or (pct is not None and pct >= (19.2 if is_20cm else 9.5))
+        is_zt = bool(zt_info) or is_limit_up_pct(pct, code, name)
 
         req_float = 25.0 if board_cnt >= 2 else min_float_yi
         if float_yi is not None and float_yi < req_float:

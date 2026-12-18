@@ -20,6 +20,7 @@ import json
 import logging
 import math
 import os
+import re
 import statistics
 import threading
 import time
@@ -244,7 +245,11 @@ class MarketReportEngine:
         return None
 
     def _disk_path(self, name: str) -> str:
-        return os.path.join(self.report_dir, name)
+        base = os.path.realpath(self.report_dir)
+        target = os.path.realpath(os.path.join(base, name))
+        if os.path.commonpath([base, target]) != base:
+            raise ValueError(f"Invalid report file path: {name!r}")
+        return target
 
     def _disk_load(self, name: str) -> Optional[Any]:
         p = self._disk_path(name)
@@ -946,6 +951,11 @@ class MarketReportEngine:
 
     # ---------- 报表: 复盘日报 ----------
     def build_review(self, d: Optional[str] = None, now: Optional[datetime] = None) -> Dict[str, Any]:
+        if d is not None:
+            d = str(d).strip()
+            if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", d):
+                raise ValueError(f"Invalid review date: {d!r}")
+            datetime.strptime(d, "%Y-%m-%d")
         cal = self.resolve_dates(now)
         d = d or cal["base"]
         archived = self._disk_load(f"review_{d}.json")
@@ -1176,11 +1186,14 @@ class MarketReportEngine:
 
     # ---------- 报表: 次日重点关注 ----------
     def build_focus(self, target_date: Optional[str] = None, now: Optional[datetime] = None) -> Dict[str, Any]:
+        if target_date is not None:
+            target_date = str(target_date).strip()
+            if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", target_date):
+                raise ValueError(f"Invalid focus date: {target_date!r}")
+            datetime.strptime(target_date, "%Y-%m-%d")
         cal = self.resolve_dates(now)
         if not target_date or target_date == cal["base"]:
             return self._cached_singleflight(f"focus:{cal['base']}:{cal['focus']}", 600, lambda: self._build_focus(cal))
-
-        datetime.strptime(target_date, "%Y-%m-%d")
         if target_date > cal["base"]:
             return self._cached_singleflight(f"focus:{cal['base']}:{cal['focus']}", 600, lambda: self._build_focus(cal))
 

@@ -36,6 +36,7 @@ from requests.adapters import HTTPAdapter
 
 from core.cn_calendar import now_cn
 from core.http_client import CircuitOpenError, throttled_request
+from core.market_rules import is_limit_up_pct
 from indicator_engine import IndicatorEngine
 from rebound_picks_engine import (
     _full_symbol,
@@ -906,7 +907,7 @@ def score_atlas_candidate(
 
     pct = float(pat["pct_t"])
     is_20cm = bool(code.startswith(("30", "68")))
-    is_limit_up = bool(pct >= (19.2 if is_20cm else 9.5))
+    is_limit_up = is_limit_up_pct(pct, code, str(base_info.get("name") or ""))
     is_overheated = bool((not is_limit_up) and pct >= 7.5)
     if is_limit_up:
         buy_status, buy_tone = "涨停情绪锚(难买)", "limit"
@@ -1333,9 +1334,11 @@ def compute_atlas_pit_backtest(
         if len(valid_amt) >= 30:
             amt_cut_by_day[t] = max(5e8, float(np.nanpercentile(valid_amt, 70)))
 
-    rows_11: List[Tuple[float, float, float, float]] = []
-    rows_22: List[Tuple[float, float, float, float]] = []
+    # (t_day, r1, r3, r5, mfe3) 携带信号日索引以支持同日配对超额计算
+    rows_11: List[Tuple[int, float, float, float, float]] = []
+    rows_22: List[Tuple[int, float, float, float, float]] = []
     rows_bm: List[Tuple[float, float, float, float]] = []
+    bm_t3_by_day: Dict[int, List[float]] = {}
 
     regimes = ("all", "rebound_window", "normal_window")
     patterns = ("1-1", "2-2", "REVERSAL", "BREAKOUT", "ACCUM")
@@ -1454,13 +1457,26 @@ def compute_atlas_pit_backtest(
             is_reb = bool(is_rebound_day[t])
             target_regimes = ("all", "rebound_window") if is_reb else ("all", "normal_window")
 
-            if is_reb:
-                r1 = float(C[t + 1, j] / c_t - 1.0 - ROUND_TRIP_COST)
-                r3 = float(C[t + 3, j] / c_t - 1.0 - ROUND_TRIP_COST)
-                r5 = float(C[t + 5, j] / c_t - 1.0 - ROUND_TRIP_COST)
-                mfe3 = float(np.nanmax(H[t + 1:t + 4, j]) / c_t - 1.0)
-                stat = (r1, r3, r5, mfe3)
-                rows_bm.append(stat)
+            o_next = O[t + 1, j]
+            l_next = L[t + 1, j]
+            v_next = V[t + 1, j]
+            is_locked_up = (o_next >= c_t * locked_up_mult and l_next >= c_t * locked_up_mult)
+            can_buy_next = bool(
+                np.isfinite(o_next) and o_next > 0
+                and np.isfinite(v_next) and v_next > 0
+                and not is_locked_up
+            )
+
+            reb_stat: Optional[Tuple[int, float, float, float, float]] = None
+            if is_reb and can_buy_next:
+                # 统一按信号次日(t+1)开盘价 O[t+1] 建仓并扣除双边成本 ROUND_TRIP_COST
+                r1 = float(C[t + 1, j] / o_next - 1.0 - ROUND_TRIP_COST)
+                r3 = float(C[t + 3, j] / o_next - 1.0 - ROUND_TRIP_COST)
+                r5 = float(C[t + 5, j] / o_next - 1.0 - ROUND_TRIP_COST)
+                mfe3 = float(np.nanmax(H[t + 1:t + 4, j]) / o_next - 1.0 - ROUND_TRIP_COST)
+                rows_bm.append((r1, r3, r5, mfe3))
+                bm_t3_by_day.setdefault(t, []).append(r3)
+                reb_stat = (t, r1, r3, r5, mfe3)
 
             # 五大图谱最高下限均为 pct_t >= -1.5, 低于此值无需进入形态精算
             if pct_t < -1.5:
@@ -1489,11 +1505,21 @@ def compute_atlas_pit_backtest(
             if not matched_pats:
                 continue
 
-            if is_reb:
-                if "2-2" in matched_pats:
-                    rows_22.append(stat)
-                if "1-1" in matched_pats:
-                    rows_11.append(stat)
+            # 冷却期前置：同步作用于 rows_11 / rows_22 与 dual_chase / dual_dip，避免样本自相关膨胀
+            active_pats: List[str] = []
+            for p in matched_pats:
+                if t - last_pat_day.get(p, -999) < PAT_COOLDOWN_DAYS:
+                    continue
+                last_pat_day[p] = t
+                active_pats.append(p)
+            if not active_pats:
+                continue
+
+            if is_reb and reb_stat is not None:
+                if "2-2" in active_pats:
+                    rows_22.append(reb_stat)
+                if "1-1" in active_pats:
+                    rows_11.append(reb_stat)
 
             m5_val = ma5_t if ma5_t is not None else c_t * 0.97
             bbi_val = bbi_t if bbi_t is not None else l_t
@@ -1508,19 +1534,19 @@ def compute_atlas_pit_backtest(
                 else def_px_single
             )
 
-            # 口径 A: 起爆次日开盘直追 (剔除次日一字涨停买不进, 按 10/20/30cm 分板识别)
-            o_next = O[t + 1, j]
-            l_next = L[t + 1, j]
-            is_locked_up = (o_next >= c_t * locked_up_mult and l_next >= c_t * locked_up_mult)
-            chase_sim_single = None if is_locked_up else _sim_trade(t + 1, float(o_next), j, def_px_single, locked_dn_mult)
-            chase_sim_double = None if is_locked_up else _sim_trade(t + 1, float(o_next), j, def_px_double, locked_dn_mult)
-            chase_sim_accum = None if is_locked_up else _sim_trade(t + 1, float(o_next), j, def_px_accum, locked_dn_mult)
+            # 口径 A: 起爆次日开盘直追 (剔除停牌与次日一字涨停买不进, 按 10/20/30cm 分板识别)
+            chase_sim_single = _sim_trade(t + 1, float(o_next), j, def_px_single, locked_dn_mult) if can_buy_next else None
+            chase_sim_double = _sim_trade(t + 1, float(o_next), j, def_px_double, locked_dn_mult) if can_buy_next else None
+            chase_sim_accum = _sim_trade(t + 1, float(o_next), j, def_px_accum, locked_dn_mult) if can_buy_next else None
 
-            # 口径 B: 3日内未破防守线且回踩低吸区介入 (保守防路径前视: 停牌跳过, 盘中击穿或收盘跌破防守线均判失效不乐观成交)
+            # 口径 B: 3日内未破防守线且回踩低吸区介入 (保守防路径前视: 停牌或一字涨停跳过, 盘中击穿或收盘跌破防守线均判失效不乐观成交)
             def _find_dip_sim(def_px: float) -> Optional[Tuple[float, float, float, float, bool, float]]:
                 for d in (t + 1, t + 2, t + 3):
                     od, ld, cd, vd = O[d, j], L[d, j], C[d, j], V[d, j]
+                    prev_cd = C[d - 1, j]
                     if not (np.isfinite(od) and np.isfinite(ld) and np.isfinite(cd) and np.isfinite(vd)) or vd <= 0:
+                        continue
+                    if np.isfinite(prev_cd) and prev_cd > 0 and od >= prev_cd * locked_up_mult and ld >= prev_cd * locked_up_mult:
                         continue
                     # 若当日开盘或盘中/收盘已跌破防守线，日K无法分辨先低吸还是先破位，按保守口径放弃接入
                     if od < def_px or cd < def_px or ld <= def_px:
@@ -1535,10 +1561,7 @@ def compute_atlas_pit_backtest(
             dip_sim_double = _find_dip_sim(def_px_double)
             dip_sim_accum = _find_dip_sim(def_px_accum)
 
-            for p in matched_pats:
-                if t - last_pat_day.get(p, -999) < PAT_COOLDOWN_DAYS:
-                    continue
-                last_pat_day[p] = t
+            for p in active_pats:
                 c_sim = chase_sim_double if p == "2-2" else (chase_sim_accum if p == "ACCUM" else chase_sim_single)
                 d_sim = dip_sim_double if p == "2-2" else (dip_sim_accum if p == "ACCUM" else dip_sim_single)
                 for rg in target_regimes:
@@ -1548,13 +1571,34 @@ def compute_atlas_pit_backtest(
                     if d_sim is not None:
                         dual_dip[rg][p].append(d_sim)
 
-    def _summ(rows: List[Tuple[float, float, float, float]], bench_t3: Optional[float], key_id: str, label: str) -> Dict[str, Any]:
+    bm_day_t3_pct = {
+        day_idx: float(np.mean(vals)) * 100.0
+        for day_idx, vals in bm_t3_by_day.items()
+        if vals
+    }
+
+    def _summ(
+        rows: List[Tuple[Any, ...]],
+        has_day: bool,
+        key_id: str,
+        label: str,
+    ) -> Dict[str, Any]:
         n = len(rows)
         if n < min_samples:
             return {"key": key_id, "label": label, "status": "insufficient_data", "n": n,
                     "t1_avg_pct": None, "t1_win_pct": None, "t3_avg_pct": None, "t3_win_pct": None,
                     "t5_avg_pct": None, "t5_win_pct": None, "mfe3_avg_pct": None, "t3_alpha_pct": None}
-        a = np.asarray(rows, dtype=float) * 100.0
+        if has_day:
+            a = np.asarray([r[1:] for r in rows], dtype=float) * 100.0
+            paired_alphas = [
+                float(r[2]) * 100.0 - bm_day_t3_pct[int(r[0])]
+                for r in rows
+                if int(r[0]) in bm_day_t3_pct
+            ]
+            t3_alpha = round(float(np.mean(paired_alphas)), 2) if paired_alphas else None
+        else:
+            a = np.asarray(rows, dtype=float) * 100.0
+            t3_alpha = None
         t3_avg = float(np.mean(a[:, 1]))
         return {
             "key": key_id, "label": label, "status": "ok", "n": n,
@@ -1565,14 +1609,13 @@ def compute_atlas_pit_backtest(
             "t5_avg_pct": round(float(np.mean(a[:, 2])), 2),
             "t5_win_pct": round(float(np.mean(a[:, 2] > 0) * 100.0), 1),
             "mfe3_avg_pct": round(float(np.mean(a[:, 3])), 2),
-            "t3_alpha_pct": round(t3_avg - bench_t3, 2) if bench_t3 is not None else None,
+            "t3_alpha_pct": t3_alpha,
         }
 
-    bm_sum = _summ(rows_bm, None, "benchmark", "📊 同期高容量活跃股等权基准")
-    bench_t3 = bm_sum.get("t3_avg_pct")
+    bm_sum = _summ(rows_bm, False, "benchmark", "📊 同期高容量活跃股等权基准")
     strategies = [
-        _summ(rows_11, bench_t3, "1-1", "🔥 1-1 破冰首阳（高容量中大盘）"),
-        _summ(rows_22, bench_t3, "2-2", "🚀 2-2 双阳接力（高容量中大盘）"),
+        _summ(rows_11, True, "1-1", "🔥 1-1 破冰首阳（高容量中大盘）"),
+        _summ(rows_22, True, "2-2", "🚀 2-2 双阳接力（高容量中大盘）"),
         bm_sum,
     ]
 
@@ -1835,7 +1878,7 @@ class AtlasPickerEngine:
         if isinstance(cand.get("mini_kline"), list):
             for mk in cand["mini_kline"]:
                 if isinstance(mk, dict):
-                    for f_k in ("o", "c", "h", "l", "bbi"):
+                    for f_k in ("open", "high", "low", "close", "bbi"):
                         if mk.get(f_k) is not None:
                             mk[f_k] = round(float(mk[f_k]) * ratio, 2)
 
@@ -2448,18 +2491,7 @@ class AtlasPickerEngine:
                 hfq_last = float(df_j["close"].iloc[-1])
                 if raw_c is not None and np.isfinite(raw_c) and raw_c > 0 and hfq_last > 0:
                     ratio = float(raw_c) / hfq_last
-                    if abs(ratio - 1.0) > 1e-4:
-                        cand["price"] = round(float(cand["price"]) * ratio, 2)
-                        if isinstance(cand.get("dip_zone"), list) and len(cand["dip_zone"]) == 2:
-                            cand["dip_zone"] = [round(float(cand["dip_zone"][0]) * ratio, 2), round(float(cand["dip_zone"][1]) * ratio, 2)]
-                        if cand.get("defense_price") is not None:
-                            cand["defense_price"] = round(float(cand["defense_price"]) * ratio, 2)
-                        if isinstance(cand.get("mini_kline"), list):
-                            for mk in cand["mini_kline"]:
-                                if isinstance(mk, dict):
-                                    for f_k in ("o", "c", "h", "l", "bbi"):
-                                        if mk.get(f_k) is not None:
-                                            mk[f_k] = round(float(mk[f_k]) * ratio, 2)
+                    self._scale_candidate_prices(cand, ratio)
                 scored.append(cand)
                 raw_map[code] = raw_c
 
