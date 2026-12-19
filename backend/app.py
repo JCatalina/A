@@ -13,6 +13,7 @@ from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 
 import time
+from typing import Any, Dict
 from core.auth import SESSION_COOKIE_NAME, is_using_default_weak_password, verify_session_token
 from core.cn_calendar import now_cn
 from core.http_client import get_http_health_snapshot
@@ -132,6 +133,57 @@ def health_detail():
         "uptime_seconds": round(time.monotonic() - _STARTED_AT, 1),
         "degraded_sources": degraded,
         "http_health": http_health,
+    }
+
+
+@app.get("/api/health/datasources", tags=["system"])
+def health_datasources():
+    """受鉴权保护的数据源全景健康看板（本地 PITStore、因子面板新鲜度、可插拔通道与子域名熔断状态）"""
+    http_health = get_http_health_snapshot()
+    degraded = [k for k, v in http_health.items() if v.get("status") != "healthy"]
+
+    pit_info: Dict[str, Any] = {"initialized": False}
+    try:
+        from core.pit_store import get_default_pit_store
+        pit_info = get_default_pit_store().summary()
+    except Exception as e:
+        pit_info = {"initialized": False, "error": str(e)[:120]}
+
+    panel_info: Dict[str, Any] = {"loaded": False}
+    try:
+        fe = getattr(services, "factor_engine", None)
+        if fe is not None and fe.panel is not None and len(fe.panel.dates) > 0:
+            panel_info = {
+                "loaded": True,
+                "codes": len(fe.panel.codes),
+                "days": len(fe.panel.dates),
+                "date_to": str(fe.panel.dates[-1]),
+                "source": (fe.panel.meta or {}).get("source", "unknown"),
+                "is_fresh": bool(fe.panel_is_fresh()),
+            }
+    except Exception as e:
+        panel_info = {"loaded": False, "error": str(e)[:120]}
+
+    providers_info: Dict[str, Any] = {}
+    try:
+        from core.providers import get_provider_registry
+        providers_info = get_provider_registry().status_snapshot()
+    except Exception as e:
+        providers_info = {"error": str(e)[:120]}
+
+    return {
+        "status": "degraded" if degraded else "ok",
+        "cn_time": now_cn().strftime("%Y-%m-%d %H:%M:%S"),
+        "pit_store": pit_info,
+        "factor_panel": panel_info,
+        "providers": providers_info,
+        "runtime_tuning": {
+            "http_min_gap_scale": os.getenv("QUANT_HTTP_MIN_GAP_SCALE", "1.0"),
+            "http_proxy_configured": bool(os.getenv("QUANT_HTTP_PROXY", "").strip()),
+            "trust_env": str(os.getenv("QUANT_TRUST_ENV", "")).strip().lower() in ("1", "true", "yes"),
+        },
+        "degraded_http_buckets": degraded,
+        "http_buckets": http_health,
     }
 
 

@@ -8,8 +8,8 @@ import requests
 import pandas as pd
 from typing import Dict, List, Optional, Any
 from datetime import datetime
-from core.cn_calendar import now_cn
-from core.http_client import ThreadLocalHttpClient, throttled_request
+from core.cn_calendar import is_cn_trading_day, latest_completed_cn_trade_date, now_cn
+from core.http_client import CircuitOpenError, ThreadLocalHttpClient, _normalize_timeout, throttled_request
 from core.market_rules import get_limit_pct, normalize_a_share_code
 
 logger = logging.getLogger(__name__)
@@ -99,19 +99,37 @@ class DataFetcher:
         """向后兼容旧调用方与单测对 fetcher.session 的访问。"""
         return self._http.get_session()
 
-    def _http_get(self, url: str, timeout: int = 6):
-        """线程局部连接池 + 限流熔断 HTTP GET（不加全局串行锁，并上报 429/5xx 至熔断器）"""
-        sess = self._http.get_session()
-        with throttled_request(url) as probe:
-            resp = sess.get(url, timeout=timeout)
-            sc = getattr(resp, "status_code", None)
-            if isinstance(sc, int):
-                if sc == 429 or sc >= 500:
-                    probe.mark_error(f"HTTP {sc}")
-                    resp.raise_for_status()
-                elif sc >= 400:
-                    probe.mark_client_error(f"HTTP {sc}")
-            return resp
+    def _http_get(self, url: str, timeout: int = 6, retries: int = 1):
+        """线程局部连接池 + 限流熔断 HTTP GET（断连/超时自动重建 Session 重试，上报 429/5xx 至熔断器）"""
+        eff_timeout = _normalize_timeout(timeout)
+        attempts = max(1, int(retries) + 1)
+        last_exc: Optional[Exception] = None
+        for i in range(attempts):
+            sess = self._http.get_session()
+            try:
+                with throttled_request(url) as probe:
+                    if i > 0:
+                        resp = sess.get(url, timeout=eff_timeout, headers={"Connection": "close"})
+                    else:
+                        resp = sess.get(url, timeout=eff_timeout)
+                    sc = getattr(resp, "status_code", None)
+                    if isinstance(sc, int):
+                        if sc == 429 or sc >= 500:
+                            probe.mark_error(f"HTTP {sc}")
+                            resp.raise_for_status()
+                        elif sc >= 400:
+                            probe.mark_client_error(f"HTTP {sc}")
+                    return resp
+            except requests.RequestException as exc:
+                last_exc = exc
+                self._http.reset_session()
+                if i < attempts - 1:
+                    time.sleep(0.2 * (i + 1))
+                else:
+                    raise
+        if last_exc is not None:
+            raise last_exc
+        raise requests.RequestException("HTTP request failed")
 
     @staticmethod
     def _limit_pct_for_code(code: str, name: str = "") -> float:
@@ -286,7 +304,19 @@ class DataFetcher:
         return self.DEFAULT_FLOAT_SHARES_FALLBACK
 
     def get_realtime_quote(self, code: str) -> Optional[Dict[str, Any]]:
-        """获取个股当天最新实时行情快照（含官方换手率与涨跌停检测，全部单位已归一）"""
+        """获取个股当天最新实时行情快照（优先可插拔高速源 QMT/MooTDX，默认回退腾讯 qt.gtimg.cn）"""
+        try:
+            from core.providers import get_provider_registry
+            prov_q = get_provider_registry().fetch_realtime_quote(code)
+            if prov_q and float(prov_q.get("close") or 0) > 0:
+                if not prov_q.get("turnover") and prov_q.get("volume", 0) > 0:
+                    fs = self.get_float_shares(code)
+                    if fs > 0:
+                        prov_q["turnover"] = round(float(prov_q["volume"]) / fs * 100.0, 4)
+                        prov_q["turnover_provenance"] = {"status": "estimated", "basis": "current_float_shares"}
+                return prov_q
+        except Exception as e:
+            logger.debug("Provider realtime quote skipped %s: %s", code, e)
         sym = self._get_symbol_prefix(code)
         url = f"https://qt.gtimg.cn/q={sym}"
         try:
@@ -354,9 +384,89 @@ class DataFetcher:
     # ------------------------------------------------------------
     # K线
     # ------------------------------------------------------------
+    def _fetch_pit_local_records(self, code: str, period: str, count: int) -> List[Dict[str, Any]]:
+        """优先从本地 PITStore 读取历史日/周K（<5ms、零公网请求），仅在本地库已初始化且新鲜时生效。"""
+        if str(os.getenv("QUANT_DISABLE_PIT_LOCAL_KLINE", "")).strip().lower() in ("1", "true", "yes"):
+            return []
+        try:
+            from core.pit_store import get_default_pit_store
+            store = get_default_pit_store()
+            if not store.exists():
+                return []
+            norm = normalize_a_share_code(code)
+            latest_arch = store.get_latest_archived_date()
+            if not latest_arch:
+                return []
+            expected = str(latest_completed_cn_trade_date())
+            # 检查本地 PIT 库是否严重滞后（>2 个交易日）
+            try:
+                d0 = datetime.strptime(str(latest_arch)[:10], "%Y-%m-%d").date()
+                d1 = datetime.strptime(expected[:10], "%Y-%m-%d").date()
+                if d1 > d0:
+                    missed = 0
+                    cur = d0 + pd.Timedelta(days=1)
+                    while cur <= d1:
+                        if is_cn_trading_day(cur):
+                            missed += 1
+                        cur += pd.Timedelta(days=1)
+                    if missed > 2:
+                        return []
+            except Exception:
+                return []
+            bars = store.read_bars(
+                codes=[norm],
+                columns=("trade_date", "open", "high", "low", "close", "volume", "hfq_factor"),
+            )
+            if bars.empty or len(bars) < min(20, max(5, int(count) // 4)):
+                return []
+            bars = bars.sort_values("trade_date").reset_index(drop=True)
+            fac = bars["hfq_factor"].fillna(1.0).astype(float)
+            latest_fac = float(fac.iloc[-1]) if len(fac) > 0 and float(fac.iloc[-1]) > 0 else 1.0
+            scale = fac / latest_fac
+            adj_label = "qfq" if (fac != 1.0).any() else "raw"
+
+            df_loc = pd.DataFrame({
+                "date": pd.to_datetime(bars["trade_date"]),
+                "d": bars["trade_date"].astype(str).str.slice(0, 10),
+                "o": bars["open"].astype(float) * scale,
+                "h": bars["high"].astype(float) * scale,
+                "l": bars["low"].astype(float) * scale,
+                "c": bars["close"].astype(float) * scale,
+                "v": bars["volume"].astype(float),
+            })
+            if period == "weekly":
+                wk = (
+                    df_loc.set_index("date")
+                    .resample("W-FRI")
+                    .agg({"d": "last", "o": "first", "h": "max", "l": "min", "c": "last", "v": "sum"})
+                    .dropna(subset=["d", "o", "c"])
+                )
+                df_use = wk.tail(int(count))
+            else:
+                df_use = df_loc.tail(int(count))
+            records: List[Dict[str, Any]] = []
+            for _, r in df_use.iterrows():
+                if float(r["c"]) <= 0:
+                    continue
+                records.append({
+                    "d": str(r["d"])[:10],
+                    "o": round(float(r["o"]), 4),
+                    "c": round(float(r["c"]), 4),
+                    "h": round(float(r["h"]), 4),
+                    "l": round(float(r["l"]), 4),
+                    "v": float(r["v"]),
+                    "_source": "pit_store",
+                    "_adjustment": adj_label,
+                })
+            return records
+        except Exception as e:
+            logger.debug("PITStore local kline read skipped %s: %s", code, e)
+            return []
+
     def get_kline(self, code: str, period: str = "daily", count: int = 250) -> pd.DataFrame:
         """
-        获取K线数据 (腾讯前复权主通道 + 新浪回退，自动合并当日实时快照)
+        获取K线数据（本地 PITStore 历史优先 -> 可插拔源 QMT/MooTDX/Tushare -> 腾讯主/备镜像 -> 新浪回退，
+        日K自动合并当日实时快照）
         period: 'daily' (日K) 或 'weekly' (周K)
         """
         sym = self._get_symbol_prefix(code)
@@ -364,11 +474,31 @@ class DataFetcher:
 
         records: List[Dict[str, Any]] = []
         vol_unit = 1.0
-        try:
-            records = self._fetch_tencent_qfq_records(sym, period, count)
-            vol_unit = self.TENCENT_VOL_HAND_TO_SHARE  # 腾讯K线成交量单位: 手
-        except Exception as e:
-            logger.warning(f"Fetch tencent qfq kline failed {code} ({period}): {e}")
+
+        # 1) 本地 PITStore 历史优先（0 公网请求）
+        pit_recs = self._fetch_pit_local_records(code, period, count)
+        if pit_recs:
+            records = pit_recs
+            vol_unit = 1.0
+
+        # 2) 可插拔外部通道（QMT / MooTDX TCP / Tushare Pro）
+        if not records:
+            try:
+                from core.providers import get_provider_registry
+                prov_recs = get_provider_registry().fetch_kline_records(code, period=period, count=count)
+                if prov_recs:
+                    records = prov_recs
+                    vol_unit = 1.0
+            except Exception as e:
+                logger.debug("Provider kline skipped %s (%s): %s", code, period, e)
+
+        # 3) 腾讯前复权主通道 + 备用镜像
+        if not records:
+            try:
+                records = self._fetch_tencent_qfq_records(sym, period, count)
+                vol_unit = self.TENCENT_VOL_HAND_TO_SHARE  # 腾讯K线成交量单位: 手
+            except Exception as e:
+                logger.warning(f"Fetch tencent qfq kline failed {code} ({period}): {e}")
 
         if not records:
             try:
@@ -388,21 +518,35 @@ class DataFetcher:
         return df
 
     def _fetch_tencent_qfq_records(self, sym: str, period: str, count: int) -> List[Dict[str, Any]]:
-        """腾讯前复权K线 (web.ifzq.gtimg.cn)，行序: date,open,close,high,low,volume(手)"""
+        """腾讯前复权K线 (web.ifzq.gtimg.cn 主节点 + proxy.finance.qq.com 备用镜像)，行序: date,open,close,high,low,volume(手)"""
         kind = "day" if period == "daily" else "week"
-        url = (f"https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?"
-               f"param={sym},{kind},,,{count},qfq")
+        urls = [
+            f"https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param={sym},{kind},,,{count},qfq",
+            f"https://proxy.finance.qq.com/ifzqgtimg/appstock/app/newfqkline/get?param={sym},{kind},,,{count},qfq",
+        ]
         js = None
-        for attempt in range(2):
-            resp = self._http_get(url, timeout=6)
+        last_err: Optional[Exception] = None
+        for idx, url in enumerate(urls):
             try:
-                js = resp.json()
-                break
-            except json.JSONDecodeError:
-                if attempt == 0:
-                    time.sleep(0.25)
-                else:
+                for attempt in range(2):
+                    resp = self._http_get(url, timeout=6)
+                    try:
+                        js = resp.json()
+                        break
+                    except json.JSONDecodeError:
+                        if attempt == 0:
+                            time.sleep(0.25)
+                        else:
+                            raise
+                if isinstance(js, dict) and ((js.get("data") or {}).get(sym) or {}):
+                    break
+            except (requests.RequestException, CircuitOpenError, json.JSONDecodeError) as exc:
+                last_err = exc
+                if idx == len(urls) - 1:
                     raise
+                logger.debug("Tencent primary kline node failed (%s), failing over to mirror: %s", url[:48], exc)
+        if js is None and last_err is not None:
+            raise last_err
         js = js or {}
         node = (js.get("data") or {}).get(sym, {}) or {}
         # v2.6: 键名随周期变化(日K=qfqday/day, 周K=qfqweek/week)。

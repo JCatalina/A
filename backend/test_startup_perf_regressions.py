@@ -300,5 +300,117 @@ class StartupPerfRegressionTests(unittest.TestCase):
             self.assertIsNone(eng._live_cache, "跨交易日旧推荐快照不应在冷启动被直接展示")
 
 
+    def test_http_client_subhost_isolation_single_flight_mirror_and_stale_fallback(self):
+        import requests as _req
+        from unittest.mock import MagicMock, patch
+        from core.http_client import (
+            HostCircuitBreaker,
+            ThreadLocalHttpClient,
+            get_http_health_tracker,
+        )
+
+        tracker = get_http_health_tracker()
+        tracker.reset()
+        try:
+            # 1) 东财子域名熔断隔离：push2 熔断不得连坐 push2ex / datacenter-web
+            cb = HostCircuitBreaker(failure_threshold=2, recovery_timeout=30.0)
+            cb.record_failure("https://push2.eastmoney.com/api/qt/clist/get")
+            cb.record_failure("https://push2.eastmoney.com/api/qt/clist/get")
+            ok_push2, b_push2, _ = cb.allow_request("https://push2.eastmoney.com/api/qt/clist/get")
+            ok_push2ex, b_push2ex, _ = cb.allow_request("https://push2ex.eastmoney.com/getTopicZTPool")
+            ok_dc, b_dc, _ = cb.allow_request("https://datacenter-web.eastmoney.com/api/data/v1/get")
+            self.assertFalse(ok_push2)
+            self.assertEqual(b_push2, "eastmoney.com")
+            self.assertTrue(ok_push2ex)
+            self.assertEqual(b_push2ex, "push2ex.eastmoney.com")
+            self.assertTrue(ok_dc)
+            self.assertEqual(b_dc, "datacenter-web.eastmoney.com")
+
+            # 2) URL 级并发 Single-Flight 合并
+            client = ThreadLocalHttpClient(default_timeout=4.0, stale_ttl_sec=600.0)
+            calls = []
+
+            def slow_get(url, **kwargs):
+                calls.append(url)
+                time.sleep(0.06)
+                m = MagicMock(status_code=200)
+                m.json.return_value = {"ok": True, "n": len(calls)}
+                return m
+
+            fake_sess = MagicMock(get=MagicMock(side_effect=slow_get))
+            with patch.object(client, "get_session", return_value=fake_sess):
+                outs = []
+                def worker():
+                    outs.append(client.get_json("https://push2ex.eastmoney.com/getTopicZDFenBu", attempts=1))
+                ts = [threading.Thread(target=worker) for _ in range(4)]
+                for t in ts:
+                    t.start()
+                for t in ts:
+                    t.join()
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(len(outs), 4)
+            self.assertTrue(all(o == {"ok": True, "n": 1} for o in outs))
+
+            # 3) 故障 Stale 兜底：后续上游断连时返回最近一次有效快照
+            broken_sess = MagicMock(get=MagicMock(side_effect=_req.ConnectionError("RemoteDisconnected")))
+            with patch.object(client, "get_session", return_value=broken_sess):
+                fallback = client.get_json("https://push2ex.eastmoney.com/getTopicZDFenBu", attempts=1)
+            self.assertEqual(fallback, {"ok": True, "n": 1})
+
+            # 4) 东财 push2 失败后自动切换 82.push2 镜像节点
+            seen_urls = []
+            def mirror_get(url, **kwargs):
+                seen_urls.append(url)
+                if "82.push2.eastmoney.com" not in url:
+                    raise _req.ConnectionError("primary reset")
+                m = MagicMock(status_code=200)
+                m.json.return_value = {"mirror": True}
+                return m
+
+            mirror_sess = MagicMock(get=MagicMock(side_effect=mirror_get))
+            with patch.object(client, "get_session", return_value=mirror_sess):
+                res = client.get_json("https://push2.eastmoney.com/api/qt/ulist.np/get", attempts=2)
+            self.assertEqual(res, {"mirror": True})
+            self.assertTrue(any("82.push2.eastmoney.com" in u for u in seen_urls))
+        finally:
+            tracker.reset()
+
+    def test_data_fetcher_tencent_mirror_failover(self):
+        import requests as _req
+        from unittest.mock import MagicMock, patch
+        from core.http_client import get_http_health_tracker
+        from data_fetcher import DataFetcher
+
+        tracker = get_http_health_tracker()
+        tracker.reset()
+        try:
+            df_fetcher = DataFetcher()
+            called = []
+
+            def fake_get(url, **kwargs):
+                called.append(url)
+                if "web.ifzq.gtimg.cn" in url:
+                    raise _req.ConnectionError("primary tencent timeout")
+                m = MagicMock(status_code=200)
+                m.json.return_value = {
+                    "data": {
+                        "sh600519": {
+                            "qfqday": [["2026-12-18", "1500", "1510", "1520", "1490", "10000"]]
+                        }
+                    }
+                }
+                return m
+
+            fake_sess = MagicMock(get=MagicMock(side_effect=fake_get))
+            with patch.object(df_fetcher._http, "get_session", return_value=fake_sess):
+                recs = df_fetcher._fetch_tencent_qfq_records("sh600519", "daily", 10)
+            self.assertEqual(len(recs), 1)
+            self.assertEqual(recs[0]["_source"], "tencent")
+            self.assertEqual(recs[0]["_adjustment"], "qfq")
+            self.assertTrue(any("proxy.finance.qq.com" in u for u in called))
+        finally:
+            tracker.reset()
+
+
 if __name__ == "__main__":
     unittest.main()

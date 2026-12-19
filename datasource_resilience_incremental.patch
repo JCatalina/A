@@ -1,0 +1,755 @@
+diff --git a/backend/core/http_client.py b/backend/core/http_client.py
+index 7b78aee..1e2f688 100644
+--- a/backend/core/http_client.py
++++ b/backend/core/http_client.py
+@@ -1,16 +1,20 @@
+ """
+ 线程安全 HTTP 客户端基础设施。
+-统一封装 thread-local requests.Session、trust_env=False（绕开系统代理干扰国内财经源）、
+-连接池复用、域名级并发限流（HostRateLimiter）以及带退避重试的 JSON / 文本抓取。
++统一封装 thread-local requests.Session、trust_env=False（绕开系统代理干扰国内财经源，支持环境变量显式配置代理）、
++连接池复用、子域名级并发限流（HostRateLimiter）、子域名隔离熔断（HostCircuitBreaker）、
++URL 级并发 Single-Flight 合并、东财/腾讯镜像节点自动切换、死连接自动重建与故障 Stale 兜底缓存。
+ """
+ from __future__ import annotations
+ 
++import copy
+ import logging
++import os
++import random
+ import threading
+ import time
+-from collections import deque
++from collections import OrderedDict, deque
+ from contextlib import contextmanager
+-from typing import Any, Deque, Dict, Iterator, List, Optional, Tuple
++from typing import Any, Callable, Deque, Dict, Iterator, List, Optional, Tuple
+ from urllib.parse import urlparse
+ 
+ import requests
+@@ -18,18 +22,75 @@ from requests.adapters import HTTPAdapter
+ 
+ logger = logging.getLogger(__name__)
+ 
++_UA_POOL: Tuple[str, ...] = (
++    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
++    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36",
++    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Edg/126.0.0.0 Safari/537.36",
++    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Safari/605.1.15",
++)
++
++
++def _env_float(name: str, default: float, lo: float, hi: float) -> float:
++    raw = os.getenv(name)
++    if not raw:
++        return default
++    try:
++        val = float(raw)
++        return max(lo, min(hi, val))
++    except (TypeError, ValueError):
++        return default
++
++
++def _normalize_timeout(timeout: Any) -> Any:
++    """将标量超时拆分为 (connect_timeout, read_timeout)，避免 TCP 握手黑洞长期挂死。"""
++    if isinstance(timeout, (int, float)) and timeout > 0:
++        t = float(timeout)
++        return (min(3.5, t), t)
++    return timeout
++
++
++def _mirror_url_for(url: str) -> Optional[str]:
++    """为高抖动财经接口提供同结构备用镜像节点，仅在网络/5xx/429 重试时启用。"""
++    u = str(url or "")
++    if u.startswith("https://push2.eastmoney.com/"):
++        return "https://82.push2.eastmoney.com/" + u[len("https://push2.eastmoney.com/"):]
++    if u.startswith("http://push2.eastmoney.com/"):
++        return "https://82.push2.eastmoney.com/" + u[len("http://push2.eastmoney.com/"):]
++    if "web.ifzq.gtimg.cn/appstock/app/fqkline/get" in u:
++        return u.replace(
++            "web.ifzq.gtimg.cn/appstock/app/fqkline/get",
++            "proxy.finance.qq.com/ifzqgtimg/appstock/app/newfqkline/get",
++            1,
++        )
++    if "proxy.finance.qq.com/ifzqgtimg/appstock/app/newfqkline/get" in u:
++        return u.replace(
++            "proxy.finance.qq.com/ifzqgtimg/appstock/app/newfqkline/get",
++            "web.ifzq.gtimg.cn/appstock/app/fqkline/get",
++            1,
++        )
++    return None
++
+ 
+ class HostRateLimiter:
+     """
+-    纯标准库实现的域名级并发信号量 + 最小请求间隔控制，
++    纯标准库实现的子域名级并发信号量 + 最小请求间隔控制，
+     防止启动预热或并发扫描期间对腾讯/东财/新浪等财经接口突发高并发触发限流或断连。
++    将东财 push2ex / datacenter-web / datacenter / kuaixun 与 push2/push2his 独立分桶，
++    避免单一行情节点抖动连坐涨停池、龙虎榜、资金流与快讯接口。
+     """
+ 
+     DEFAULT_RULES: Tuple[Tuple[Tuple[str, ...], Tuple[int, float]], ...] = (
+         (("qt.gtimg.cn",), (6, 0.04)),
++        (("proxy.finance.qq.com",), (4, 0.06)),
+         (("web.ifzq.gtimg.cn",), (4, 0.06)),
+         (("gtimg.cn", "finance.qq.com"), (4, 0.06)),
++        (("push2ex.eastmoney.com",), (3, 0.10)),
++        (("datacenter-web.eastmoney.com",), (3, 0.10)),
++        (("datacenter.eastmoney.com",), (3, 0.10)),
++        (("kuaixun.eastmoney.com",), (4, 0.08)),
+         (("eastmoney.com",), (3, 0.10)),
++        (("hq.sinajs.cn",), (6, 0.04)),
++        (("vip.stock.finance.sina.com.cn",), (3, 0.08)),
+         (("sina.com.cn", "sinajs.cn"), (4, 0.05)),
+         (("10jqka.com.cn",), (2, 0.20)),
+     )
+@@ -44,11 +105,12 @@ class HostRateLimiter:
+     @classmethod
+     def _bucket_and_rule(cls, url: str) -> Tuple[str, int, float]:
+         host = (urlparse(str(url or "")).hostname or "default").lower()
++        gap_scale = _env_float("QUANT_HTTP_MIN_GAP_SCALE", 1.0, 0.2, 5.0)
+         for suffixes, (max_conc, min_gap) in cls.DEFAULT_RULES:
+             for suf in suffixes:
+                 if host == suf or host.endswith("." + suf):
+-                    return suf, max_conc, min_gap
+-        return host or "default", cls.FALLBACK_RULE[0], cls.FALLBACK_RULE[1]
++                    return suf, max_conc, round(min_gap * gap_scale, 4)
++        return host or "default", cls.FALLBACK_RULE[0], round(cls.FALLBACK_RULE[1] * gap_scale, 4)
+ 
+     def _get_controls(self, url: str) -> Tuple[threading.Semaphore, threading.Lock, str, float]:
+         bucket, max_conc, min_gap = self._bucket_and_rule(url)
+@@ -86,7 +148,7 @@ class CircuitOpenError(RuntimeError):
+ 
+ 
+ class HostCircuitBreaker:
+-    """线程安全的域名级半开式熔断器（连续失败达到阈值后短时熔断，超时后放行单次探测）。"""
++    """线程安全的子域名级半开式熔断器（连续失败达到阈值后短时熔断，超时后放行单次探测）。"""
+ 
+     def __init__(self, failure_threshold: int = 5, recovery_timeout: float = 30.0) -> None:
+         self.failure_threshold = max(1, int(failure_threshold))
+@@ -280,104 +342,297 @@ def throttled_request(url: str) -> Iterator[_RequestProbe]:
+             _CIRCUIT_BREAKER.release_probe(url)
+ 
+ 
++class _InFlightCall:
++    __slots__ = ("event", "result")
++
++    def __init__(self) -> None:
++        self.event = threading.Event()
++        self.result: Any = None
++
++
+ class ThreadLocalHttpClient:
+-    """线程局部隔离的 HTTP 客户端"""
++    """
++    线程局部隔离的高可用 HTTP 客户端：
++    - 线程隔离连接池 + 连接/读取超时分离
++    - 断连/超时自动重建 Session 淘汰死 Keep-Alive 套接字，末次重试附带 Connection: close
++    - 东财/腾讯高抖动接口自动切换备用镜像节点
++    - URL 级并发 Single-Flight 请求合并，大幅削减并发尖峰 QPS
++    - 故障时自动回退最近有效响应（Failure-Only Stale Fallback，默认保留 30 分钟）
++    - 支持通过环境变量 QUANT_HTTP_PROXY / QUANT_TRUST_ENV 按需启用代理
++    """
+ 
+     def __init__(
+         self,
+         pool_size: int = 12,
+         default_timeout: float = 8.0,
+         default_headers: Optional[Dict[str, str]] = None,
++        stale_ttl_sec: float = 1800.0,
++        stale_max_entries: int = 512,
+     ) -> None:
+         self.pool_size = pool_size
+         self.default_timeout = default_timeout
+         self.default_headers = dict(default_headers or {})
++        self.stale_ttl_sec = max(0.0, float(stale_ttl_sec))
++        self.stale_max_entries = max(16, int(stale_max_entries))
+         self._tls = threading.local()
++        self._sf_lock = threading.Lock()
++        self._inflight: Dict[Tuple[Any, ...], _InFlightCall] = {}
++        self._stale_lock = threading.Lock()
++        self._stale_cache: "OrderedDict[Tuple[Any, ...], Tuple[float, Any]]" = OrderedDict()
+ 
+     def get_session(self) -> requests.Session:
+         sess = getattr(self._tls, "session", None)
+         if sess is None:
+             sess = requests.Session()
+-            sess.trust_env = False
++            trust_env = str(os.getenv("QUANT_TRUST_ENV", "")).strip().lower() in ("1", "true", "yes")
++            sess.trust_env = trust_env
++            proxy_url = str(os.getenv("QUANT_HTTP_PROXY", "")).strip()
++            if proxy_url:
++                sess.proxies = {"http": proxy_url, "https": proxy_url}
+             adapter = HTTPAdapter(pool_connections=self.pool_size, pool_maxsize=self.pool_size)
+             sess.mount("http://", adapter)
+             sess.mount("https://", adapter)
+             if self.default_headers:
+                 sess.headers.update(self.default_headers)
++            if "User-Agent" not in sess.headers:
++                sess.headers["User-Agent"] = random.choice(_UA_POOL)
+             self._tls.session = sess
+         return sess
+ 
++    def reset_session(self) -> None:
++        """关闭并丢弃当前线程的 Session，淘汰服务端已断开的半开 Keep-Alive 连接。"""
++        sess = getattr(self._tls, "session", None)
++        if sess is not None:
++            try:
++                sess.close()
++            except Exception:
++                pass
++            self._tls.session = None
++
++    def clear_stale_cache(self) -> None:
++        with self._stale_lock:
++            self._stale_cache.clear()
++
++    @staticmethod
++    def _make_key(kind: str, url: str, params: Optional[Dict[str, Any]] = None) -> Tuple[Any, ...]:
++        if params:
++            try:
++                p_key = tuple(sorted((str(k), str(v)) for k, v in params.items()))
++            except Exception:
++                p_key = (str(params),)
++        else:
++            p_key = ()
++        return (kind, str(url), p_key)
++
++    def _put_stale(self, key: Tuple[Any, ...], value: Any) -> None:
++        if self.stale_ttl_sec <= 0 or value is None:
++            return
++        try:
++            stored = copy.deepcopy(value) if isinstance(value, (dict, list)) else value
++        except Exception:
++            stored = value
++        with self._stale_lock:
++            self._stale_cache[key] = (time.monotonic(), stored)
++            self._stale_cache.move_to_end(key)
++            while len(self._stale_cache) > self.stale_max_entries:
++                self._stale_cache.popitem(last=False)
++
++    def _get_stale(self, key: Tuple[Any, ...], max_age_sec: Optional[float] = None) -> Optional[Any]:
++        ttl = self.stale_ttl_sec if max_age_sec is None else max(0.0, float(max_age_sec))
++        if ttl <= 0:
++            return None
++        with self._stale_lock:
++            item = self._stale_cache.get(key)
++            if item is None:
++                return None
++            ts, val = item
++            if (time.monotonic() - ts) > ttl:
++                self._stale_cache.pop(key, None)
++                return None
++            self._stale_cache.move_to_end(key)
++        try:
++            return copy.deepcopy(val) if isinstance(val, (dict, list)) else val
++        except Exception:
++            return val
++
++    def _run_single_flight(self, key: Tuple[Any, ...], fn: Callable[[], Any]) -> Any:
++        with self._sf_lock:
++            existing = self._inflight.get(key)
++            if existing is None:
++                call = _InFlightCall()
++                self._inflight[key] = call
++                is_leader = True
++            else:
++                call = existing
++                is_leader = False
++        if not is_leader:
++            call.event.wait(timeout=max(10.0, float(self.default_timeout) * 3.0))
++            val = call.result
++            return copy.deepcopy(val) if isinstance(val, (dict, list)) else val
++        try:
++            res = fn()
++            call.result = res
++            return res
++        finally:
++            with self._sf_lock:
++                self._inflight.pop(key, None)
++            call.event.set()
++
++    @staticmethod
++    def _retry_backoff(attempt_idx: int) -> None:
++        delay = min(1.5, 0.22 * (2 ** attempt_idx) + random.uniform(0.04, 0.16))
++        time.sleep(delay)
++
+     def get_json(
+         self,
+         url: str,
+         timeout: Optional[float] = None,
+-        attempts: int = 2,
++        attempts: int = 3,
+         headers: Optional[Dict[str, str]] = None,
+         params: Optional[Dict[str, Any]] = None,
++        allow_stale: bool = True,
+     ) -> Optional[Any]:
+-        sess = self.get_session()
+-        eff_timeout = timeout if timeout is not None else self.default_timeout
+-        for i in range(max(1, attempts)):
+-            try:
+-                client_err_code: Optional[int] = None
+-                with throttled_request(url) as probe:
+-                    r = sess.get(url, params=params, timeout=eff_timeout, headers=headers)
+-                    if r.status_code == 429 or r.status_code >= 500:
+-                        probe.mark_error(f"HTTP {r.status_code}")
+-                        raise requests.HTTPError(f"HTTP {r.status_code}")
+-                    if r.status_code >= 400:
+-                        probe.mark_client_error(f"HTTP {r.status_code}")
+-                        client_err_code = r.status_code
++        key = self._make_key("json", url, params)
++
++        def _do() -> Optional[Any]:
++            eff_timeout = _normalize_timeout(timeout if timeout is not None else self.default_timeout)
++            n_attempts = max(1, int(attempts))
++            mirror_url = _mirror_url_for(url)
++            client_err_seen = False
++
++            for i in range(n_attempts):
++                req_url = mirror_url if (mirror_url and i == n_attempts - 1 and n_attempts >= 2) else url
++                req_headers = dict(headers) if headers else None
++                if i > 0:
++                    req_headers = dict(req_headers or {})
++                    if i == n_attempts - 1:
++                        req_headers.setdefault("Connection", "close")
++                sess = self.get_session()
++                try:
++                    client_err_code: Optional[int] = None
++                    with throttled_request(req_url) as probe:
++                        r = sess.get(req_url, params=params, timeout=eff_timeout, headers=req_headers)
++                        if r.status_code == 429 or r.status_code >= 500:
++                            probe.mark_error(f"HTTP {r.status_code}")
++                            raise requests.HTTPError(f"HTTP {r.status_code}")
++                        if r.status_code >= 400:
++                            probe.mark_client_error(f"HTTP {r.status_code}")
++                            client_err_code = r.status_code
++                        else:
++                            data = r.json()
++                            self._put_stale(key, data)
++                            return data
++                    if client_err_code is not None:
++                        client_err_seen = True
++                        logger.warning("http json client error %s: HTTP %s", req_url[:80], client_err_code)
++                        return None
++                except CircuitOpenError as e:
++                    if mirror_url and req_url != mirror_url:
++                        try:
++                            with throttled_request(mirror_url) as probe:
++                                r = sess.get(mirror_url, params=params, timeout=eff_timeout, headers=req_headers)
++                                if r.status_code == 200:
++                                    data = r.json()
++                                    self._put_stale(key, data)
++                                    return data
++                                if r.status_code == 429 or r.status_code >= 500:
++                                    probe.mark_error(f"HTTP {r.status_code}")
++                        except Exception:
++                            pass
++                    logger.warning("http json fast-fail (circuit open) %s: %s", req_url[:80], e)
++                    break
++                except Exception as e:
++                    self.reset_session()
++                    if i == n_attempts - 1:
++                        logger.warning("http json fetch failed %s: %s", req_url[:80], e)
+                     else:
+-                        return r.json()
+-                if client_err_code is not None:
+-                    logger.warning("http json client error %s: HTTP %s", url[:80], client_err_code)
+-                    return None
+-            except CircuitOpenError as e:
+-                logger.warning("http json fast-fail (circuit open) %s: %s", url[:80], e)
+-                return None
+-            except Exception as e:
+-                if i == attempts - 1:
+-                    logger.warning("http json fetch failed %s: %s", url[:80], e)
+-                else:
+-                    time.sleep(0.25 * (i + 1))
+-        return None
++                        self._retry_backoff(i)
++
++            if allow_stale and not client_err_seen:
++                stale = self._get_stale(key)
++                if stale is not None:
++                    logger.warning("http json serving stale cached response for %s", url[:80])
++                    return stale
++            return None
++
++        return self._run_single_flight(key, _do)
+ 
+     def get_text(
+         self,
+         url: str,
+         timeout: Optional[float] = None,
+-        attempts: int = 2,
++        attempts: int = 3,
+         encoding: Optional[str] = None,
+         headers: Optional[Dict[str, str]] = None,
++        allow_stale: bool = True,
+     ) -> Optional[str]:
+-        sess = self.get_session()
+-        eff_timeout = timeout if timeout is not None else self.default_timeout
+-        for i in range(max(1, attempts)):
+-            try:
+-                client_err_code: Optional[int] = None
+-                with throttled_request(url) as probe:
+-                    r = sess.get(url, timeout=eff_timeout, headers=headers)
+-                    if r.status_code == 429 or r.status_code >= 500:
+-                        probe.mark_error(f"HTTP {r.status_code}")
+-                        raise requests.HTTPError(f"HTTP {r.status_code}")
+-                    if r.status_code >= 400:
+-                        probe.mark_client_error(f"HTTP {r.status_code}")
+-                        client_err_code = r.status_code
++        key = self._make_key("text", url, None)
++
++        def _do() -> Optional[str]:
++            eff_timeout = _normalize_timeout(timeout if timeout is not None else self.default_timeout)
++            n_attempts = max(1, int(attempts))
++            mirror_url = _mirror_url_for(url)
++            client_err_seen = False
++
++            for i in range(n_attempts):
++                req_url = mirror_url if (mirror_url and i == n_attempts - 1 and n_attempts >= 2) else url
++                req_headers = dict(headers) if headers else None
++                if i > 0:
++                    req_headers = dict(req_headers or {})
++                    if i == n_attempts - 1:
++                        req_headers.setdefault("Connection", "close")
++                sess = self.get_session()
++                try:
++                    client_err_code: Optional[int] = None
++                    with throttled_request(req_url) as probe:
++                        r = sess.get(req_url, timeout=eff_timeout, headers=req_headers)
++                        if r.status_code == 429 or r.status_code >= 500:
++                            probe.mark_error(f"HTTP {r.status_code}")
++                            raise requests.HTTPError(f"HTTP {r.status_code}")
++                        if r.status_code >= 400:
++                            probe.mark_client_error(f"HTTP {r.status_code}")
++                            client_err_code = r.status_code
++                        else:
++                            if encoding:
++                                r.encoding = encoding
++                            txt = r.text
++                            if txt:
++                                self._put_stale(key, txt)
++                            return txt
++                    if client_err_code is not None:
++                        client_err_seen = True
++                        logger.warning("http text client error %s: HTTP %s", req_url[:80], client_err_code)
++                        return None
++                except CircuitOpenError as e:
++                    if mirror_url and req_url != mirror_url:
++                        try:
++                            with throttled_request(mirror_url) as probe:
++                                r = sess.get(mirror_url, timeout=eff_timeout, headers=req_headers)
++                                if r.status_code == 200:
++                                    if encoding:
++                                        r.encoding = encoding
++                                    txt = r.text
++                                    if txt:
++                                        self._put_stale(key, txt)
++                                    return txt
++                                if r.status_code == 429 or r.status_code >= 500:
++                                    probe.mark_error(f"HTTP {r.status_code}")
++                        except Exception:
++                            pass
++                    logger.warning("http text fast-fail (circuit open) %s: %s", req_url[:80], e)
++                    break
++                except Exception as e:
++                    self.reset_session()
++                    if i == n_attempts - 1:
++                        logger.warning("http text fetch failed %s: %s", req_url[:80], e)
+                     else:
+-                        if encoding:
+-                            r.encoding = encoding
+-                        return r.text
+-                if client_err_code is not None:
+-                    logger.warning("http text client error %s: HTTP %s", url[:80], client_err_code)
+-                    return None
+-            except CircuitOpenError as e:
+-                logger.warning("http text fast-fail (circuit open) %s: %s", url[:80], e)
+-                return None
+-            except Exception as e:
+-                if i == attempts - 1:
+-                    logger.warning("http text fetch failed %s: %s", url[:80], e)
+-                else:
+-                    time.sleep(0.25 * (i + 1))
+-        return None
++                        self._retry_backoff(i)
++
++            if allow_stale and not client_err_seen:
++                stale = self._get_stale(key)
++                if stale is not None:
++                    logger.warning("http text serving stale cached response for %s", url[:80])
++                    return stale
++            return None
+ 
++        return self._run_single_flight(key, _do)
+diff --git a/backend/data_fetcher.py b/backend/data_fetcher.py
+index aec5869..df1fa36 100644
+--- a/backend/data_fetcher.py
++++ b/backend/data_fetcher.py
+@@ -9,7 +9,7 @@ import pandas as pd
+ from typing import Dict, List, Optional, Any
+ from datetime import datetime
+ from core.cn_calendar import now_cn
+-from core.http_client import ThreadLocalHttpClient, throttled_request
++from core.http_client import CircuitOpenError, ThreadLocalHttpClient, _normalize_timeout, throttled_request
+ from core.market_rules import get_limit_pct, normalize_a_share_code
+ 
+ logger = logging.getLogger(__name__)
+@@ -99,19 +99,37 @@ class DataFetcher:
+         """向后兼容旧调用方与单测对 fetcher.session 的访问。"""
+         return self._http.get_session()
+ 
+-    def _http_get(self, url: str, timeout: int = 6):
+-        """线程局部连接池 + 限流熔断 HTTP GET（不加全局串行锁，并上报 429/5xx 至熔断器）"""
+-        sess = self._http.get_session()
+-        with throttled_request(url) as probe:
+-            resp = sess.get(url, timeout=timeout)
+-            sc = getattr(resp, "status_code", None)
+-            if isinstance(sc, int):
+-                if sc == 429 or sc >= 500:
+-                    probe.mark_error(f"HTTP {sc}")
+-                    resp.raise_for_status()
+-                elif sc >= 400:
+-                    probe.mark_client_error(f"HTTP {sc}")
+-            return resp
++    def _http_get(self, url: str, timeout: int = 6, retries: int = 1):
++        """线程局部连接池 + 限流熔断 HTTP GET（断连/超时自动重建 Session 重试，上报 429/5xx 至熔断器）"""
++        eff_timeout = _normalize_timeout(timeout)
++        attempts = max(1, int(retries) + 1)
++        last_exc: Optional[Exception] = None
++        for i in range(attempts):
++            sess = self._http.get_session()
++            try:
++                with throttled_request(url) as probe:
++                    if i > 0:
++                        resp = sess.get(url, timeout=eff_timeout, headers={"Connection": "close"})
++                    else:
++                        resp = sess.get(url, timeout=eff_timeout)
++                    sc = getattr(resp, "status_code", None)
++                    if isinstance(sc, int):
++                        if sc == 429 or sc >= 500:
++                            probe.mark_error(f"HTTP {sc}")
++                            resp.raise_for_status()
++                        elif sc >= 400:
++                            probe.mark_client_error(f"HTTP {sc}")
++                    return resp
++            except requests.RequestException as exc:
++                last_exc = exc
++                self._http.reset_session()
++                if i < attempts - 1:
++                    time.sleep(0.2 * (i + 1))
++                else:
++                    raise
++        if last_exc is not None:
++            raise last_exc
++        raise requests.RequestException("HTTP request failed")
+ 
+     @staticmethod
+     def _limit_pct_for_code(code: str, name: str = "") -> float:
+@@ -388,21 +406,35 @@ class DataFetcher:
+         return df
+ 
+     def _fetch_tencent_qfq_records(self, sym: str, period: str, count: int) -> List[Dict[str, Any]]:
+-        """腾讯前复权K线 (web.ifzq.gtimg.cn)，行序: date,open,close,high,low,volume(手)"""
++        """腾讯前复权K线 (web.ifzq.gtimg.cn 主节点 + proxy.finance.qq.com 备用镜像)，行序: date,open,close,high,low,volume(手)"""
+         kind = "day" if period == "daily" else "week"
+-        url = (f"https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?"
+-               f"param={sym},{kind},,,{count},qfq")
++        urls = [
++            f"https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param={sym},{kind},,,{count},qfq",
++            f"https://proxy.finance.qq.com/ifzqgtimg/appstock/app/newfqkline/get?param={sym},{kind},,,{count},qfq",
++        ]
+         js = None
+-        for attempt in range(2):
+-            resp = self._http_get(url, timeout=6)
++        last_err: Optional[Exception] = None
++        for idx, url in enumerate(urls):
+             try:
+-                js = resp.json()
+-                break
+-            except json.JSONDecodeError:
+-                if attempt == 0:
+-                    time.sleep(0.25)
+-                else:
++                for attempt in range(2):
++                    resp = self._http_get(url, timeout=6)
++                    try:
++                        js = resp.json()
++                        break
++                    except json.JSONDecodeError:
++                        if attempt == 0:
++                            time.sleep(0.25)
++                        else:
++                            raise
++                if isinstance(js, dict) and ((js.get("data") or {}).get(sym) or {}):
++                    break
++            except (requests.RequestException, CircuitOpenError, json.JSONDecodeError) as exc:
++                last_err = exc
++                if idx == len(urls) - 1:
+                     raise
++                logger.debug("Tencent primary kline node failed (%s), failing over to mirror: %s", url[:48], exc)
++        if js is None and last_err is not None:
++            raise last_err
+         js = js or {}
+         node = (js.get("data") or {}).get(sym, {}) or {}
+         # v2.6: 键名随周期变化(日K=qfqday/day, 周K=qfqweek/week)。
+diff --git a/backend/news_engine.py b/backend/news_engine.py
+index 33d99bc..da77573 100644
+--- a/backend/news_engine.py
++++ b/backend/news_engine.py
+@@ -28,6 +28,7 @@ from email.utils import parsedate_to_datetime
+ from typing import Any, Callable, Dict, List, Optional, Tuple
+ 
+ import requests
++from core.http_client import CircuitOpenError, _normalize_timeout, throttled_request
+ 
+ from news_interpret import RULES_VERSION, interpret
+ 
+@@ -98,11 +99,19 @@ def _http_get(url: str, headers: Optional[Dict[str, str]] = None, params: Option
+     h = {"User-Agent": UA, "Accept": "*/*"}
+     if headers:
+         h.update(headers)
++    eff_timeout = _normalize_timeout(HTTP_TIMEOUT)
+     try:
+-        resp = requests.get(url, headers=h, params=params, timeout=HTTP_TIMEOUT)
+-        if resp.status_code == 200:
+-            return resp
+-        logger.warning("news HTTP %s for %s", resp.status_code, url[:80])
++        with throttled_request(url) as probe:
++            resp = requests.get(url, headers=h, params=params, timeout=eff_timeout)
++            if resp.status_code == 200:
++                return resp
++            if resp.status_code == 429 or resp.status_code >= 500:
++                probe.mark_error(f"HTTP {resp.status_code}")
++            elif resp.status_code >= 400:
++                probe.mark_client_error(f"HTTP {resp.status_code}")
++            logger.warning("news HTTP %s for %s", resp.status_code, url[:80])
++    except CircuitOpenError as e:
++        logger.warning("news fast-fail (circuit open) %s: %s", url[:80], e)
+     except Exception as e:
+         logger.warning("news fetch failed %s: %s", url[:80], e)
+     return None
+diff --git a/backend/test_startup_perf_regressions.py b/backend/test_startup_perf_regressions.py
+index f94268f..67744bc 100644
+--- a/backend/test_startup_perf_regressions.py
++++ b/backend/test_startup_perf_regressions.py
+@@ -300,5 +300,117 @@ class StartupPerfRegressionTests(unittest.TestCase):
+             self.assertIsNone(eng._live_cache, "跨交易日旧推荐快照不应在冷启动被直接展示")
+ 
+ 
++    def test_http_client_subhost_isolation_single_flight_mirror_and_stale_fallback(self):
++        import requests as _req
++        from unittest.mock import MagicMock, patch
++        from core.http_client import (
++            HostCircuitBreaker,
++            ThreadLocalHttpClient,
++            get_http_health_tracker,
++        )
++
++        tracker = get_http_health_tracker()
++        tracker.reset()
++        try:
++            # 1) 东财子域名熔断隔离：push2 熔断不得连坐 push2ex / datacenter-web
++            cb = HostCircuitBreaker(failure_threshold=2, recovery_timeout=30.0)
++            cb.record_failure("https://push2.eastmoney.com/api/qt/clist/get")
++            cb.record_failure("https://push2.eastmoney.com/api/qt/clist/get")
++            ok_push2, b_push2, _ = cb.allow_request("https://push2.eastmoney.com/api/qt/clist/get")
++            ok_push2ex, b_push2ex, _ = cb.allow_request("https://push2ex.eastmoney.com/getTopicZTPool")
++            ok_dc, b_dc, _ = cb.allow_request("https://datacenter-web.eastmoney.com/api/data/v1/get")
++            self.assertFalse(ok_push2)
++            self.assertEqual(b_push2, "eastmoney.com")
++            self.assertTrue(ok_push2ex)
++            self.assertEqual(b_push2ex, "push2ex.eastmoney.com")
++            self.assertTrue(ok_dc)
++            self.assertEqual(b_dc, "datacenter-web.eastmoney.com")
++
++            # 2) URL 级并发 Single-Flight 合并
++            client = ThreadLocalHttpClient(default_timeout=4.0, stale_ttl_sec=600.0)
++            calls = []
++
++            def slow_get(url, **kwargs):
++                calls.append(url)
++                time.sleep(0.06)
++                m = MagicMock(status_code=200)
++                m.json.return_value = {"ok": True, "n": len(calls)}
++                return m
++
++            fake_sess = MagicMock(get=MagicMock(side_effect=slow_get))
++            with patch.object(client, "get_session", return_value=fake_sess):
++                outs = []
++                def worker():
++                    outs.append(client.get_json("https://push2ex.eastmoney.com/getTopicZDFenBu", attempts=1))
++                ts = [threading.Thread(target=worker) for _ in range(4)]
++                for t in ts:
++                    t.start()
++                for t in ts:
++                    t.join()
++            self.assertEqual(len(calls), 1)
++            self.assertEqual(len(outs), 4)
++            self.assertTrue(all(o == {"ok": True, "n": 1} for o in outs))
++
++            # 3) 故障 Stale 兜底：后续上游断连时返回最近一次有效快照
++            broken_sess = MagicMock(get=MagicMock(side_effect=_req.ConnectionError("RemoteDisconnected")))
++            with patch.object(client, "get_session", return_value=broken_sess):
++                fallback = client.get_json("https://push2ex.eastmoney.com/getTopicZDFenBu", attempts=1)
++            self.assertEqual(fallback, {"ok": True, "n": 1})
++
++            # 4) 东财 push2 失败后自动切换 82.push2 镜像节点
++            seen_urls = []
++            def mirror_get(url, **kwargs):
++                seen_urls.append(url)
++                if "82.push2.eastmoney.com" not in url:
++                    raise _req.ConnectionError("primary reset")
++                m = MagicMock(status_code=200)
++                m.json.return_value = {"mirror": True}
++                return m
++
++            mirror_sess = MagicMock(get=MagicMock(side_effect=mirror_get))
++            with patch.object(client, "get_session", return_value=mirror_sess):
++                res = client.get_json("https://push2.eastmoney.com/api/qt/ulist.np/get", attempts=2)
++            self.assertEqual(res, {"mirror": True})
++            self.assertTrue(any("82.push2.eastmoney.com" in u for u in seen_urls))
++        finally:
++            tracker.reset()
++
++    def test_data_fetcher_tencent_mirror_failover(self):
++        import requests as _req
++        from unittest.mock import MagicMock, patch
++        from core.http_client import get_http_health_tracker
++        from data_fetcher import DataFetcher
++
++        tracker = get_http_health_tracker()
++        tracker.reset()
++        try:
++            df_fetcher = DataFetcher()
++            called = []
++
++            def fake_get(url, **kwargs):
++                called.append(url)
++                if "web.ifzq.gtimg.cn" in url:
++                    raise _req.ConnectionError("primary tencent timeout")
++                m = MagicMock(status_code=200)
++                m.json.return_value = {
++                    "data": {
++                        "sh600519": {
++                            "qfqday": [["2026-12-18", "1500", "1510", "1520", "1490", "10000"]]
++                        }
++                    }
++                }
++                return m
++
++            fake_sess = MagicMock(get=MagicMock(side_effect=fake_get))
++            with patch.object(df_fetcher._http, "get_session", return_value=fake_sess):
++                recs = df_fetcher._fetch_tencent_qfq_records("sh600519", "daily", 10)
++            self.assertEqual(len(recs), 1)
++            self.assertEqual(recs[0]["_source"], "tencent")
++            self.assertEqual(recs[0]["_adjustment"], "qfq")
++            self.assertTrue(any("proxy.finance.qq.com" in u for u in called))
++        finally:
++            tracker.reset()
++
++
+ if __name__ == "__main__":
+     unittest.main()

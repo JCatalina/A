@@ -1,0 +1,932 @@
+diff --git a/backend/app.py b/backend/app.py
+index 784836d..89557a2 100644
+--- a/backend/app.py
++++ b/backend/app.py
+@@ -13,6 +13,7 @@ from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
+ from fastapi.staticfiles import StaticFiles
+ 
+ import time
++from typing import Any, Dict
+ from core.auth import SESSION_COOKIE_NAME, is_using_default_weak_password, verify_session_token
+ from core.cn_calendar import now_cn
+ from core.http_client import get_http_health_snapshot
+@@ -135,6 +136,57 @@ def health_detail():
+     }
+ 
+ 
++@app.get("/api/health/datasources", tags=["system"])
++def health_datasources():
++    """受鉴权保护的数据源全景健康看板（本地 PITStore、因子面板新鲜度、可插拔通道与子域名熔断状态）"""
++    http_health = get_http_health_snapshot()
++    degraded = [k for k, v in http_health.items() if v.get("status") != "healthy"]
++
++    pit_info: Dict[str, Any] = {"initialized": False}
++    try:
++        from core.pit_store import get_default_pit_store
++        pit_info = get_default_pit_store().summary()
++    except Exception as e:
++        pit_info = {"initialized": False, "error": str(e)[:120]}
++
++    panel_info: Dict[str, Any] = {"loaded": False}
++    try:
++        fe = getattr(runtime, "factor_engine", None)
++        if fe is not None and fe.panel is not None and len(fe.panel.dates) > 0:
++            panel_info = {
++                "loaded": True,
++                "codes": len(fe.panel.codes),
++                "days": len(fe.panel.dates),
++                "date_to": str(fe.panel.dates[-1]),
++                "source": (fe.panel.meta or {}).get("source", "unknown"),
++                "is_fresh": bool(fe.panel_is_fresh()),
++            }
++    except Exception as e:
++        panel_info = {"loaded": False, "error": str(e)[:120]}
++
++    providers_info: Dict[str, Any] = {}
++    try:
++        from core.providers import get_provider_registry
++        providers_info = get_provider_registry().status_snapshot()
++    except Exception as e:
++        providers_info = {"error": str(e)[:120]}
++
++    return {
++        "status": "degraded" if degraded else "ok",
++        "cn_time": now_cn().strftime("%Y-%m-%d %H:%M:%S"),
++        "pit_store": pit_info,
++        "factor_panel": panel_info,
++        "providers": providers_info,
++        "runtime_tuning": {
++            "http_min_gap_scale": os.getenv("QUANT_HTTP_MIN_GAP_SCALE", "1.0"),
++            "http_proxy_configured": bool(os.getenv("QUANT_HTTP_PROXY", "").strip()),
++            "trust_env": str(os.getenv("QUANT_TRUST_ENV", "")).strip().lower() in ("1", "true", "yes"),
++        },
++        "degraded_http_buckets": degraded,
++        "http_buckets": http_health,
++    }
++
++
+ @app.middleware("http")
+ async def auth_gate_middleware(request: Request, call_next):
+     path = request.url.path
+diff --git a/backend/core/providers.py b/backend/core/providers.py
+new file mode 100644
+index 0000000..26bd582
+--- /dev/null
++++ b/backend/core/providers.py
+@@ -0,0 +1,459 @@
++"""
++统一可插拔行情数据源注册中心（Phase 2 & Phase 3）：
++- MooTDXProvider：开源通达信 TCP 多节点自动测速/重连（盘中实时快照、日/周/分钟 K 线，零成本绕开东财 HTTP WAF）
++- TushareProProvider：官方 Tushare Pro HTTP API（配置 TUSHARE_TOKEN 即启用，零额外依赖，官方复权与日线口径）
++- MiniQMTProvider：券商 QMT / MiniQMT（支持本机 xtquant 或局域网桥接 QUANT_QMT_BRIDGE_URL）
++- ProviderRegistry：按 QUANT_PRIMARY_PROVIDER（auto | qmt | mootdx | tushare | http）动态路由，任一源不可用时平滑回退。
++"""
++from __future__ import annotations
++
++import logging
++import os
++import threading
++import time
++from datetime import timedelta
++from typing import Any, Dict, List, Optional, Sequence
++
++import requests
++
++from core.cn_calendar import now_cn
++from core.http_client import _normalize_timeout, throttled_request
++from core.market_rules import get_limit_pct, normalize_a_share_code
++
++logger = logging.getLogger(__name__)
++
++
++class BaseMarketProvider:
++    name: str = "base"
++
++    def is_available(self) -> bool:
++        return False
++
++    def get_realtime_quote(self, code: str) -> Optional[Dict[str, Any]]:
++        return None
++
++    def get_kline_records(self, code: str, period: str = "daily", count: int = 250) -> List[Dict[str, Any]]:
++        """返回标准原始记录列表：[{d, o, c, h, l, v(股), _source, _adjustment}]。"""
++        return []
++
++    def status_snapshot(self) -> Dict[str, Any]:
++        return {"name": self.name, "available": self.is_available()}
++
++
++class MooTDXProvider(BaseMarketProvider):
++    """通达信 TCP 开源行情通道（pip install mootdx 后自动启用，不安装时静默降级）。"""
++
++    name = "mootdx"
++
++    def __init__(self) -> None:
++        self._lock = threading.Lock()
++        self._client: Any = None
++        self._import_checked = False
++        self._has_pkg = False
++        self._last_error: Optional[str] = None
++        self._disabled_until = 0.0
++
++    def _check_pkg(self) -> bool:
++        if not self._import_checked:
++            try:
++                import mootdx.quotes  # type: ignore  # noqa: F401
++                self._has_pkg = True
++            except Exception:
++                self._has_pkg = False
++            self._import_checked = True
++        return self._has_pkg
++
++    def is_available(self) -> bool:
++        if str(os.getenv("QUANT_DISABLE_MOOTDX", "")).strip().lower() in ("1", "true", "yes"):
++            return False
++        if time.monotonic() < self._disabled_until:
++            return False
++        return self._check_pkg()
++
++    def _get_client(self) -> Any:
++        if not self.is_available():
++            return None
++        with self._lock:
++            if self._client is None:
++                try:
++                    from mootdx.quotes import Quotes  # type: ignore
++                    self._client = Quotes.factory(market="std", bestip=True, multithread=True, heartbeat=True)
++                except Exception as exc:
++                    self._last_error = str(exc)[:160]
++                    self._disabled_until = time.monotonic() + 60.0
++                    logger.warning("MooTDX init failed (cooldown 60s): %s", exc)
++                    return None
++            return self._client
++
++    def _reset_client(self, err: Exception) -> None:
++        with self._lock:
++            self._client = None
++            self._last_error = str(err)[:160]
++            self._disabled_until = time.monotonic() + 30.0
++
++    def get_realtime_quote(self, code: str) -> Optional[Dict[str, Any]]:
++        cli = self._get_client()
++        if cli is None:
++            return None
++        norm = normalize_a_share_code(code)
++        try:
++            df = cli.quotes(symbol=[norm])
++            if df is None or getattr(df, "empty", True):
++                return None
++            row = df.iloc[0]
++            price = float(row.get("price") or 0.0)
++            if price <= 0:
++                return None
++            prev_close = float(row.get("last_close") or price)
++            open_p = float(row.get("open") or price) or price
++            high = float(row.get("high") or price) or max(price, open_p)
++            low = float(row.get("low") or price) or min(price, open_p)
++            # 通达信 vol 单位为手 -> 转为股
++            vol = float(row.get("vol") or 0.0) * 100.0
++            amount = float(row.get("amount") or 0.0)
++            chg_pct = round((price - prev_close) / prev_close * 100.0, 2) if prev_close > 0 else 0.0
++            limit_pct = get_limit_pct(norm, "")
++            is_lu = prev_close > 0 and chg_pct >= (limit_pct - 0.5) and price >= prev_close * (1 + limit_pct / 100.0 - 0.001)
++            is_ld = prev_close > 0 and chg_pct <= -(limit_pct - 0.5) and price <= prev_close * (1 - limit_pct / 100.0 + 0.001)
++            return {
++                "date": now_cn().strftime("%Y-%m-%d"),
++                "open": open_p,
++                "close": price,
++                "high": max(high, price),
++                "low": min(low, price),
++                "volume": vol,
++                "amount": amount,
++                "change_pct": chg_pct,
++                "turnover": 0.0,
++                "turnover_provenance": {"status": "unknown", "basis": "mootdx_tcp"},
++                "prev_close": prev_close,
++                "is_limit_up": is_lu,
++                "is_limit_down": is_ld,
++                "source": "mootdx",
++            }
++        except Exception as exc:
++            self._reset_client(exc)
++            logger.debug("MooTDX realtime quote failed %s: %s", norm, exc)
++            return None
++
++    def get_kline_records(self, code: str, period: str = "daily", count: int = 250) -> List[Dict[str, Any]]:
++        cli = self._get_client()
++        if cli is None:
++            return []
++        norm = normalize_a_share_code(code)
++        freq = 9 if period == "daily" else (5 if period == "weekly" else None)
++        if freq is None:
++            return []
++        try:
++            df = cli.bars(symbol=norm, frequency=freq, offset=min(800, max(10, int(count))), adjust="qfq")
++            if df is None or getattr(df, "empty", True):
++                return []
++            records: List[Dict[str, Any]] = []
++            for idx, row in df.iterrows():
++                dt = str(row.get("datetime") or idx)[:10]
++                if len(dt) < 10:
++                    continue
++                records.append({
++                    "d": dt,
++                    "o": float(row.get("open") or 0.0),
++                    "c": float(row.get("close") or 0.0),
++                    "h": float(row.get("high") or 0.0),
++                    "l": float(row.get("low") or 0.0),
++                    "v": float(row.get("vol") or 0.0) * 100.0,  # 手 -> 股
++                    "_source": "mootdx",
++                    "_adjustment": "qfq",
++                })
++            return records[-int(count):] if records else []
++        except Exception as exc:
++            self._reset_client(exc)
++            logger.debug("MooTDX kline failed %s (%s): %s", norm, period, exc)
++            return []
++
++    def status_snapshot(self) -> Dict[str, Any]:
++        installed = self._check_pkg()
++        return {
++            "name": self.name,
++            "installed": installed,
++            "available": self.is_available(),
++            "last_error": self._last_error,
++            "hint": None if installed else "pip install mootdx 即可零成本启用通达信 TCP 双轨行情",
++        }
++
++
++class TushareProProvider(BaseMarketProvider):
++    """官方 Tushare Pro REST API 适配器（配置 TUSHARE_TOKEN 环境变量即可启用，零额外依赖）。"""
++
++    name = "tushare"
++    API_URL = "https://api.tushare.pro"
++
++    def __init__(self) -> None:
++        self._last_error: Optional[str] = None
++
++    @staticmethod
++    def _token() -> str:
++        return str(os.getenv("TUSHARE_TOKEN", "")).strip()
++
++    def is_available(self) -> bool:
++        return bool(self._token())
++
++    @staticmethod
++    def _ts_code(code: str) -> str:
++        norm = normalize_a_share_code(code)
++        if norm.startswith(("92", "4", "8")):
++            return f"{norm}.BJ"
++        if norm.startswith(("60", "68", "90")):
++            return f"{norm}.SH"
++        return f"{norm}.SZ"
++
++    def _call(self, api_name: str, params: Dict[str, Any], fields: str = "") -> Optional[List[Dict[str, Any]]]:
++        token = self._token()
++        if not token:
++            return None
++        payload = {"api_name": api_name, "token": token, "params": params, "fields": fields}
++        try:
++            with throttled_request(self.API_URL) as probe:
++                resp = requests.post(self.API_URL, json=payload, timeout=_normalize_timeout(8.0))
++                if resp.status_code == 429 or resp.status_code >= 500:
++                    probe.mark_error(f"HTTP {resp.status_code}")
++                    return None
++                if resp.status_code >= 400:
++                    probe.mark_client_error(f"HTTP {resp.status_code}")
++                    return None
++                js = resp.json()
++            if not isinstance(js, dict) or int(js.get("code", -1)) != 0:
++                self._last_error = str((js or {}).get("msg") or "tushare api error")[:160]
++                return None
++            data = js.get("data") or {}
++            cols = data.get("fields") or []
++            items = data.get("items") or []
++            return [dict(zip(cols, row)) for row in items]
++        except Exception as exc:
++            self._last_error = str(exc)[:160]
++            logger.debug("TusharePro %s failed: %s", api_name, exc)
++            return None
++
++    def get_kline_records(self, code: str, period: str = "daily", count: int = 250) -> List[Dict[str, Any]]:
++        if not self.is_available() or period not in ("daily", "weekly"):
++            return []
++        ts_code = self._ts_code(code)
++        end_dt = now_cn().date()
++        lookback_days = int(count * (10 if period == "weekly" else 2.0)) + 30
++        start_dt = end_dt - timedelta(days=lookback_days)
++        api_name = "daily" if period == "daily" else "weekly"
++        rows = self._call(
++            api_name,
++            {"ts_code": ts_code, "start_date": start_dt.strftime("%Y%m%d"), "end_date": end_dt.strftime("%Y%m%d")},
++            "trade_date,open,high,low,close,vol",
++        )
++        if not rows:
++            return []
++        adj_map: Dict[str, float] = {}
++        if period == "daily":
++            adj_rows = self._call(
++                "adj_factor",
++                {"ts_code": ts_code, "start_date": start_dt.strftime("%Y%m%d"), "end_date": end_dt.strftime("%Y%m%d")},
++                "trade_date,adj_factor",
++            )
++            if adj_rows:
++                for r in adj_rows:
++                    td = str(r.get("trade_date") or "")
++                    af = float(r.get("adj_factor") or 0.0)
++                    if td and af > 0:
++                        adj_map[td] = af
++
++        rows.sort(key=lambda r: str(r.get("trade_date") or ""))
++        latest_adj = 0.0
++        if adj_map:
++            latest_td = max(adj_map.keys())
++            latest_adj = adj_map[latest_td]
++
++        records: List[Dict[str, Any]] = []
++        for r in rows[-int(count):]:
++            td = str(r.get("trade_date") or "")
++            if len(td) != 8:
++                continue
++            scale = (adj_map[td] / latest_adj) if (latest_adj > 0 and td in adj_map) else 1.0
++            adj_label = "qfq" if (latest_adj > 0 and td in adj_map) else "raw"
++            records.append({
++                "d": f"{td[:4]}-{td[4:6]}-{td[6:8]}",
++                "o": round(float(r["open"]) * scale, 4),
++                "c": round(float(r["close"]) * scale, 4),
++                "h": round(float(r["high"]) * scale, 4),
++                "l": round(float(r["low"]) * scale, 4),
++                "v": float(r["vol"]) * 100.0,  # Tushare vol 单位为手 -> 转为股
++                "_source": "tushare",
++                "_adjustment": adj_label,
++            })
++        return records
++
++    def status_snapshot(self) -> Dict[str, Any]:
++        configured = self.is_available()
++        return {
++            "name": self.name,
++            "configured": configured,
++            "available": configured,
++            "last_error": self._last_error,
++            "hint": None if configured else "设置环境变量 TUSHARE_TOKEN 即可启用官方 Tushare Pro 通道",
++        }
++
++
++class MiniQMTProvider(BaseMarketProvider):
++    """券商 QMT / MiniQMT 通道（支持本机 xtquant 或跨机局域网桥接 QUANT_QMT_BRIDGE_URL）。"""
++
++    name = "qmt"
++
++    def __init__(self) -> None:
++        self._import_checked = False
++        self._has_xtquant = False
++        self._last_error: Optional[str] = None
++
++    @staticmethod
++    def _bridge_url() -> str:
++        return str(os.getenv("QUANT_QMT_BRIDGE_URL", "")).strip().rstrip("/")
++
++    def _check_xtquant(self) -> bool:
++        if not self._import_checked:
++            try:
++                import xtquant.xtdata  # type: ignore  # noqa: F401
++                self._has_xtquant = True
++            except Exception:
++                self._has_xtquant = False
++            self._import_checked = True
++        return self._has_xtquant
++
++    def is_available(self) -> bool:
++        return bool(self._bridge_url()) or self._check_xtquant()
++
++    def get_realtime_quote(self, code: str) -> Optional[Dict[str, Any]]:
++        bridge = self._bridge_url()
++        norm = normalize_a_share_code(code)
++        if bridge:
++            url = f"{bridge}/quote/{norm}"
++            try:
++                with throttled_request(url):
++                    r = requests.get(url, timeout=_normalize_timeout(3.0))
++                    if r.status_code == 200:
++                        data = r.json()
++                        if isinstance(data, dict) and float(data.get("close") or 0) > 0:
++                            data.setdefault("source", "qmt_bridge")
++                            return data
++            except Exception as exc:
++                self._last_error = str(exc)[:160]
++                return None
++        if not self._check_xtquant():
++            return None
++        try:
++            from xtquant import xtdata  # type: ignore
++            xt_code = f"{norm}.SH" if norm.startswith(("60", "68", "90")) else (f"{norm}.BJ" if norm.startswith(("92", "4", "8")) else f"{norm}.SZ")
++            tick = (xtdata.get_full_tick([xt_code]) or {}).get(xt_code)
++            if not isinstance(tick, dict):
++                return None
++            price = float(tick.get("lastPrice") or 0.0)
++            if price <= 0:
++                return None
++            prev_close = float(tick.get("lastClose") or price)
++            open_p = float(tick.get("open") or price) or price
++            high = float(tick.get("high") or price) or max(price, open_p)
++            low = float(tick.get("low") or price) or min(price, open_p)
++            vol = float(tick.get("volume") or 0.0) * 100.0
++            amount = float(tick.get("amount") or 0.0)
++            chg_pct = round((price - prev_close) / prev_close * 100.0, 2) if prev_close > 0 else 0.0
++            limit_pct = get_limit_pct(norm, "")
++            return {
++                "date": now_cn().strftime("%Y-%m-%d"),
++                "open": open_p,
++                "close": price,
++                "high": max(high, price),
++                "low": min(low, price),
++                "volume": vol,
++                "amount": amount,
++                "change_pct": chg_pct,
++                "turnover": 0.0,
++                "turnover_provenance": {"status": "unknown", "basis": "qmt_xtquant"},
++                "prev_close": prev_close,
++                "is_limit_up": prev_close > 0 and chg_pct >= (limit_pct - 0.5),
++                "is_limit_down": prev_close > 0 and chg_pct <= -(limit_pct - 0.5),
++                "source": "qmt",
++            }
++        except Exception as exc:
++            self._last_error = str(exc)[:160]
++            return None
++
++    def status_snapshot(self) -> Dict[str, Any]:
++        bridge = bool(self._bridge_url())
++        local_xt = self._check_xtquant()
++        return {
++            "name": self.name,
++            "local_xtquant": local_xt,
++            "bridge_configured": bridge,
++            "available": local_xt or bridge,
++            "last_error": self._last_error,
++            "hint": None if (local_xt or bridge) else "安装券商 xtquant 或配置 QUANT_QMT_BRIDGE_URL 即可启用券商专线",
++        }
++
++
++class ProviderRegistry:
++    """统一多源路由器：按 QUANT_PRIMARY_PROVIDER 配置优先顺序调度，不可用时自动降级。"""
++
++    def __init__(self) -> None:
++        self.qmt = MiniQMTProvider()
++        self.mootdx = MooTDXProvider()
++        self.tushare = TushareProProvider()
++        self._by_name: Dict[str, BaseMarketProvider] = {
++            "qmt": self.qmt,
++            "mootdx": self.mootdx,
++            "tushare": self.tushare,
++        }
++
++    def primary_mode(self) -> str:
++        return str(os.getenv("QUANT_PRIMARY_PROVIDER", "auto")).strip().lower() or "auto"
++
++    def ordered_providers(self, capability: str = "kline") -> List[BaseMarketProvider]:
++        mode = self.primary_mode()
++        if mode == "http":
++            return []
++        default_order = ["qmt", "mootdx", "tushare"] if capability == "kline" else ["qmt", "mootdx"]
++        if mode in self._by_name:
++            order = [mode] + [n for n in default_order if n != mode]
++        else:
++            order = default_order
++        return [self._by_name[n] for n in order if n in self._by_name and self._by_name[n].is_available()]
++
++    def fetch_realtime_quote(self, code: str) -> Optional[Dict[str, Any]]:
++        for prov in self.ordered_providers("realtime"):
++            q = prov.get_realtime_quote(code)
++            if q and float(q.get("close") or 0) > 0:
++                return q
++        return None
++
++    def fetch_kline_records(self, code: str, period: str = "daily", count: int = 250) -> List[Dict[str, Any]]:
++        for prov in self.ordered_providers("kline"):
++            recs = prov.get_kline_records(code, period=period, count=count)
++            if recs:
++                return recs
++        return []
++
++    def status_snapshot(self) -> Dict[str, Any]:
++        return {
++            "primary_mode": self.primary_mode(),
++            "active_kline_providers": [p.name for p in self.ordered_providers("kline")],
++            "active_realtime_providers": [p.name for p in self.ordered_providers("realtime")],
++            "providers": {
++                "qmt": self.qmt.status_snapshot(),
++                "mootdx": self.mootdx.status_snapshot(),
++                "tushare": self.tushare.status_snapshot(),
++            },
++        }
++
++
++_DEFAULT_REGISTRY: Optional[ProviderRegistry] = None
++_REGISTRY_LOCK = threading.Lock()
++
++
++def get_provider_registry() -> ProviderRegistry:
++    global _DEFAULT_REGISTRY
++    if _DEFAULT_REGISTRY is None:
++        with _REGISTRY_LOCK:
++            if _DEFAULT_REGISTRY is None:
++                _DEFAULT_REGISTRY = ProviderRegistry()
++    return _DEFAULT_REGISTRY
+diff --git a/backend/data_fetcher.py b/backend/data_fetcher.py
+index df1fa36..6060f84 100644
+--- a/backend/data_fetcher.py
++++ b/backend/data_fetcher.py
+@@ -8,7 +8,7 @@ import requests
+ import pandas as pd
+ from typing import Dict, List, Optional, Any
+ from datetime import datetime
+-from core.cn_calendar import now_cn
++from core.cn_calendar import is_cn_trading_day, latest_completed_cn_trade_date, now_cn
+ from core.http_client import CircuitOpenError, ThreadLocalHttpClient, _normalize_timeout, throttled_request
+ from core.market_rules import get_limit_pct, normalize_a_share_code
+ 
+@@ -304,7 +304,19 @@ class DataFetcher:
+         return self.DEFAULT_FLOAT_SHARES_FALLBACK
+ 
+     def get_realtime_quote(self, code: str) -> Optional[Dict[str, Any]]:
+-        """获取个股当天最新实时行情快照（含官方换手率与涨跌停检测，全部单位已归一）"""
++        """获取个股当天最新实时行情快照（优先可插拔高速源 QMT/MooTDX，默认回退腾讯 qt.gtimg.cn）"""
++        try:
++            from core.providers import get_provider_registry
++            prov_q = get_provider_registry().fetch_realtime_quote(code)
++            if prov_q and float(prov_q.get("close") or 0) > 0:
++                if not prov_q.get("turnover") and prov_q.get("volume", 0) > 0:
++                    fs = self.get_float_shares(code)
++                    if fs > 0:
++                        prov_q["turnover"] = round(float(prov_q["volume"]) / fs * 100.0, 4)
++                        prov_q["turnover_provenance"] = {"status": "estimated", "basis": "current_float_shares"}
++                return prov_q
++        except Exception as e:
++            logger.debug("Provider realtime quote skipped %s: %s", code, e)
+         sym = self._get_symbol_prefix(code)
+         url = f"https://qt.gtimg.cn/q={sym}"
+         try:
+@@ -372,9 +384,89 @@ class DataFetcher:
+     # ------------------------------------------------------------
+     # K线
+     # ------------------------------------------------------------
++    def _fetch_pit_local_records(self, code: str, period: str, count: int) -> List[Dict[str, Any]]:
++        """优先从本地 PITStore 读取历史日/周K（<5ms、零公网请求），仅在本地库已初始化且新鲜时生效。"""
++        if str(os.getenv("QUANT_DISABLE_PIT_LOCAL_KLINE", "")).strip().lower() in ("1", "true", "yes"):
++            return []
++        try:
++            from core.pit_store import get_default_pit_store
++            store = get_default_pit_store()
++            if not store.exists():
++                return []
++            norm = normalize_a_share_code(code)
++            latest_arch = store.get_latest_archived_date()
++            if not latest_arch:
++                return []
++            expected = str(latest_completed_cn_trade_date())
++            # 检查本地 PIT 库是否严重滞后（>2 个交易日）
++            try:
++                d0 = datetime.strptime(str(latest_arch)[:10], "%Y-%m-%d").date()
++                d1 = datetime.strptime(expected[:10], "%Y-%m-%d").date()
++                if d1 > d0:
++                    missed = 0
++                    cur = d0 + pd.Timedelta(days=1)
++                    while cur <= d1:
++                        if is_cn_trading_day(cur):
++                            missed += 1
++                        cur += pd.Timedelta(days=1)
++                    if missed > 2:
++                        return []
++            except Exception:
++                return []
++            bars = store.read_bars(
++                codes=[norm],
++                columns=("trade_date", "open", "high", "low", "close", "volume", "hfq_factor"),
++            )
++            if bars.empty or len(bars) < min(20, max(5, int(count) // 4)):
++                return []
++            bars = bars.sort_values("trade_date").reset_index(drop=True)
++            fac = bars["hfq_factor"].fillna(1.0).astype(float)
++            latest_fac = float(fac.iloc[-1]) if len(fac) > 0 and float(fac.iloc[-1]) > 0 else 1.0
++            scale = fac / latest_fac
++            adj_label = "qfq" if (fac != 1.0).any() else "raw"
++
++            df_loc = pd.DataFrame({
++                "date": pd.to_datetime(bars["trade_date"]),
++                "d": bars["trade_date"].astype(str).str.slice(0, 10),
++                "o": bars["open"].astype(float) * scale,
++                "h": bars["high"].astype(float) * scale,
++                "l": bars["low"].astype(float) * scale,
++                "c": bars["close"].astype(float) * scale,
++                "v": bars["volume"].astype(float),
++            })
++            if period == "weekly":
++                wk = (
++                    df_loc.set_index("date")
++                    .resample("W-FRI")
++                    .agg({"d": "last", "o": "first", "h": "max", "l": "min", "c": "last", "v": "sum"})
++                    .dropna(subset=["d", "o", "c"])
++                )
++                df_use = wk.tail(int(count))
++            else:
++                df_use = df_loc.tail(int(count))
++            records: List[Dict[str, Any]] = []
++            for _, r in df_use.iterrows():
++                if float(r["c"]) <= 0:
++                    continue
++                records.append({
++                    "d": str(r["d"])[:10],
++                    "o": round(float(r["o"]), 4),
++                    "c": round(float(r["c"]), 4),
++                    "h": round(float(r["h"]), 4),
++                    "l": round(float(r["l"]), 4),
++                    "v": float(r["v"]),
++                    "_source": "pit_store",
++                    "_adjustment": adj_label,
++                })
++            return records
++        except Exception as e:
++            logger.debug("PITStore local kline read skipped %s: %s", code, e)
++            return []
++
+     def get_kline(self, code: str, period: str = "daily", count: int = 250) -> pd.DataFrame:
+         """
+-        获取K线数据 (腾讯前复权主通道 + 新浪回退，自动合并当日实时快照)
++        获取K线数据（本地 PITStore 历史优先 -> 可插拔源 QMT/MooTDX/Tushare -> 腾讯主/备镜像 -> 新浪回退，
++        日K自动合并当日实时快照）
+         period: 'daily' (日K) 或 'weekly' (周K)
+         """
+         sym = self._get_symbol_prefix(code)
+@@ -382,11 +474,31 @@ class DataFetcher:
+ 
+         records: List[Dict[str, Any]] = []
+         vol_unit = 1.0
+-        try:
+-            records = self._fetch_tencent_qfq_records(sym, period, count)
+-            vol_unit = self.TENCENT_VOL_HAND_TO_SHARE  # 腾讯K线成交量单位: 手
+-        except Exception as e:
+-            logger.warning(f"Fetch tencent qfq kline failed {code} ({period}): {e}")
++
++        # 1) 本地 PITStore 历史优先（0 公网请求）
++        pit_recs = self._fetch_pit_local_records(code, period, count)
++        if pit_recs:
++            records = pit_recs
++            vol_unit = 1.0
++
++        # 2) 可插拔外部通道（QMT / MooTDX TCP / Tushare Pro）
++        if not records:
++            try:
++                from core.providers import get_provider_registry
++                prov_recs = get_provider_registry().fetch_kline_records(code, period=period, count=count)
++                if prov_recs:
++                    records = prov_recs
++                    vol_unit = 1.0
++            except Exception as e:
++                logger.debug("Provider kline skipped %s (%s): %s", code, period, e)
++
++        # 3) 腾讯前复权主通道 + 备用镜像
++        if not records:
++            try:
++                records = self._fetch_tencent_qfq_records(sym, period, count)
++                vol_unit = self.TENCENT_VOL_HAND_TO_SHARE  # 腾讯K线成交量单位: 手
++            except Exception as e:
++                logger.warning(f"Fetch tencent qfq kline failed {code} ({period}): {e}")
+ 
+         if not records:
+             try:
+diff --git a/backend/factor_engine.py b/backend/factor_engine.py
+index b0d9680..9ccc25f 100644
+--- a/backend/factor_engine.py
++++ b/backend/factor_engine.py
+@@ -328,6 +328,44 @@ def fetch_stock_rows(fetcher, code: str, bars: int = PANEL_BARS, cutoff_date: Op
+     return apply_hfq(rows, factors)
+ 
+ 
++def build_panel_from_pit(
++    pit_store: Any,
++    codes: Optional[List[str]] = None,
++    bars: int = 2000,
++    top_n: int = 800,
++) -> Optional[Panel]:
++    """直接从本地 PITStore 年度 Parquet 向量化导出因子面板（~2秒、0公网请求）。"""
++    if pit_store is None or not pit_store.exists():
++        return None
++    latest = pit_store.get_latest_archived_date()
++    if not latest:
++        return None
++    use_codes = list(codes) if codes else []
++    if not use_codes:
++        day_uni = pit_store.get_day_universe(latest, top_n=max(MIN_CROSS_SECTION, int(top_n)), exclude_st=False)
++        use_codes = [str(item["code"]) for item in day_uni if item.get("code")]
++    if len(use_codes) < MIN_CROSS_SECTION:
++        return None
++    frames = pit_store.load_panel_frames(end_date=latest, codes=use_codes, adjust="hfq")
++    if not frames or "close" not in frames:
++        return None
++    close_df = frames["close"]
++    if len(close_df.index) < 120 or len(close_df.columns) < MIN_CROSS_SECTION:
++        return None
++    if len(close_df.index) > int(bars):
++        tail_idx = close_df.index[-int(bars):]
++        frames = {k: v.loc[tail_idx] for k, v in frames.items()}
++    meta = {
++        "built_at": now_cn().strftime("%Y-%m-%d %H:%M:%S"),
++        "source": "pit_store_local",
++        "codes": len(frames["close"].columns),
++        "days": len(frames["close"].index),
++        "date_from": str(frames["close"].index[0]),
++        "date_to": str(frames["close"].index[-1]),
++    }
++    return Panel(frames, meta)
++
++
+ def build_panel(fetcher, codes: List[str], bars: int = PANEL_BARS, workers: int = 4,
+                 progress: Optional[Callable[[str], None]] = None) -> Panel:
+     records: Dict[str, List[Dict[str, Any]]] = {}
+@@ -846,15 +884,6 @@ class FactorEngine:
+     def rebuild(self, codes: Optional[List[str]] = None, workers: int = 4,
+                 progress: Optional[Callable[[str], None]] = None,
+                 incremental: bool = True) -> Dict[str, Any]:
+-        codes = codes or fetch_universe_codes(self.fetcher, self.universe_size)
+-        if progress:
+-            progress(f"universe {len(codes)} codes")
+-        if incremental and self.panel is not None and len(self.panel.dates) >= 200:
+-            panel = update_panel_incremental(self.fetcher, self.panel, codes, self.bars, workers, progress)
+-        else:
+-            panel = build_panel(self.fetcher, codes, self.bars, workers, progress)
+-        if len(panel.codes) < MIN_CROSS_SECTION:
+-            raise RuntimeError(f"panel too small: {len(panel.codes)} codes")
+         pit_store = None
+         try:
+             from core.pit_store import get_default_pit_store
+@@ -863,6 +892,35 @@ class FactorEngine:
+                 pit_store = cand_store
+         except Exception as e:
+             logger.debug(f"PIT store lookup skipped in FactorEngine.rebuild: {e}")
++
++        panel: Optional[Panel] = None
++        if pit_store is not None:
++            try:
++                pit_panel = build_panel_from_pit(
++                    pit_store,
++                    codes=codes,
++                    bars=self.bars,
++                    top_n=self.universe_size,
++                )
++                if pit_panel is not None and len(pit_panel.codes) >= MIN_CROSS_SECTION:
++                    expected = latest_completed_trade_date()
++                    if str(pit_panel.dates[-1]) >= expected or self.panel is None or str(pit_panel.dates[-1]) >= str(self.panel.dates[-1]):
++                        panel = pit_panel
++                        if progress:
++                            progress(f"built from local PITStore ({len(panel.codes)} codes, {len(panel.dates)} days)")
++            except Exception as e:
++                logger.warning(f"PITStore fast panel export failed, falling back to HTTP: {e}")
++
++        if panel is None:
++            codes = codes or fetch_universe_codes(self.fetcher, self.universe_size)
++            if progress:
++                progress(f"universe {len(codes)} codes")
++            if incremental and self.panel is not None and len(self.panel.dates) >= 200:
++                panel = update_panel_incremental(self.fetcher, self.panel, codes, self.bars, workers, progress)
++            else:
++                panel = build_panel(self.fetcher, codes, self.bars, workers, progress)
++        if len(panel.codes) < MIN_CROSS_SECTION:
++            raise RuntimeError(f"panel too small: {len(panel.codes)} codes")
+         report = walk_forward_evaluate(panel, pit_store=pit_store)
+         panel.save()
+         try:
+diff --git a/backend/scheduler.py b/backend/scheduler.py
+index 333a814..f0def92 100644
+--- a/backend/scheduler.py
++++ b/backend/scheduler.py
+@@ -338,6 +338,12 @@ class RefreshScheduler(threading.Thread):
+                         "PIT incremental gap-fill finished: dates=%s rows=%s",
+                         res.get("missing_dates"), res.get("rows_written"),
+                     )
++                    if int(res.get("rows_written") or 0) > 0 and self.factor_engine is not None:
++                        try:
++                            self.factor_engine.rebuild(incremental=True)
++                            logger.info("Factor panel & atlas seed refreshed locally from PITStore after post-close sync")
++                        except Exception as fe_exc:
++                            logger.warning("Post-PIT factor panel refresh skipped: %s", fe_exc)
+                 elif status in ("partial_error", "error"):
+                     logger.warning("PIT incremental gap-fill incomplete (status=%s); scheduling backoff retry", status)
+                     self._mark_postclose_failure("pit_gap", "_pit_gap_date", target_day)
+diff --git a/backend/test_startup_perf_regressions.py b/backend/test_startup_perf_regressions.py
+index 67744bc..9b8eb15 100644
+--- a/backend/test_startup_perf_regressions.py
++++ b/backend/test_startup_perf_regressions.py
+@@ -412,5 +412,112 @@ class StartupPerfRegressionTests(unittest.TestCase):
+             tracker.reset()
+ 
+ 
++    def test_pit_local_kline_and_fast_panel_export(self):
++        import pandas as pd
++        from unittest.mock import patch
++        from core.cn_calendar import latest_completed_cn_trade_date
++        from core.pit_store import PITStore
++        from data_fetcher import DataFetcher
++        import factor_engine as fe
++
++        with tempfile.TemporaryDirectory() as tmp:
++            store = PITStore(root_dir=tmp)
++            end_d = str(latest_completed_cn_trade_date())
++            dates = pd.bdate_range(end=end_d, periods=130).strftime("%Y-%m-%d").tolist()
++            # 构造 62 只股票满足 MIN_CROSS_SECTION=60
++            codes = [f"600{i:03d}" for i in range(1, 63)]
++            rows = []
++            sec_rows = []
++            for idx, c in enumerate(codes):
++                sec_rows.append({"code": c, "name": f"测试{idx}", "list_date": dates[0], "delist_date": ""})
++                base = 10.0 + idx * 0.5
++                for j, d in enumerate(dates):
++                    px = base + j * 0.05
++                    # 模拟中途 2 倍复权因子跳变，检验 qfq 折算连续性
++                    hfq = 1.0 if j < 60 else 2.0
++                    rows.append({
++                        "trade_date": d,
++                        "code": c,
++                        "open": px,
++                        "high": px * 1.02,
++                        "low": px * 0.98,
++                        "close": px,
++                        "preclose": px,
++                        "volume": 100000.0,
++                        "amount": px * 100000.0,
++                        "turn": 1.2,
++                        "pct_chg": 0.5,
++                        "is_st": 0,
++                        "tradestatus": 1,
++                        "hfq_factor": hfq,
++                    })
++            store.upsert_securities(sec_rows)
++            store.upsert_bars_df(pd.DataFrame(rows))
++            store.recompute_daily_aggregates(dates[-5:], source="unit_test")
++
++            # 1) DataFetcher 本地 PIT 日K / 周K 读取（零 HTTP 请求）
++            fetcher = DataFetcher()
++            with patch("core.pit_store.get_default_pit_store", return_value=store):
++                daily_recs = fetcher._fetch_pit_local_records("600001", "daily", 60)
++                weekly_recs = fetcher._fetch_pit_local_records("600001", "weekly", 20)
++            self.assertEqual(len(daily_recs), 60)
++            self.assertEqual(daily_recs[-1]["d"], dates[-1])
++            self.assertEqual(daily_recs[-1]["_source"], "pit_store")
++            self.assertEqual(daily_recs[-1]["_adjustment"], "qfq")
++            self.assertGreaterEqual(len(weekly_recs), 15)
++
++            # 2) FactorEngine 直接从 PITStore 秒级导出面板（零 HTTP 请求）
++            panel = fe.build_panel_from_pit(store, codes=codes, bars=200, top_n=62)
++            self.assertIsNotNone(panel)
++            self.assertEqual(panel.meta.get("source"), "pit_store_local")
++            self.assertEqual(len(panel.codes), 62)
++            self.assertEqual(len(panel.dates), 130)
++            self.assertEqual(str(panel.dates[-1]), dates[-1])
++
++    def test_provider_registry_and_datasources_health(self):
++        from unittest.mock import MagicMock, patch
++        from core.providers import ProviderRegistry
++
++        reg = ProviderRegistry()
++        # Tushare Pro 在配置 Token 后按公式正确折算 qfq
++        with patch.dict(os.environ, {"TUSHARE_TOKEN": "demo_tok", "QUANT_PRIMARY_PROVIDER": "tushare"}):
++            self.assertTrue(reg.tushare.is_available())
++            self.assertEqual(reg.ordered_providers("kline")[0].name, "tushare")
++            fake_daily = [
++                {"trade_date": "20261217", "open": 10.0, "high": 11.0, "low": 9.5, "close": 10.5, "vol": 100.0},
++                {"trade_date": "20261218", "open": 10.5, "high": 11.2, "low": 10.2, "close": 11.0, "vol": 120.0},
++            ]
++            fake_adj = [
++                {"trade_date": "20261217", "adj_factor": 1.0},
++                {"trade_date": "20261218", "adj_factor": 2.0},
++            ]
++            with patch.object(reg.tushare, "_call", side_effect=[fake_daily, fake_adj]):
++                recs = reg.fetch_kline_records("600519", "daily", 10)
++            self.assertEqual(len(recs), 2)
++            self.assertEqual(recs[0]["_source"], "tushare")
++            self.assertEqual(recs[0]["_adjustment"], "qfq")
++            self.assertAlmostEqual(recs[0]["c"], 5.25, places=2)
++            self.assertAlmostEqual(recs[1]["c"], 11.0, places=2)
++
++        # MiniQMT Bridge 实时快照路由
++        with patch.dict(os.environ, {"QUANT_QMT_BRIDGE_URL": "http://127.0.0.1:18765", "QUANT_PRIMARY_PROVIDER": "auto"}):
++            mock_r = MagicMock(status_code=200)
++            mock_r.json.return_value = {"date": "2026-12-18", "open": 1500.0, "close": 1510.0, "high": 1520.0, "low": 1495.0, "volume": 10000.0}
++            with patch("core.providers.requests.get", return_value=mock_r):
++                q = reg.fetch_realtime_quote("600519")
++            self.assertIsNotNone(q)
++            self.assertEqual(q["source"], "qmt_bridge")
++            self.assertEqual(q["close"], 1510.0)
++
++        # /api/health/datasources 健康看板结构校验
++        import app as app_mod
++        payload = app_mod.health_datasources()
++        self.assertIn("pit_store", payload)
++        self.assertIn("factor_panel", payload)
++        self.assertIn("providers", payload)
++        self.assertIn("runtime_tuning", payload)
++        self.assertIn("http_buckets", payload)
++
++
+ if __name__ == "__main__":
+     unittest.main()
