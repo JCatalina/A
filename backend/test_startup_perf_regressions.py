@@ -412,5 +412,112 @@ class StartupPerfRegressionTests(unittest.TestCase):
             tracker.reset()
 
 
+    def test_pit_local_kline_and_fast_panel_export(self):
+        import pandas as pd
+        from unittest.mock import patch
+        from core.cn_calendar import latest_completed_cn_trade_date
+        from core.pit_store import PITStore
+        from data_fetcher import DataFetcher
+        import factor_engine as fe
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = PITStore(root_dir=tmp)
+            end_d = str(latest_completed_cn_trade_date())
+            dates = pd.bdate_range(end=end_d, periods=130).strftime("%Y-%m-%d").tolist()
+            # 构造 62 只股票满足 MIN_CROSS_SECTION=60
+            codes = [f"600{i:03d}" for i in range(1, 63)]
+            rows = []
+            sec_rows = []
+            for idx, c in enumerate(codes):
+                sec_rows.append({"code": c, "name": f"测试{idx}", "list_date": dates[0], "delist_date": ""})
+                base = 10.0 + idx * 0.5
+                for j, d in enumerate(dates):
+                    px = base + j * 0.05
+                    # 模拟中途 2 倍复权因子跳变，检验 qfq 折算连续性
+                    hfq = 1.0 if j < 60 else 2.0
+                    rows.append({
+                        "trade_date": d,
+                        "code": c,
+                        "open": px,
+                        "high": px * 1.02,
+                        "low": px * 0.98,
+                        "close": px,
+                        "preclose": px,
+                        "volume": 100000.0,
+                        "amount": px * 100000.0,
+                        "turn": 1.2,
+                        "pct_chg": 0.5,
+                        "is_st": 0,
+                        "tradestatus": 1,
+                        "hfq_factor": hfq,
+                    })
+            store.upsert_securities(sec_rows)
+            store.upsert_bars_df(pd.DataFrame(rows))
+            store.recompute_daily_aggregates(dates[-5:], source="unit_test")
+
+            # 1) DataFetcher 本地 PIT 日K / 周K 读取（零 HTTP 请求）
+            fetcher = DataFetcher()
+            with patch("core.pit_store.get_default_pit_store", return_value=store):
+                daily_recs = fetcher._fetch_pit_local_records("600001", "daily", 60)
+                weekly_recs = fetcher._fetch_pit_local_records("600001", "weekly", 20)
+            self.assertEqual(len(daily_recs), 60)
+            self.assertEqual(daily_recs[-1]["d"], dates[-1])
+            self.assertEqual(daily_recs[-1]["_source"], "pit_store")
+            self.assertEqual(daily_recs[-1]["_adjustment"], "qfq")
+            self.assertGreaterEqual(len(weekly_recs), 15)
+
+            # 2) FactorEngine 直接从 PITStore 秒级导出面板（零 HTTP 请求）
+            panel = fe.build_panel_from_pit(store, codes=codes, bars=200, top_n=62)
+            self.assertIsNotNone(panel)
+            self.assertEqual(panel.meta.get("source"), "pit_store_local")
+            self.assertEqual(len(panel.codes), 62)
+            self.assertEqual(len(panel.dates), 130)
+            self.assertEqual(str(panel.dates[-1]), dates[-1])
+
+    def test_provider_registry_and_datasources_health(self):
+        from unittest.mock import MagicMock, patch
+        from core.providers import ProviderRegistry
+
+        reg = ProviderRegistry()
+        # Tushare Pro 在配置 Token 后按公式正确折算 qfq
+        with patch.dict(os.environ, {"TUSHARE_TOKEN": "demo_tok", "QUANT_PRIMARY_PROVIDER": "tushare"}):
+            self.assertTrue(reg.tushare.is_available())
+            self.assertEqual(reg.ordered_providers("kline")[0].name, "tushare")
+            fake_daily = [
+                {"trade_date": "20261217", "open": 10.0, "high": 11.0, "low": 9.5, "close": 10.5, "vol": 100.0},
+                {"trade_date": "20261218", "open": 10.5, "high": 11.2, "low": 10.2, "close": 11.0, "vol": 120.0},
+            ]
+            fake_adj = [
+                {"trade_date": "20261217", "adj_factor": 1.0},
+                {"trade_date": "20261218", "adj_factor": 2.0},
+            ]
+            with patch.object(reg.tushare, "_call", side_effect=[fake_daily, fake_adj]):
+                recs = reg.fetch_kline_records("600519", "daily", 10)
+            self.assertEqual(len(recs), 2)
+            self.assertEqual(recs[0]["_source"], "tushare")
+            self.assertEqual(recs[0]["_adjustment"], "qfq")
+            self.assertAlmostEqual(recs[0]["c"], 5.25, places=2)
+            self.assertAlmostEqual(recs[1]["c"], 11.0, places=2)
+
+        # MiniQMT Bridge 实时快照路由
+        with patch.dict(os.environ, {"QUANT_QMT_BRIDGE_URL": "http://127.0.0.1:18765", "QUANT_PRIMARY_PROVIDER": "auto"}):
+            mock_r = MagicMock(status_code=200)
+            mock_r.json.return_value = {"date": "2026-12-18", "open": 1500.0, "close": 1510.0, "high": 1520.0, "low": 1495.0, "volume": 10000.0}
+            with patch("core.providers.requests.get", return_value=mock_r):
+                q = reg.fetch_realtime_quote("600519")
+            self.assertIsNotNone(q)
+            self.assertEqual(q["source"], "qmt_bridge")
+            self.assertEqual(q["close"], 1510.0)
+
+        # /api/health/datasources 健康看板结构校验
+        import app as app_mod
+        payload = app_mod.health_datasources()
+        self.assertIn("pit_store", payload)
+        self.assertIn("factor_panel", payload)
+        self.assertIn("providers", payload)
+        self.assertIn("runtime_tuning", payload)
+        self.assertIn("http_buckets", payload)
+
+
 if __name__ == "__main__":
     unittest.main()
