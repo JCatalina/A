@@ -446,7 +446,8 @@ export function renderAtlasPage(data, opts = {}) {
     const timeEl = document.getElementById("atlasUpdateTime");
     if (timeEl) {
         const srcBadge = data.panel_source === "seed_120d" ? "120日种子包" : (data.panel_source === "full" ? "完整面板" : "");
-        const panelBadge = srcBadge ? ` · ${srcBadge}至 ${data.panel_asof_date || "--"}` : "";
+        const lagHint = data.panel_stale ? "（已自动切实时日K）" : "";
+        const panelBadge = srcBadge ? ` · ${srcBadge}至 ${data.panel_asof_date || "--"}${lagHint}` : "";
         const staleBadge = data.is_stale_refreshing ? " · 后台刷新中..." : "";
         timeEl.textContent = (data.mode === "history"
             ? `历史截面 ${data.target_date || "--"}`

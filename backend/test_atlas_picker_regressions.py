@@ -778,13 +778,15 @@ class TestAtlasColdStartOptimization(unittest.TestCase):
             eng1 = ape.AtlasPickerEngine(panel_path=panel_path, snapshot_dir="", live_snapshot_path=snap_path)
             calls = []
 
+            eff_date = ape._effective_live_trade_date()
+
             def fake_compute_live():
                 calls.append(1)
                 time.sleep(0.08)
                 return {
                     "mode": "live",
-                    "target_date": "2026-12-14",
-                    "updated_at": "2026-12-14 14:30:00",
+                    "target_date": eff_date,
+                    "updated_at": f"{eff_date} 14:30:00",
                     "panel_asof_date": "2026-12-11",
                     "panel_source": "full",
                     "index_turn_time": "10:15",
@@ -830,7 +832,7 @@ class TestAtlasColdStartOptimization(unittest.TestCase):
                 refresh_started.set()
                 time.sleep(0.05)
                 d = fake_compute_live()
-                d["updated_at"] = "2026-12-14 15:00:00"
+                d["updated_at"] = f"{eff_date} 15:00:00"
                 refresh_done.set()
                 return d
 

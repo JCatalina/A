@@ -257,5 +257,48 @@ class StartupPerfRegressionTests(unittest.TestCase):
                 self.assertEqual(mock_bg.call_count, 2)
 
 
+    def test_atlas_rejects_stale_panel_gap_and_old_live_snapshot(self):
+        import numpy as np
+        import pandas as pd
+        import atlas_picker_engine as ape
+
+        # 1) 面板止于 2026-12-03，目标交易日 2026-12-18（中间缺 10 个交易日）必须返回 None 回退实时日K
+        dates = pd.bdate_range("2026-10-01", "2026-12-03").strftime("%Y-%m-%d").tolist()
+        T, N = len(dates), 1
+        bundle = {
+            "dates": dates,
+            "codes": ["600406"],
+            "code_to_idx": {"600406": 0},
+            "O": np.full((T, N), 40.0),
+            "H": np.full((T, N), 41.0),
+            "L": np.full((T, N), 39.0),
+            "C": np.full((T, N), 40.0),
+            "V": np.full((T, N), 1_000_000.0),
+            "A": np.full((T, N), 40_000_000.0),
+            "RC": np.full((T, N), 20.0),
+        }
+        qm = {
+            "price": 20.5, "prev_close": 20.0, "open": 20.1, "high": 20.8, "low": 19.9,
+            "volume": 1_200_000.0, "amount": 24_600_000.0,
+        }
+        self.assertIsNone(ape.AtlasPickerEngine._build_live_kline_from_panel(bundle, "600406", qm, "2026-12-18"))
+        # 紧邻下一交易日 2026-12-04 仍允许快速拼接
+        self.assertIsNotNone(ape.AtlasPickerEngine._build_live_kline_from_panel(bundle, "600406", qm, "2026-12-04"))
+
+        # 2) 一周前 (2026-12-12) 的实时快照在 2026-12-19 不得被冷启动恢复
+        with tempfile.TemporaryDirectory() as tmp:
+            snap_path = os.path.join(tmp, "atlas_live_snapshot.json")
+            Path(snap_path).write_text(json.dumps({
+                "_schema": ape.HISTORY_SNAPSHOT_SCHEMA,
+                "_saved_at": time.time(),
+                "mode": "live",
+                "target_date": "2026-12-12",
+                "market_context": {"window_label": "old"},
+                "pool": [{"code": "600406"}],
+            }), encoding="utf-8")
+            eng = ape.AtlasPickerEngine(live_snapshot_path=snap_path)
+            self.assertIsNone(eng._live_cache, "跨交易日旧推荐快照不应在冷启动被直接展示")
+
+
 if __name__ == "__main__":
     unittest.main()
