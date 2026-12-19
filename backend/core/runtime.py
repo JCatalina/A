@@ -121,7 +121,6 @@ def start_prewarm_threads(
         container.market_report.build_focus()
 
     tier1: List[Tuple[str, Callable[[], None]]] = [
-        ("demo-prewarm", container.scanner_engine.ensure_demo_results),
         ("index-prewarm", container.index_engine.warm_all),
         ("global-style-prewarm", container.global_style_engine.get_snapshot),
         ("news-prewarm", lambda: container.news_engine.refresh(force=True)),
@@ -153,6 +152,8 @@ def start_prewarm_threads(
         ("rebound-picks-prewarm", container.rebound_picks_engine.build),
         ("atlas-prewarm", container.atlas_picker_engine.build),
         ("bottom-signal-prewarm", container.bottom_signal_engine.build),
+        ("volume-surge-prewarm", container.volume_surge_engine.warm_default),
+        ("demo-prewarm", container.scanner_engine.ensure_demo_results),
         ("smart-money-core-flow-prewarm", _warm_smart_money_core),
         ("factor-prewarm", _warm_factor),
     ]

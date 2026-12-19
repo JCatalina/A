@@ -998,6 +998,17 @@ class VolumeSurgeEngine:
             "disclaimer": "异常放量突击选股基于客观量价规则与位置分位筛选，0~100结构分非未来涨跌概率，请结合防守位严控回撤。",
         }
 
+    def warm_default(self) -> None:
+        """启动后台预热默认参数扫描与回测缓存，确保首次切换至放量选股 Tab 秒开。"""
+        try:
+            self.scan()
+        except Exception as exc:
+            logger.warning("VolumeSurgeEngine warm scan failed: %s", exc)
+        try:
+            self.run_backtest()
+        except Exception as exc:
+            logger.warning("VolumeSurgeEngine warm backtest failed: %s", exc)
+
     def run_backtest(
         self,
         multiplier: float = 2.0,

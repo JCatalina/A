@@ -27,6 +27,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, time as dtime
 from core.cn_calendar import now_cn
+from core.swr_cache import DiskSWRCache
 from core.market_rules import is_limit_up_pct
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -949,7 +950,7 @@ class ReboundPicksEngine:
     SINA_5M_KLINE_URL = "http://money.finance.sina.com.cn/quotes_service/api/json_v2.php/CN_MarketData.getKLineData"
 
     def __init__(self, intraday_engine, resonance_engine=None, data_fetcher=None,
-                 panel_path: str = DEFAULT_PANEL_PATH) -> None:
+                 panel_path: str = DEFAULT_PANEL_PATH, cache_dir: Optional[str] = None) -> None:
         self.intraday = intraday_engine
         self.resonance = resonance_engine
         self.fetcher = data_fetcher
@@ -962,9 +963,19 @@ class ReboundPicksEngine:
         self._tls = threading.local()
         self._http_lock = threading.RLock()
         self._min_cache: Dict[str, tuple] = {}
+        self.cache_dir = cache_dir or os.path.join(
+            os.path.dirname(os.path.abspath(__file__)), "cache", "live"
+        )
         self._cache: Optional[tuple] = None
         self._lock = threading.Lock()
         self._building = False
+        self._swr = DiskSWRCache(
+            name="rebound_picks",
+            snapshot_path=os.path.join(self.cache_dir, "rebound_picks_live.json"),
+            ttl_fn=lambda: self.TTL_TRADING if self._is_trading() else self.TTL_OFFHOURS,
+            compute_fn=self._compute,
+            validator_fn=lambda x: isinstance(x, dict) and ("boards" in x or "picks" in x),
+        )
 
     def _build_session(self) -> requests.Session:
         sess = requests.Session()
@@ -1064,21 +1075,9 @@ class ReboundPicksEngine:
         return [], None
 
     def build(self, force: bool = False) -> Dict[str, Any]:
-        ttl = self.TTL_TRADING if self._is_trading() else self.TTL_OFFHOURS
-        cached = self._cache
-        if cached and not force and time.time() - cached[0] < ttl:
-            return cached[1]
-        with self._lock:
-            if self._building and cached:
-                return cached[1]
-            self._building = True
-        try:
-            res = self._compute()
-            self._cache = (time.time(), res)
-            return res
-        finally:
-            with self._lock:
-                self._building = False
+        res = self._swr.get(force=force)
+        self._cache = (time.time(), res)
+        return res
 
     def _compute(self) -> Dict[str, Any]:
         t0 = time.time()

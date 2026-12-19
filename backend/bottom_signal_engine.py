@@ -31,6 +31,7 @@ import pandas as pd
 
 from core.atomic_io import atomic_write_json
 from core.cn_calendar import now_cn
+from core.swr_cache import DiskSWRCache
 from indicator_engine import IndicatorEngine
 from wave_engine import WaveEngine
 
@@ -782,6 +783,7 @@ class BottomSignalEngine:
         data_fetcher=None,
         resonance_engine=None,
         anchor_path: str = POLICY_ANCHOR_PATH,
+        cache_dir: Optional[str] = None,
     ) -> None:
         self.index_engine = index_engine
         self.ice_engine = ice_engine
@@ -793,9 +795,24 @@ class BottomSignalEngine:
         self.data_fetcher = data_fetcher
         self.resonance_engine = resonance_engine
         self.anchor_path = anchor_path
+        if cache_dir is not None:
+            self.cache_dir = cache_dir
+        elif anchor_path != POLICY_ANCHOR_PATH:
+            self.cache_dir = os.path.dirname(os.path.abspath(anchor_path))
+        else:
+            self.cache_dir = os.path.join(
+                os.path.dirname(os.path.abspath(__file__)), "cache", "live"
+            )
         self._lock = threading.RLock()
         self._cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
         self._bt_cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
+        self._swr = DiskSWRCache(
+            name="bottom_signal",
+            snapshot_path=os.path.join(self.cache_dir, "bottom_signal_live.json"),
+            ttl_fn=lambda: float(self.LIVE_CACHE_TTL),
+            compute_fn=lambda: self._build_sync(asof_date=None, force=False),
+            validator_fn=lambda x: isinstance(x, dict) and bool(x.get("available")),
+        )
 
     # ------------------------------------------------------------------
     # 持久化政策底记忆锚
@@ -1085,6 +1102,16 @@ class BottomSignalEngine:
         return rows
 
     def build(self, asof_date: Optional[str] = None, force: bool = False) -> Dict[str, Any]:
+        asof = str(asof_date).strip()[:10] if asof_date else None
+        if asof is None:
+            if force:
+                res = self._build_sync(asof_date=None, force=True)
+                self._swr.seed(res, save_disk=True)
+                return res
+            return self._swr.get(force=False)
+        return self._build_sync(asof_date=asof, force=force)
+
+    def _build_sync(self, asof_date: Optional[str] = None, force: bool = False) -> Dict[str, Any]:
         asof = str(asof_date).strip()[:10] if asof_date else None
         cache_key = asof or "live"
         now_ts = time.time()

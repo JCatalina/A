@@ -9,6 +9,8 @@ import { buildWaveChartOverlays, renderWaveBannerHtml } from "./wave_chart.js";
 /**
  * 载入大盘指数多周期深度研判数据
  */
+const _inFlightMacro = new Map();
+
 export async function loadMacroIndexAnalysis(symbol, opts = {}) {
     const panel = opts.panel;
     if (!panel) return;
@@ -18,8 +20,11 @@ export async function loadMacroIndexAnalysis(symbol, opts = {}) {
         : null;
     if (silent && dateStr) return;
     if (silent && panel.pollPending) return;
-    if (silent) panel.pollPending = true;
     const cacheKey = dateStr ? `${symbol}:${dateStr}` : symbol;
+    const reqKey = `${panel.key}:${cacheKey}:${panel.scale}`;
+    if (_inFlightMacro.has(reqKey)) return _inFlightMacro.get(reqKey);
+    if (silent) panel.pollPending = true;
+    const task = (async () => {
     try {
         if (!silent && panel.cache[cacheKey]) renderMacroAnalysis(panel.cache[cacheKey], panel);
 
@@ -42,7 +47,11 @@ export async function loadMacroIndexAnalysis(symbol, opts = {}) {
         console.error("Error loading macro index analysis", panel.key, e);
     } finally {
         if (silent) panel.pollPending = false;
+        _inFlightMacro.delete(reqKey);
     }
+    })();
+    _inFlightMacro.set(reqKey, task);
+    return task;
 }
 
 export function renderMacroAnalysis(data, panel) {

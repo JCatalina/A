@@ -297,6 +297,8 @@ class IceIntegrationTests(unittest.TestCase):
 
     def test_tencent_fallback_pages_to_full_history_and_disk_cache_survives_outage(self):
         """东财失败时腾讯按 end 日期翻页拼满 count 根 (而非静默砍半); 全部在线源失败时读磁盘留档。"""
+        from core.http_client import get_circuit_breaker
+        get_circuit_breaker().reset()
         engine = IceEngine()
         dates = pd.bdate_range("2010-01-01", periods=4500).strftime("%Y-%m-%d").tolist()
 
