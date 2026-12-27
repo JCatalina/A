@@ -63,6 +63,8 @@ class IntradaySentimentEngine:
         self._disk_lock = threading.RLock()
         self._mem_max_entries = 200
         self.smart_money_engine: Any = None
+        self._swr_refresh_lock = threading.Lock()
+        self._swr_refreshing = False
 
     def _session(self) -> requests.Session:
         return self._http.get_session()
@@ -1044,6 +1046,7 @@ class IntradaySentimentEngine:
         now: Optional[datetime] = None,
         target_date: Optional[str] = None,
     ) -> Dict[str, Any]:
+        now_orig = now
         now = now or now_cn()
         cal = self.resolve_dates(now)
         if target_date and target_date != cal["today"]:
@@ -1143,8 +1146,43 @@ class IntradaySentimentEngine:
                 "disclaimer": "本页面所有情绪温度分、风控闸门与参与建议均为盘面客观指标规则评估，不构成未来涨跌概率预测或投资建议。",
             }
 
+        is_live_call = (now_orig is None and target_date is None)
+        if is_live_call and not force:
+            now_ts = time.time()
+            with self._mem_lock:
+                hit = self._mem.get(key)
+                if hit and now_ts - hit[0] < ttl:
+                    return hit[1]
+            # 内存未命中或已过期：先尝试返回旧内存/磁盘快照并后台单飞刷新
+            stale_snap = hit[1] if hit else self._disk_load(self._disk_path("live_latest.json"))
+            if isinstance(stale_snap, dict) and stale_snap.get("type") == "intraday":
+                self._trigger_live_swr_refresh()
+                out = dict(stale_snap)
+                out["stale_refreshing"] = True
+                return out
+
         with self._build_lock:
-            return self._cached(key, ttl, _compute, force=force)
+            res = self._cached(key, ttl, _compute, force=force)
+        if is_live_call and isinstance(res, dict) and res.get("type") == "intraday":
+            self._disk_save(self._disk_path("live_latest.json"), res)
+        return res
+
+    def _trigger_live_swr_refresh(self) -> None:
+        with self._swr_refresh_lock:
+            if self._swr_refreshing:
+                return
+            self._swr_refreshing = True
+
+        def _worker() -> None:
+            try:
+                self.build_intraday(force=True)
+            except Exception as exc:
+                logger.warning("intraday SWR background refresh failed: %s", exc)
+            finally:
+                with self._swr_refresh_lock:
+                    self._swr_refreshing = False
+
+        threading.Thread(target=_worker, daemon=True, name="intraday-swr-refresh").start()
 
     def _resolve_prev_for_replay(self, target_date: str, cal: Dict[str, Any]) -> Optional[str]:
         dates = list(cal.get("dates") or [])

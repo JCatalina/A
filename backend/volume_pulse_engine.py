@@ -29,6 +29,8 @@ import numpy as np
 import requests
 from requests.adapters import HTTPAdapter
 
+from core.swr_cache import DiskSWRCache
+
 logger = logging.getLogger(__name__)
 
 SHANGHAI_TZ = timezone(timedelta(hours=8))
@@ -687,6 +689,16 @@ class VolumePulseEngine:
         self._cache_ts: float = 0.0
         self._stale_cache: Optional[Dict[str, Any]] = None
         self._replay_cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
+        self._swr = DiskSWRCache(
+            name="volume_pulse",
+            snapshot_path=os.path.join(self.cache_dir, "volume_pulse_live.json"),
+            ttl_fn=lambda: float(self._ttl_seconds(datetime.now(SHANGHAI_TZ))),
+            compute_fn=lambda: self._compute_live(datetime.now(SHANGHAI_TZ)),
+            validator_fn=lambda x: isinstance(x, dict) and any(
+                isinstance(v, dict) and v.get("status") == "ok"
+                for v in (x.get("indices") or {}).values()
+            ),
+        )
 
     @staticmethod
     def _validate_trade_date(trade_date: str) -> str:
@@ -812,12 +824,16 @@ class VolumePulseEngine:
             d = self._validate_trade_date(target_date)
             return self._build_replay(d, force=force, now_dt=now_dt)
 
-        ttl = self._ttl_seconds(now_dt)
+        if now_sh is None:
+            return self._swr.get(force=force)
 
+        ttl = self._ttl_seconds(now_dt)
         with self._lock:
             if not force and self._cache is not None and (time.time() - self._cache_ts) < ttl:
                 return self._cache
+        return self._compute_live(now_dt)
 
+    def _compute_live(self, now_dt: datetime) -> Dict[str, Any]:
         t0 = time.time()
         indices_map: Dict[str, Dict[str, Any]] = {}
 

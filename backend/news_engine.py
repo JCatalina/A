@@ -28,6 +28,7 @@ from email.utils import parsedate_to_datetime
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import requests
+from core.http_client import CircuitOpenError, _normalize_timeout, throttled_request
 
 from news_interpret import RULES_VERSION, interpret
 
@@ -98,11 +99,19 @@ def _http_get(url: str, headers: Optional[Dict[str, str]] = None, params: Option
     h = {"User-Agent": UA, "Accept": "*/*"}
     if headers:
         h.update(headers)
+    eff_timeout = _normalize_timeout(HTTP_TIMEOUT)
     try:
-        resp = requests.get(url, headers=h, params=params, timeout=HTTP_TIMEOUT)
-        if resp.status_code == 200:
-            return resp
-        logger.warning("news HTTP %s for %s", resp.status_code, url[:80])
+        with throttled_request(url) as probe:
+            resp = requests.get(url, headers=h, params=params, timeout=eff_timeout)
+            if resp.status_code == 200:
+                return resp
+            if resp.status_code == 429 or resp.status_code >= 500:
+                probe.mark_error(f"HTTP {resp.status_code}")
+            elif resp.status_code >= 400:
+                probe.mark_client_error(f"HTTP {resp.status_code}")
+            logger.warning("news HTTP %s for %s", resp.status_code, url[:80])
+    except CircuitOpenError as e:
+        logger.warning("news fast-fail (circuit open) %s: %s", url[:80], e)
     except Exception as e:
         logger.warning("news fetch failed %s: %s", url[:80], e)
     return None

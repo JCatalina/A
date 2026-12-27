@@ -338,6 +338,12 @@ class RefreshScheduler(threading.Thread):
                         "PIT incremental gap-fill finished: dates=%s rows=%s",
                         res.get("missing_dates"), res.get("rows_written"),
                     )
+                    if int(res.get("rows_written") or 0) > 0 and self.factor_engine is not None:
+                        try:
+                            self.factor_engine.rebuild(incremental=True)
+                            logger.info("Factor panel & atlas seed refreshed locally from PITStore after post-close sync")
+                        except Exception as fe_exc:
+                            logger.warning("Post-PIT factor panel refresh skipped: %s", fe_exc)
                 elif status in ("partial_error", "error"):
                     logger.warning("PIT incremental gap-fill incomplete (status=%s); scheduling backoff retry", status)
                     self._mark_postclose_failure("pit_gap", "_pit_gap_date", target_day)

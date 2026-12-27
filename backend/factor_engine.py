@@ -328,6 +328,44 @@ def fetch_stock_rows(fetcher, code: str, bars: int = PANEL_BARS, cutoff_date: Op
     return apply_hfq(rows, factors)
 
 
+def build_panel_from_pit(
+    pit_store: Any,
+    codes: Optional[List[str]] = None,
+    bars: int = 2000,
+    top_n: int = 800,
+) -> Optional[Panel]:
+    """直接从本地 PITStore 年度 Parquet 向量化导出因子面板（~2秒、0公网请求）。"""
+    if pit_store is None or not pit_store.exists():
+        return None
+    latest = pit_store.get_latest_archived_date()
+    if not latest:
+        return None
+    use_codes = list(codes) if codes else []
+    if not use_codes:
+        day_uni = pit_store.get_day_universe(latest, top_n=max(MIN_CROSS_SECTION, int(top_n)), exclude_st=False)
+        use_codes = [str(item["code"]) for item in day_uni if item.get("code")]
+    if len(use_codes) < MIN_CROSS_SECTION:
+        return None
+    frames = pit_store.load_panel_frames(end_date=latest, codes=use_codes, adjust="hfq")
+    if not frames or "close" not in frames:
+        return None
+    close_df = frames["close"]
+    if len(close_df.index) < 120 or len(close_df.columns) < MIN_CROSS_SECTION:
+        return None
+    if len(close_df.index) > int(bars):
+        tail_idx = close_df.index[-int(bars):]
+        frames = {k: v.loc[tail_idx] for k, v in frames.items()}
+    meta = {
+        "built_at": now_cn().strftime("%Y-%m-%d %H:%M:%S"),
+        "source": "pit_store_local",
+        "codes": len(frames["close"].columns),
+        "days": len(frames["close"].index),
+        "date_from": str(frames["close"].index[0]),
+        "date_to": str(frames["close"].index[-1]),
+    }
+    return Panel(frames, meta)
+
+
 def build_panel(fetcher, codes: List[str], bars: int = PANEL_BARS, workers: int = 4,
                 progress: Optional[Callable[[str], None]] = None) -> Panel:
     records: Dict[str, List[Dict[str, Any]]] = {}
@@ -846,15 +884,6 @@ class FactorEngine:
     def rebuild(self, codes: Optional[List[str]] = None, workers: int = 4,
                 progress: Optional[Callable[[str], None]] = None,
                 incremental: bool = True) -> Dict[str, Any]:
-        codes = codes or fetch_universe_codes(self.fetcher, self.universe_size)
-        if progress:
-            progress(f"universe {len(codes)} codes")
-        if incremental and self.panel is not None and len(self.panel.dates) >= 200:
-            panel = update_panel_incremental(self.fetcher, self.panel, codes, self.bars, workers, progress)
-        else:
-            panel = build_panel(self.fetcher, codes, self.bars, workers, progress)
-        if len(panel.codes) < MIN_CROSS_SECTION:
-            raise RuntimeError(f"panel too small: {len(panel.codes)} codes")
         pit_store = None
         try:
             from core.pit_store import get_default_pit_store
@@ -863,6 +892,35 @@ class FactorEngine:
                 pit_store = cand_store
         except Exception as e:
             logger.debug(f"PIT store lookup skipped in FactorEngine.rebuild: {e}")
+
+        panel: Optional[Panel] = None
+        if pit_store is not None:
+            try:
+                pit_panel = build_panel_from_pit(
+                    pit_store,
+                    codes=codes,
+                    bars=self.bars,
+                    top_n=self.universe_size,
+                )
+                if pit_panel is not None and len(pit_panel.codes) >= MIN_CROSS_SECTION:
+                    expected = latest_completed_trade_date()
+                    if str(pit_panel.dates[-1]) >= expected or self.panel is None or str(pit_panel.dates[-1]) >= str(self.panel.dates[-1]):
+                        panel = pit_panel
+                        if progress:
+                            progress(f"built from local PITStore ({len(panel.codes)} codes, {len(panel.dates)} days)")
+            except Exception as e:
+                logger.warning(f"PITStore fast panel export failed, falling back to HTTP: {e}")
+
+        if panel is None:
+            codes = codes or fetch_universe_codes(self.fetcher, self.universe_size)
+            if progress:
+                progress(f"universe {len(codes)} codes")
+            if incremental and self.panel is not None and len(self.panel.dates) >= 200:
+                panel = update_panel_incremental(self.fetcher, self.panel, codes, self.bars, workers, progress)
+            else:
+                panel = build_panel(self.fetcher, codes, self.bars, workers, progress)
+        if len(panel.codes) < MIN_CROSS_SECTION:
+            raise RuntimeError(f"panel too small: {len(panel.codes)} codes")
         report = walk_forward_evaluate(panel, pit_store=pit_store)
         panel.save()
         try:

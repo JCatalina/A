@@ -711,17 +711,29 @@ class IndexEngine:
         return res
 
     def warm_all(self) -> None:
-        """启动预热 (v2.7): 后台预拉全部指数 x 四大周期原始K线与实时快照, 首次切换 tab 即命中缓存"""
+        """启动预热: 优先拉取默认首屏指数日K与实时快照，再顺序补齐其余周期与指数"""
         counts = self.PERIOD_COUNTS
-        for sym in self.META_MAP:
-            for scale, count in counts.items():
-                try:
-                    self.fetch_index_kline(sym, scale=scale, count=count)
-                except Exception as e:
-                    logger.warning(f"Index warm kline failed {sym}:{scale}: {e}")
+        default_sym = self.DEFAULT_SYMBOL
+        ordered_syms = [default_sym] + [s for s in self.META_MAP if s != default_sym] if default_sym in self.META_MAP else list(self.META_MAP)
+        default_scale = "240" if "240" in counts else ("day" if "day" in counts else next(iter(counts)))
+        ordered_scales = [default_scale] + [sc for sc in counts if sc != default_scale]
+
+        for idx, sym in enumerate(ordered_syms):
+            # 默认首屏指数优先拉实时快照与日K，最快解除首屏等待
             try:
                 self.fetch_index_realtime(sym)
             except Exception as e:
                 logger.warning(f"Index warm realtime failed {sym}: {e}")
+            for scale in ordered_scales:
+                count = counts[scale]
+                try:
+                    self.fetch_index_kline(sym, scale=scale, count=count)
+                except Exception as e:
+                    logger.warning(f"Index warm kline failed {sym}:{scale}: {e}")
+            if idx == 0:
+                try:
+                    self.analyze_index_macro(sym, scale=default_scale)
+                except Exception as e:
+                    logger.warning(f"Index warm default analysis failed {sym}:{default_scale}: {e}")
         # 用实际类名, 便于在日志中区分 A股(IndexEngine) 与美股(USIndexEngine) 两路预热
         logger.info(f"{type(self).__name__} warm_all finished")

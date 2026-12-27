@@ -1,16 +1,20 @@
 """
 线程安全 HTTP 客户端基础设施。
-统一封装 thread-local requests.Session、trust_env=False（绕开系统代理干扰国内财经源）、
-连接池复用、域名级并发限流（HostRateLimiter）以及带退避重试的 JSON / 文本抓取。
+统一封装 thread-local requests.Session、trust_env=False（绕开系统代理干扰国内财经源，支持环境变量显式配置代理）、
+连接池复用、子域名级并发限流（HostRateLimiter）、子域名隔离熔断（HostCircuitBreaker）、
+URL 级并发 Single-Flight 合并、东财/腾讯镜像节点自动切换、死连接自动重建与故障 Stale 兜底缓存。
 """
 from __future__ import annotations
 
+import copy
 import logging
+import os
+import random
 import threading
 import time
-from collections import deque
+from collections import OrderedDict, deque
 from contextlib import contextmanager
-from typing import Any, Deque, Dict, Iterator, List, Optional, Tuple
+from typing import Any, Callable, Deque, Dict, Iterator, List, Optional, Tuple
 from urllib.parse import urlparse
 
 import requests
@@ -18,18 +22,75 @@ from requests.adapters import HTTPAdapter
 
 logger = logging.getLogger(__name__)
 
+_UA_POOL: Tuple[str, ...] = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Edg/126.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Safari/605.1.15",
+)
+
+
+def _env_float(name: str, default: float, lo: float, hi: float) -> float:
+    raw = os.getenv(name)
+    if not raw:
+        return default
+    try:
+        val = float(raw)
+        return max(lo, min(hi, val))
+    except (TypeError, ValueError):
+        return default
+
+
+def _normalize_timeout(timeout: Any) -> Any:
+    """将标量超时拆分为 (connect_timeout, read_timeout)，避免 TCP 握手黑洞长期挂死。"""
+    if isinstance(timeout, (int, float)) and timeout > 0:
+        t = float(timeout)
+        return (min(3.5, t), t)
+    return timeout
+
+
+def _mirror_url_for(url: str) -> Optional[str]:
+    """为高抖动财经接口提供同结构备用镜像节点，仅在网络/5xx/429 重试时启用。"""
+    u = str(url or "")
+    if u.startswith("https://push2.eastmoney.com/"):
+        return "https://82.push2.eastmoney.com/" + u[len("https://push2.eastmoney.com/"):]
+    if u.startswith("http://push2.eastmoney.com/"):
+        return "https://82.push2.eastmoney.com/" + u[len("http://push2.eastmoney.com/"):]
+    if "web.ifzq.gtimg.cn/appstock/app/fqkline/get" in u:
+        return u.replace(
+            "web.ifzq.gtimg.cn/appstock/app/fqkline/get",
+            "proxy.finance.qq.com/ifzqgtimg/appstock/app/newfqkline/get",
+            1,
+        )
+    if "proxy.finance.qq.com/ifzqgtimg/appstock/app/newfqkline/get" in u:
+        return u.replace(
+            "proxy.finance.qq.com/ifzqgtimg/appstock/app/newfqkline/get",
+            "web.ifzq.gtimg.cn/appstock/app/fqkline/get",
+            1,
+        )
+    return None
+
 
 class HostRateLimiter:
     """
-    纯标准库实现的域名级并发信号量 + 最小请求间隔控制，
+    纯标准库实现的子域名级并发信号量 + 最小请求间隔控制，
     防止启动预热或并发扫描期间对腾讯/东财/新浪等财经接口突发高并发触发限流或断连。
+    将东财 push2ex / datacenter-web / datacenter / kuaixun 与 push2/push2his 独立分桶，
+    避免单一行情节点抖动连坐涨停池、龙虎榜、资金流与快讯接口。
     """
 
     DEFAULT_RULES: Tuple[Tuple[Tuple[str, ...], Tuple[int, float]], ...] = (
         (("qt.gtimg.cn",), (6, 0.04)),
+        (("proxy.finance.qq.com",), (4, 0.06)),
         (("web.ifzq.gtimg.cn",), (4, 0.06)),
         (("gtimg.cn", "finance.qq.com"), (4, 0.06)),
+        (("push2ex.eastmoney.com",), (3, 0.10)),
+        (("datacenter-web.eastmoney.com",), (3, 0.10)),
+        (("datacenter.eastmoney.com",), (3, 0.10)),
+        (("kuaixun.eastmoney.com",), (4, 0.08)),
         (("eastmoney.com",), (3, 0.10)),
+        (("hq.sinajs.cn",), (6, 0.04)),
+        (("vip.stock.finance.sina.com.cn",), (3, 0.08)),
         (("sina.com.cn", "sinajs.cn"), (4, 0.05)),
         (("10jqka.com.cn",), (2, 0.20)),
     )
@@ -44,11 +105,12 @@ class HostRateLimiter:
     @classmethod
     def _bucket_and_rule(cls, url: str) -> Tuple[str, int, float]:
         host = (urlparse(str(url or "")).hostname or "default").lower()
+        gap_scale = _env_float("QUANT_HTTP_MIN_GAP_SCALE", 1.0, 0.2, 5.0)
         for suffixes, (max_conc, min_gap) in cls.DEFAULT_RULES:
             for suf in suffixes:
                 if host == suf or host.endswith("." + suf):
-                    return suf, max_conc, min_gap
-        return host or "default", cls.FALLBACK_RULE[0], cls.FALLBACK_RULE[1]
+                    return suf, max_conc, round(min_gap * gap_scale, 4)
+        return host or "default", cls.FALLBACK_RULE[0], round(cls.FALLBACK_RULE[1] * gap_scale, 4)
 
     def _get_controls(self, url: str) -> Tuple[threading.Semaphore, threading.Lock, str, float]:
         bucket, max_conc, min_gap = self._bucket_and_rule(url)
@@ -86,7 +148,7 @@ class CircuitOpenError(RuntimeError):
 
 
 class HostCircuitBreaker:
-    """线程安全的域名级半开式熔断器（连续失败达到阈值后短时熔断，超时后放行单次探测）。"""
+    """线程安全的子域名级半开式熔断器（连续失败达到阈值后短时熔断，超时后放行单次探测）。"""
 
     def __init__(self, failure_threshold: int = 5, recovery_timeout: float = 30.0) -> None:
         self.failure_threshold = max(1, int(failure_threshold))
@@ -280,104 +342,298 @@ def throttled_request(url: str) -> Iterator[_RequestProbe]:
             _CIRCUIT_BREAKER.release_probe(url)
 
 
+class _InFlightCall:
+    __slots__ = ("event", "result")
+
+    def __init__(self) -> None:
+        self.event = threading.Event()
+        self.result: Any = None
+
+
 class ThreadLocalHttpClient:
-    """线程局部隔离的 HTTP 客户端"""
+    """
+    线程局部隔离的高可用 HTTP 客户端：
+    - 线程隔离连接池 + 连接/读取超时分离
+    - 断连/超时自动重建 Session 淘汰死 Keep-Alive 套接字，末次重试附带 Connection: close
+    - 东财/腾讯高抖动接口自动切换备用镜像节点
+    - URL 级并发 Single-Flight 请求合并，大幅削减并发尖峰 QPS
+    - 故障时自动回退最近有效响应（Failure-Only Stale Fallback，默认保留 30 分钟）
+    - 支持通过环境变量 QUANT_HTTP_PROXY / QUANT_TRUST_ENV 按需启用代理
+    """
 
     def __init__(
         self,
         pool_size: int = 12,
         default_timeout: float = 8.0,
         default_headers: Optional[Dict[str, str]] = None,
+        stale_ttl_sec: float = 1800.0,
+        stale_max_entries: int = 512,
     ) -> None:
         self.pool_size = pool_size
         self.default_timeout = default_timeout
         self.default_headers = dict(default_headers or {})
+        self.stale_ttl_sec = max(0.0, float(stale_ttl_sec))
+        self.stale_max_entries = max(16, int(stale_max_entries))
         self._tls = threading.local()
+        self._sf_lock = threading.Lock()
+        self._inflight: Dict[Tuple[Any, ...], _InFlightCall] = {}
+        self._stale_lock = threading.Lock()
+        self._stale_cache: "OrderedDict[Tuple[Any, ...], Tuple[float, Any]]" = OrderedDict()
 
     def get_session(self) -> requests.Session:
         sess = getattr(self._tls, "session", None)
         if sess is None:
             sess = requests.Session()
-            sess.trust_env = False
+            trust_env = str(os.getenv("QUANT_TRUST_ENV", "")).strip().lower() in ("1", "true", "yes")
+            sess.trust_env = trust_env
+            proxy_url = str(os.getenv("QUANT_HTTP_PROXY", "")).strip()
+            if proxy_url:
+                sess.proxies = {"http": proxy_url, "https": proxy_url}
             adapter = HTTPAdapter(pool_connections=self.pool_size, pool_maxsize=self.pool_size)
             sess.mount("http://", adapter)
             sess.mount("https://", adapter)
             if self.default_headers:
                 sess.headers.update(self.default_headers)
+            if "User-Agent" not in sess.headers:
+                sess.headers["User-Agent"] = random.choice(_UA_POOL)
             self._tls.session = sess
         return sess
+
+    def reset_session(self) -> None:
+        """关闭并丢弃当前线程的 Session，淘汰服务端已断开的半开 Keep-Alive 连接。"""
+        sess = getattr(self._tls, "session", None)
+        if sess is not None:
+            try:
+                sess.close()
+            except Exception:
+                pass
+            self._tls.session = None
+
+    def clear_stale_cache(self) -> None:
+        with self._stale_lock:
+            self._stale_cache.clear()
+
+    @staticmethod
+    def _make_key(kind: str, url: str, params: Optional[Dict[str, Any]] = None) -> Tuple[Any, ...]:
+        if params:
+            try:
+                p_key = tuple(sorted((str(k), str(v)) for k, v in params.items()))
+            except Exception:
+                p_key = (str(params),)
+        else:
+            p_key = ()
+        return (kind, str(url), p_key)
+
+    def _put_stale(self, key: Tuple[Any, ...], value: Any) -> None:
+        if self.stale_ttl_sec <= 0 or value is None:
+            return
+        try:
+            stored = copy.deepcopy(value) if isinstance(value, (dict, list)) else value
+        except Exception:
+            stored = value
+        with self._stale_lock:
+            self._stale_cache[key] = (time.monotonic(), stored)
+            self._stale_cache.move_to_end(key)
+            while len(self._stale_cache) > self.stale_max_entries:
+                self._stale_cache.popitem(last=False)
+
+    def _get_stale(self, key: Tuple[Any, ...], max_age_sec: Optional[float] = None) -> Optional[Any]:
+        ttl = self.stale_ttl_sec if max_age_sec is None else max(0.0, float(max_age_sec))
+        if ttl <= 0:
+            return None
+        with self._stale_lock:
+            item = self._stale_cache.get(key)
+            if item is None:
+                return None
+            ts, val = item
+            if (time.monotonic() - ts) > ttl:
+                self._stale_cache.pop(key, None)
+                return None
+            self._stale_cache.move_to_end(key)
+        try:
+            return copy.deepcopy(val) if isinstance(val, (dict, list)) else val
+        except Exception:
+            return val
+
+    def _run_single_flight(self, key: Tuple[Any, ...], fn: Callable[[], Any]) -> Any:
+        with self._sf_lock:
+            existing = self._inflight.get(key)
+            if existing is None:
+                call = _InFlightCall()
+                self._inflight[key] = call
+                is_leader = True
+            else:
+                call = existing
+                is_leader = False
+        if not is_leader:
+            call.event.wait(timeout=max(10.0, float(self.default_timeout) * 3.0))
+            val = call.result
+            return copy.deepcopy(val) if isinstance(val, (dict, list)) else val
+        try:
+            res = fn()
+            call.result = res
+            return res
+        finally:
+            with self._sf_lock:
+                self._inflight.pop(key, None)
+            call.event.set()
+
+    @staticmethod
+    def _retry_backoff(attempt_idx: int) -> None:
+        delay = min(1.5, 0.22 * (2 ** attempt_idx) + random.uniform(0.04, 0.16))
+        time.sleep(delay)
 
     def get_json(
         self,
         url: str,
         timeout: Optional[float] = None,
-        attempts: int = 2,
+        attempts: int = 3,
         headers: Optional[Dict[str, str]] = None,
         params: Optional[Dict[str, Any]] = None,
+        allow_stale: bool = True,
     ) -> Optional[Any]:
-        sess = self.get_session()
-        eff_timeout = timeout if timeout is not None else self.default_timeout
-        for i in range(max(1, attempts)):
-            try:
-                client_err_code: Optional[int] = None
-                with throttled_request(url) as probe:
-                    r = sess.get(url, params=params, timeout=eff_timeout, headers=headers)
-                    if r.status_code == 429 or r.status_code >= 500:
-                        probe.mark_error(f"HTTP {r.status_code}")
-                        raise requests.HTTPError(f"HTTP {r.status_code}")
-                    if r.status_code >= 400:
-                        probe.mark_client_error(f"HTTP {r.status_code}")
-                        client_err_code = r.status_code
+        key = self._make_key("json", url, params)
+
+        def _do() -> Optional[Any]:
+            eff_timeout = _normalize_timeout(timeout if timeout is not None else self.default_timeout)
+            n_attempts = max(1, int(attempts))
+            mirror_url = _mirror_url_for(url)
+            client_err_seen = False
+
+            for i in range(n_attempts):
+                req_url = mirror_url if (mirror_url and i == n_attempts - 1 and n_attempts >= 2) else url
+                req_headers = dict(headers) if headers else None
+                if i > 0:
+                    req_headers = dict(req_headers or {})
+                    if i == n_attempts - 1:
+                        req_headers.setdefault("Connection", "close")
+                sess = self.get_session()
+                try:
+                    client_err_code: Optional[int] = None
+                    with throttled_request(req_url) as probe:
+                        r = sess.get(req_url, params=params, timeout=eff_timeout, headers=req_headers)
+                        if r.status_code == 429 or r.status_code >= 500:
+                            probe.mark_error(f"HTTP {r.status_code}")
+                            raise requests.HTTPError(f"HTTP {r.status_code}")
+                        if r.status_code >= 400:
+                            probe.mark_client_error(f"HTTP {r.status_code}")
+                            client_err_code = r.status_code
+                        else:
+                            data = r.json()
+                            self._put_stale(key, data)
+                            return data
+                    if client_err_code is not None:
+                        client_err_seen = True
+                        logger.warning("http json client error %s: HTTP %s", req_url[:80], client_err_code)
+                        return None
+                except CircuitOpenError as e:
+                    if mirror_url and req_url != mirror_url:
+                        try:
+                            with throttled_request(mirror_url) as probe:
+                                r = sess.get(mirror_url, params=params, timeout=eff_timeout, headers=req_headers)
+                                if r.status_code == 200:
+                                    data = r.json()
+                                    self._put_stale(key, data)
+                                    return data
+                                if r.status_code == 429 or r.status_code >= 500:
+                                    probe.mark_error(f"HTTP {r.status_code}")
+                        except Exception:
+                            pass
+                    logger.warning("http json fast-fail (circuit open) %s: %s", req_url[:80], e)
+                    break
+                except Exception as e:
+                    self.reset_session()
+                    if i == n_attempts - 1:
+                        logger.warning("http json fetch failed %s: %s", req_url[:80], e)
                     else:
-                        return r.json()
-                if client_err_code is not None:
-                    logger.warning("http json client error %s: HTTP %s", url[:80], client_err_code)
-                    return None
-            except CircuitOpenError as e:
-                logger.warning("http json fast-fail (circuit open) %s: %s", url[:80], e)
-                return None
-            except Exception as e:
-                if i == attempts - 1:
-                    logger.warning("http json fetch failed %s: %s", url[:80], e)
-                else:
-                    time.sleep(0.25 * (i + 1))
-        return None
+                        self._retry_backoff(i)
+
+            if allow_stale and not client_err_seen:
+                stale = self._get_stale(key)
+                if stale is not None:
+                    logger.warning("http json serving stale cached response for %s", url[:80])
+                    return stale
+            return None
+
+        return self._run_single_flight(key, _do)
 
     def get_text(
         self,
         url: str,
         timeout: Optional[float] = None,
-        attempts: int = 2,
+        attempts: int = 3,
         encoding: Optional[str] = None,
         headers: Optional[Dict[str, str]] = None,
+        allow_stale: bool = True,
     ) -> Optional[str]:
-        sess = self.get_session()
-        eff_timeout = timeout if timeout is not None else self.default_timeout
-        for i in range(max(1, attempts)):
-            try:
-                client_err_code: Optional[int] = None
-                with throttled_request(url) as probe:
-                    r = sess.get(url, timeout=eff_timeout, headers=headers)
-                    if r.status_code == 429 or r.status_code >= 500:
-                        probe.mark_error(f"HTTP {r.status_code}")
-                        raise requests.HTTPError(f"HTTP {r.status_code}")
-                    if r.status_code >= 400:
-                        probe.mark_client_error(f"HTTP {r.status_code}")
-                        client_err_code = r.status_code
+        key = self._make_key("text", url, None)
+
+        def _do() -> Optional[str]:
+            eff_timeout = _normalize_timeout(timeout if timeout is not None else self.default_timeout)
+            n_attempts = max(1, int(attempts))
+            mirror_url = _mirror_url_for(url)
+            client_err_seen = False
+
+            for i in range(n_attempts):
+                req_url = mirror_url if (mirror_url and i == n_attempts - 1 and n_attempts >= 2) else url
+                req_headers = dict(headers) if headers else None
+                if i > 0:
+                    req_headers = dict(req_headers or {})
+                    if i == n_attempts - 1:
+                        req_headers.setdefault("Connection", "close")
+                sess = self.get_session()
+                try:
+                    client_err_code: Optional[int] = None
+                    with throttled_request(req_url) as probe:
+                        r = sess.get(req_url, timeout=eff_timeout, headers=req_headers)
+                        if r.status_code == 429 or r.status_code >= 500:
+                            probe.mark_error(f"HTTP {r.status_code}")
+                            raise requests.HTTPError(f"HTTP {r.status_code}")
+                        if r.status_code >= 400:
+                            probe.mark_client_error(f"HTTP {r.status_code}")
+                            client_err_code = r.status_code
+                        else:
+                            if encoding:
+                                r.encoding = encoding
+                            txt = r.text
+                            if txt:
+                                self._put_stale(key, txt)
+                            return txt
+                    if client_err_code is not None:
+                        client_err_seen = True
+                        logger.warning("http text client error %s: HTTP %s", req_url[:80], client_err_code)
+                        return None
+                except CircuitOpenError as e:
+                    if mirror_url and req_url != mirror_url:
+                        try:
+                            with throttled_request(mirror_url) as probe:
+                                r = sess.get(mirror_url, timeout=eff_timeout, headers=req_headers)
+                                if r.status_code == 200:
+                                    if encoding:
+                                        r.encoding = encoding
+                                    txt = r.text
+                                    if txt:
+                                        self._put_stale(key, txt)
+                                    return txt
+                                if r.status_code == 429 or r.status_code >= 500:
+                                    probe.mark_error(f"HTTP {r.status_code}")
+                        except Exception:
+                            pass
+                    logger.warning("http text fast-fail (circuit open) %s: %s", req_url[:80], e)
+                    break
+                except Exception as e:
+                    self.reset_session()
+                    if i == n_attempts - 1:
+                        logger.warning("http text fetch failed %s: %s", req_url[:80], e)
                     else:
-                        if encoding:
-                            r.encoding = encoding
-                        return r.text
-                if client_err_code is not None:
-                    logger.warning("http text client error %s: HTTP %s", url[:80], client_err_code)
-                    return None
-            except CircuitOpenError as e:
-                logger.warning("http text fast-fail (circuit open) %s: %s", url[:80], e)
-                return None
-            except Exception as e:
-                if i == attempts - 1:
-                    logger.warning("http text fetch failed %s: %s", url[:80], e)
-                else:
-                    time.sleep(0.25 * (i + 1))
-        return None
+                        self._retry_backoff(i)
+
+            if allow_stale and not client_err_seen:
+                stale = self._get_stale(key)
+                if stale is not None:
+                    logger.warning("http text serving stale cached response for %s", url[:80])
+                    return stale
+            return None
+
+        return self._run_single_flight(key, _do)
 

@@ -37,6 +37,7 @@ const macroCache = {};
 let macroPollPending = false;
 let macroRenderedUpdateTime = "";
 let mountedEl = null;
+let justMounted = false;
 
 export const CN_MACRO_PANEL = {
     key: "cn",
@@ -184,22 +185,23 @@ export function mount(rootEl) {
 
     bindMacroEvents();
 
+    justMounted = true;
     loadMacroIndexAnalysis(store.currentMacroSymbol, { panel: CN_MACRO_PANEL });
     loadIceRebound(store.currentMacroSymbol);
-    setTimeout(() => {
-        loadResonanceData({ silent: true });
-        loadReboundPicks({ silent: true });
-        loadVolumePulseData({ silent: true });
-        loadBottomSignalData({ silent: true });
-    }, 200);
 
     registerWorkspace("index", () => {
         if (store.selectedDate) return;
-        loadMacroIndexAnalysis(store.currentMacroSymbol, { panel: CN_MACRO_PANEL, silent: true });
-        loadResonanceData({ silent: true });
-        loadReboundPicks({ silent: true });
-        loadVolumePulseData({ silent: true });
-        loadBottomSignalData({ silent: true });
+        const sv = store.macroSubView || "single";
+        if (sv === "single") {
+            loadMacroIndexAnalysis(store.currentMacroSymbol, { panel: CN_MACRO_PANEL, silent: true });
+        } else if (sv === "resonance") {
+            loadResonanceData({ silent: true });
+            loadReboundPicks({ silent: true });
+        } else if (sv === "volume_pulse") {
+            loadVolumePulseData({ silent: true });
+        } else if (sv === "bottom") {
+            loadBottomSignalData({ silent: true });
+        }
     }, 60000, "index:macro60s");
 
     registerWorkspace("index", () => {
@@ -215,11 +217,14 @@ export function onEnter(opts = {}) {
     const loadedDate = store.currentMacroData?.is_replay ? store.currentMacroData.asof_date : null;
     const dateMismatch = (targetDate || null) !== (loadedDate || null);
 
+    const skipInitialDup = justMounted;
+    justMounted = false;
+
     if (opts.symbol && opts.symbol !== store.currentMacroSymbol) {
         selectMacroIndex(opts.symbol);
     } else if (dateMismatch) {
         onDateChange(targetDate);
-    } else {
+    } else if (!skipInitialDup) {
         loadMacroIndexAnalysis(store.currentMacroSymbol, { panel: CN_MACRO_PANEL, silent: true });
     }
     if (opts.subView) {

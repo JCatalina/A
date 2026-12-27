@@ -26,7 +26,7 @@ import re
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, time as dtime
+from datetime import datetime, time as dtime, timedelta
 from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
@@ -34,7 +34,33 @@ import pandas as pd
 import requests
 from requests.adapters import HTTPAdapter
 
-from core.cn_calendar import now_cn
+from core.cn_calendar import is_cn_trading_day, latest_completed_cn_trade_date, now_cn
+
+
+def _missing_cn_trading_days(start_date: str, end_date: str) -> int:
+    """统计严格位于 (start_date, end_date) 之间的 A 股缺失交易日数（不含首尾两天）。"""
+    try:
+        d0 = datetime.strptime(str(start_date)[:10], "%Y-%m-%d").date()
+        d1 = datetime.strptime(str(end_date)[:10], "%Y-%m-%d").date()
+    except Exception:
+        return 999
+    if d1 <= d0:
+        return 0
+    cur = d0 + timedelta(days=1)
+    missed = 0
+    while cur < d1:
+        if is_cn_trading_day(cur):
+            missed += 1
+        cur += timedelta(days=1)
+    return missed
+
+
+def _effective_live_trade_date(now_dt: Optional[datetime] = None) -> str:
+    """返回实时图谱对应的有效交易日：交易日返回当日，周末/节假日返回最近已完成收盘交易日。"""
+    cur = now_dt or now_cn()
+    if is_cn_trading_day(cur.date()):
+        return cur.strftime("%Y-%m-%d")
+    return str(latest_completed_cn_trade_date(cur))
 from core.http_client import CircuitOpenError, throttled_request
 from core.market_rules import is_limit_up_pct
 from indicator_engine import IndicatorEngine
@@ -1937,6 +1963,9 @@ class AtlasPickerEngine:
 
         if last_date > today_str:
             return None
+        # 若本地面板与目标交易日之间存在缺失交易日（如随仓种子包滞后），严禁跨缺口硬拼当日行情，必须回退网络抓完整日K
+        if _missing_cn_trading_days(last_date, today_str) > 0:
+            return None
         if not quote_meta:
             return None
         p_now = _f(quote_meta.get("price"))
@@ -2073,8 +2102,17 @@ class AtlasPickerEngine:
         shortlist.sort(key=lambda x: (x.get("board_rank", 6), -(x.get("amount_yi") or 0.0)))
         shortlist = shortlist[:MAX_DEEP_FETCH_STOCKS]
 
-        today_str = now_cn().strftime("%Y-%m-%d")
+        now_live_dt = now_cn()
+        today_str = _effective_live_trade_date(now_live_dt)
         bundle_meta = _load_panel_matrix_cached(self.panel_path)
+        panel_asof = (bundle_meta or {}).get("panel_asof_date")
+        expected_completed = str(latest_completed_cn_trade_date(now_live_dt))
+        panel_lag_days = (
+            _missing_cn_trading_days(panel_asof, expected_completed)
+            + (1 if panel_asof and panel_asof < expected_completed else 0)
+            if panel_asof else 999
+        )
+        panel_stale = bool(panel_lag_days > 2)
         quote_meta_map = self._fetch_quote_meta_batch([info["code"] for info in shortlist]) if shortlist else {}
 
         kline_map: Dict[str, pd.DataFrame] = {}
@@ -2152,10 +2190,13 @@ class AtlasPickerEngine:
         now_dt = now_cn()
         return {
             "mode": "live",
-            "target_date": now_dt.strftime("%Y-%m-%d"),
+            "target_date": today_str,
             "updated_at": now_dt.strftime("%Y-%m-%d %H:%M:%S"),
-            "panel_asof_date": (bundle_meta or {}).get("panel_asof_date"),
+            "panel_asof_date": panel_asof,
             "panel_source": (bundle_meta or {}).get("panel_source"),
+            "panel_stale": panel_stale,
+            "panel_lag_trading_days": panel_lag_days if panel_asof else None,
+            "live_kline_fallback_count": len(net_fallback_codes),
             "index_turn_time": idx_turn,
             "market_context": market_ctx,
             "sectors": sectors_out,
@@ -2192,12 +2233,20 @@ class AtlasPickerEngine:
             t_eval = valid_idx[-1]
             trig_indices = [t_eval - k for k in (1, 2, 3) if t_eval - k >= 26]
         else:
-            today_str = now_cn().strftime("%Y-%m-%d")
-            completed_idx = [idx for idx, d in enumerate(dates) if d < today_str]
+            now_dt = now_cn()
+            today_str = _effective_live_trade_date(now_dt)
+            completed_idx = [idx for idx, d in enumerate(dates) if d <= today_str]
+            if is_cn_trading_day(now_dt.date()):
+                completed_idx = [idx for idx, d in enumerate(dates) if d < today_str]
             if len(completed_idx) < 35:
                 return [], 0
             t_eval = completed_idx[-1]
-            # 盘中/盘后实时监控池严格使用已完成收盘日 (< today_str) 作为近1~3日起爆锚点
+            expected_completed = str(latest_completed_cn_trade_date(now_dt))
+            lag_days = _missing_cn_trading_days(dates[t_eval], expected_completed) + (1 if dates[t_eval] < expected_completed else 0)
+            # 面板严重滞后（>2 个交易日，例如随仓旧种子包未更新）时，严禁把一两周前的陈旧起爆股充当近1~3日监控池
+            if lag_days > 2:
+                return [], 0
+            # 盘中/盘后实时监控池严格使用已完成收盘日作为近1~3日起爆锚点
             trig_indices = [t_eval - k for k in (0, 1, 2) if t_eval - k >= 26]
         if not trig_indices:
             return [], 0
@@ -2604,6 +2653,11 @@ class AtlasPickerEngine:
             if saved_at <= 0 or (time.time() - saved_at) > LIVE_SNAPSHOT_MAX_AGE_SEC:
                 return
             if not isinstance(snap.get("market_context"), dict):
+                return
+            # 跨交易日陈旧快照（例如一周前的推荐数据）严禁作为冷启动实时缓存直接展示
+            snap_date = str(snap.get("target_date") or "")[:10]
+            eff_date = _effective_live_trade_date()
+            if not snap_date or _missing_cn_trading_days(snap_date, eff_date) > 0 or snap_date < str(latest_completed_cn_trade_date()):
                 return
             clean = {k: v for k, v in snap.items() if k not in ("_schema", "_saved_at")}
             clean["backtest"] = compute_atlas_pit_backtest(self.panel_path)

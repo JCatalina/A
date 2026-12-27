@@ -174,6 +174,8 @@ class MarketReportEngine:
         self._mem_lock = threading.Lock()
         # RLock: _build_focus 内嵌 build_review(单飞锁), 可重入避免自死锁
         self._build_lock = threading.RLock()
+        self._swr_lock = threading.Lock()
+        self._swr_running: set = set()
         # 常驻进程的 _mem 内存保护: 容量上限 + 过期清扫 (键按日期/股票累积, 只写不删会无界增长)
         self._mem_max_entries = 400
         self._mem_sweep_ttl = 24 * 3600
@@ -962,7 +964,50 @@ class MarketReportEngine:
         if archived and d != cal["base"]:
             return archived
         key = f"review:{d}"
+        if now is None and d == cal["base"]:
+            with self._mem_lock:
+                hit = self._mem.get(key)
+                if hit and time.time() - hit[0] < 600:
+                    return hit[1]
+            if isinstance(archived, dict) and archived.get("date") == d:
+                self._trigger_report_swr(key, lambda: self._build_and_archive_review(d, cal))
+                out = dict(archived)
+                out["stale_refreshing"] = True
+                return out
+            return self._cached_singleflight(key, 600, lambda: self._build_and_archive_review(d, cal))
         return self._cached_singleflight(key, 600, lambda: self._build_review(d, cal))
+
+    def _trigger_report_swr(self, key: str, fn: Callable[[], Any]) -> None:
+        with self._swr_lock:
+            if key in self._swr_running:
+                return
+            self._swr_running.add(key)
+
+        def _worker() -> None:
+            try:
+                val = self._cached_singleflight(key, 0.0, fn)
+                if val is not None:
+                    with self._mem_lock:
+                        self._store(key, val, time.time())
+            except Exception as exc:
+                logger.warning("report SWR refresh failed %s: %s", key, exc)
+            finally:
+                with self._swr_lock:
+                    self._swr_running.discard(key)
+
+        threading.Thread(target=_worker, daemon=True, name=f"report-swr-{key}").start()
+
+    def _build_and_archive_review(self, d: str, cal: Dict[str, Any]) -> Dict[str, Any]:
+        res = self._build_review(d, cal)
+        if isinstance(res, dict) and res.get("date") == d:
+            self._disk_save(f"review_{d}.json", res)
+        return res
+
+    def _build_and_archive_focus(self, cal: Dict[str, Any]) -> Dict[str, Any]:
+        res = self._build_focus(cal)
+        if isinstance(res, dict) and res.get("base_date") == cal["base"]:
+            self._disk_save(f"focus_{cal['base']}.json", res)
+        return res
 
     def _build_review(self, d: str, cal: Dict[str, Any]) -> Dict[str, Any]:
         t0 = time.time()
@@ -1192,10 +1237,21 @@ class MarketReportEngine:
                 raise ValueError(f"Invalid focus date: {target_date!r}")
             datetime.strptime(target_date, "%Y-%m-%d")
         cal = self.resolve_dates(now)
-        if not target_date or target_date == cal["base"]:
-            return self._cached_singleflight(f"focus:{cal['base']}:{cal['focus']}", 600, lambda: self._build_focus(cal))
-        if target_date > cal["base"]:
-            return self._cached_singleflight(f"focus:{cal['base']}:{cal['focus']}", 600, lambda: self._build_focus(cal))
+        if not target_date or target_date >= cal["base"]:
+            key = f"focus:{cal['base']}:{cal['focus']}"
+            if now is None:
+                with self._mem_lock:
+                    hit = self._mem.get(key)
+                    if hit and time.time() - hit[0] < 600:
+                        return hit[1]
+                disk = self._disk_load(f"focus_{cal['base']}.json")
+                if isinstance(disk, dict) and disk.get("base_date") == cal["base"]:
+                    self._trigger_report_swr(key, lambda: self._build_and_archive_focus(cal))
+                    out = dict(disk)
+                    out["stale_refreshing"] = True
+                    return out
+                return self._cached_singleflight(key, 600, lambda: self._build_and_archive_focus(cal))
+            return self._cached_singleflight(key, 600, lambda: self._build_focus(cal))
 
         def _load_replay() -> Dict[str, Any]:
             disk = self._disk_load(f"focus_{target_date}.json")

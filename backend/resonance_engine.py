@@ -21,7 +21,9 @@ import math
 import threading
 import time
 from datetime import datetime, time as dtime
+import os
 from core.cn_calendar import now_cn
+from core.swr_cache import DiskSWRCache
 from typing import Any, Dict, List, Optional
 
 import numpy as np
@@ -636,12 +638,22 @@ class ResonanceEngine:
     TTL_TRADING = 45
     TTL_OFFHOURS = 300
 
-    def __init__(self, index_engine, intraday_engine=None) -> None:
+    def __init__(self, index_engine, intraday_engine=None, cache_dir: Optional[str] = None) -> None:
         self.index = index_engine
         self.intraday = intraday_engine
+        self.cache_dir = cache_dir or os.path.join(
+            os.path.dirname(os.path.abspath(__file__)), "cache", "live"
+        )
         self._cache: Optional[tuple] = None
         self._lock = threading.Lock()
         self._building = False
+        self._swr = DiskSWRCache(
+            name="resonance",
+            snapshot_path=os.path.join(self.cache_dir, "resonance_live.json"),
+            ttl_fn=lambda: self.TTL_TRADING if self._is_trading() else self.TTL_OFFHOURS,
+            compute_fn=self._compute,
+            validator_fn=lambda x: isinstance(x, dict) and bool(x.get("indices")),
+        )
 
     @staticmethod
     def _is_trading(now: Optional[datetime] = None) -> bool:
@@ -652,21 +664,9 @@ class ResonanceEngine:
         return dtime(9, 25) <= t <= dtime(11, 35) or dtime(12, 55) <= t <= dtime(15, 5)
 
     def build(self, force: bool = False) -> Dict[str, Any]:
-        ttl = self.TTL_TRADING if self._is_trading() else self.TTL_OFFHOURS
-        cached = self._cache
-        if cached and not force and time.time() - cached[0] < ttl:
-            return cached[1]
-        with self._lock:
-            if self._building and cached:
-                return cached[1]
-            self._building = True
-        try:
-            res = self._compute()
-            self._cache = (time.time(), res)
-            return res
-        finally:
-            with self._lock:
-                self._building = False
+        res = self._swr.get(force=force)
+        self._cache = (time.time(), res)
+        return res
 
     def _fetch(self, symbol: str, scale: str) -> pd.DataFrame:
         try:

@@ -82,6 +82,10 @@ class IceEngine:
         self._daily_source: Dict[tuple, str] = {}        # (symbol, count) -> 实际命中的行情源
         self._pred_cache: Dict[str, tuple] = {}          # symbol -> (ts, result), 预测结果 TTL 缓存
         self._http_lock = threading.RLock()              # requests.Session 多线程并发保护
+        self._calib_async_lock = threading.Lock()
+        self._calib_running: set = set()
+        self._pred_refresh_lock = threading.Lock()
+        self._pred_refreshing: set = set()
 
     @staticmethod
     def _calib_path(symbol: str) -> str:
@@ -827,6 +831,47 @@ class IceEngine:
             res["reason"] = f"历史日期 {d} 暂无当日盘后全市场宽度存档"
         return res
 
+    def _trigger_async_calibrate(self, symbol: str) -> None:
+        symbol = self.normalize_symbol(symbol)
+        with self._calib_async_lock:
+            if symbol in self._calib_running:
+                return
+            self._calib_running.add(symbol)
+
+        def _worker() -> None:
+            try:
+                self.calibrate(symbol)
+                res = self._predict_sync(symbol)
+                if res.get("status") == "success":
+                    self._pred_cache[symbol] = (time.time(), res)
+            except Exception as exc:
+                logger.warning("Ice async calibrate failed %s: %s", symbol, exc)
+            finally:
+                with self._calib_async_lock:
+                    self._calib_running.discard(symbol)
+
+        threading.Thread(target=_worker, daemon=True, name=f"ice-calib-{symbol}").start()
+
+    def _trigger_async_predict(self, symbol: str) -> None:
+        symbol = self.normalize_symbol(symbol)
+        with self._pred_refresh_lock:
+            if symbol in self._pred_refreshing:
+                return
+            self._pred_refreshing.add(symbol)
+
+        def _worker() -> None:
+            try:
+                res = self._predict_sync(symbol)
+                if res.get("status") == "success":
+                    self._pred_cache[symbol] = (time.time(), res)
+            except Exception as exc:
+                logger.warning("Ice async predict refresh failed %s: %s", symbol, exc)
+            finally:
+                with self._pred_refresh_lock:
+                    self._pred_refreshing.discard(symbol)
+
+        threading.Thread(target=_worker, daemon=True, name=f"ice-pred-{symbol}").start()
+
     def predict(self, symbol: str = "sh000001", asof_date: Optional[str] = None) -> Dict[str, Any]:
         symbol = self.normalize_symbol(symbol)
         asof = str(asof_date).strip()[:10] if asof_date else None
@@ -860,10 +905,16 @@ class IceEngine:
         if frame.empty:
             return {"status": "unavailable", "message": "指数K线获取失败"}
         row = frame.iloc[-1]
+        calib_refreshing = False
         if not asof and str(row["date"]) != calib.get("asof_date"):
-            calib = self.calibrate(symbol)
-            if "vol_model" not in calib or calib.get("asof_date") != str(row["date"]):
-                return {"status": "unavailable", "symbol": symbol, "message": "校准与行情日期不一致"}
+            if "vol_model" in calib:
+                # 已有有效历史校准表时先秒返结果，后台单飞刷新当日校准，避免阻塞首屏 HTTP 请求
+                self._trigger_async_calibrate(symbol)
+                calib_refreshing = True
+            else:
+                calib = self.calibrate(symbol)
+                if "vol_model" not in calib or calib.get("asof_date") != str(row["date"]):
+                    return {"status": "unavailable", "symbol": symbol, "message": "校准与行情日期不一致"}
 
         sigma10 = float(row.get("sigma10_pct", np.nan))
         if not np.isfinite(sigma10) or sigma10 <= 0:
@@ -911,6 +962,7 @@ class IceEngine:
             "calibrated_on": calib.get("symbol", symbol),
             "model_version": MODEL_VERSION,
             "asof_date": str(row["date"]),
+            "calibration_refreshing": calib_refreshing,
             "is_replay": bool(asof),
             "probability_status": ("vol_conditional_validated"
                                    if validation.get("status") == "validated_oos_skill"
