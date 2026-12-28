@@ -4,7 +4,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     TZ=Asia/Shanghai \
     APP_HOST=0.0.0.0 \
-    APP_PORT=8000
+    PORT=8080
 
 WORKDIR /app
 
@@ -20,9 +20,9 @@ RUN mkdir -p /app/backend/cache /app/backend/data/pit && \
 
 USER appuser
 
-EXPOSE 8000
+EXPOSE 8080
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
-    CMD python -c "import os, urllib.request; p=os.environ.get('APP_PORT','8000'); urllib.request.urlopen(f'http://127.0.0.1:{p}/api/health', timeout=3)" || exit 1
+    CMD python -c "import os, urllib.request; p=os.environ.get('PORT') or os.environ.get('SERVER_PORT') or os.environ.get('APP_PORT') or '8080'; urllib.request.urlopen(f'http://127.0.0.1:{p}/api/health', timeout=3)" || exit 1
 
 CMD ["python", "main.py"]
