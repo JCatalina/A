@@ -3,7 +3,7 @@
    四档断点：≥1280px 宽屏 | 1024–1279px 中屏 | 768–1023px 平板 | <768px 手机
    ========================================================================== */
 
-/* 中窄屏（≤1279px，含侧边面板/小笔记本）：5 大指数自适应铺满常显，紧凑放大不挤没 */
+/* 中窄屏与平板（768px–1279px）：6 列栅格排 5 指数（上 3 下 2），两端 100% 对齐无孤儿、零截断 */
 @media (max-width: 1279px) {
     .brand-subtitle { display: none; }
     .market-ticker {
@@ -11,22 +11,26 @@
         order: 3;
         flex: 1 0 100%;
         width: 100%;
-        grid-template-columns: repeat(5, minmax(0, 1fr));
-        gap: 6px;
+        grid-template-columns: repeat(6, minmax(0, 1fr));
+        gap: 7px;
         padding: 2px 0 0;
         overflow: visible;
     }
     .ticker-item {
-        min-height: 40px;
-        padding: 6px 9px;
-        font-size: 12.5px;
-        gap: 5px;
+        grid-column: span 2;
+        min-height: 42px;
+        padding: 7px 11px;
+        gap: 6px;
     }
-    .ticker-name { font-size: 12.5px; }
-    .ticker-tag { display: none; }
-    .ticker-vals { gap: 5px; }
-    .ticker-price { font-size: 13.5px; }
-    .ticker-chg { font-size: 11px; padding: 2px 5px; min-width: 0; }
+    .ticker-item:nth-child(4),
+    .ticker-item:nth-child(5) {
+        grid-column: span 3;
+    }
+    .ticker-name { font-size: 13px; }
+    .ticker-tag { display: inline-flex; }
+    .ticker-vals { gap: 6px; }
+    .ticker-price { font-size: 14.5px; }
+    .ticker-chg { font-size: 12px; padding: 2px 7px; min-width: 0; }
     .search-box-wrapper input { width: 130px; }
     .search-box-wrapper input:focus { width: 165px; }
     .nav-scroll-wrap::after {
@@ -41,27 +45,6 @@
         border-radius: 0 var(--radius-md) var(--radius-md) 0;
     }
     .gsb-chip-tag { display: none; }
-}
-
-/* 平板与分屏窄窗（768px–1023px）：6 列栅格排 5 指数（上 3 下 2），两端 100% 对齐无孤儿卡片 */
-@media (max-width: 1023px) {
-    .market-ticker {
-        grid-template-columns: repeat(6, minmax(0, 1fr));
-        gap: 7px;
-    }
-    .ticker-item {
-        grid-column: span 2;
-        min-height: 42px;
-        padding: 7px 11px;
-    }
-    .ticker-item:nth-child(4),
-    .ticker-item:nth-child(5) {
-        grid-column: span 3;
-    }
-    .ticker-tag { display: inline-flex; }
-    .ticker-name { font-size: 13px; }
-    .ticker-price { font-size: 14.5px; }
-    .ticker-chg { font-size: 12px; padding: 2px 7px; }
 }
 
 @media (max-width: 1140px) {
@@ -189,12 +172,38 @@
     }
     .ticker-item {
         grid-column: auto;
-        min-height: 36px;
-        padding: 5px 8px;
-        font-size: 12px;
-        gap: 4px;
+        display: grid;
+        grid-template-columns: 1fr auto;
+        grid-template-areas: "name chg" "price price";
+        align-items: center;
+        min-height: 46px;
+        padding: 6px 10px;
+        gap: 2px 6px;
         border-radius: 8px;
-        line-height: 1.25;
+        line-height: 1.2;
+    }
+    .ticker-left,
+    .ticker-vals {
+        display: contents;
+    }
+    .ticker-name {
+        grid-area: name;
+        font-size: 12px;
+        white-space: nowrap;
+    }
+    .ticker-tag { display: none; }
+    .ticker-price {
+        grid-area: price;
+        font-size: 14px;
+        letter-spacing: -0.2px;
+    }
+    .ticker-chg {
+        grid-area: chg;
+        justify-self: end;
+        font-size: 11px;
+        padding: 1px 5px;
+        min-width: 0;
+        border-radius: 5px;
     }
     .ticker-item:nth-child(4),
     .ticker-item:nth-child(5) {
@@ -202,14 +211,23 @@
     }
     .ticker-item:last-child:nth-child(odd) {
         grid-column: 1 / -1;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        min-height: 38px;
         padding: 6px 12px;
     }
-    .ticker-name { font-size: 12px; }
-    .ticker-tag { display: none; }
+    .ticker-item:last-child:nth-child(odd) .ticker-left {
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+    }
+    .ticker-item:last-child:nth-child(odd) .ticker-vals {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+    }
     .ticker-item:last-child:nth-child(odd) .ticker-tag { display: inline-flex; }
-    .ticker-vals { gap: 4px; }
-    .ticker-price { font-size: 12.5px; }
-    .ticker-chg { font-size: 11px; padding: 1px 5px; min-width: 0; border-radius: 5px; }
     .header-nav-row { display: none; }
     .hdr-more-wrap { display: none; }
     .search-box-wrapper { display: none; }

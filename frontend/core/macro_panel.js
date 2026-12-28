@@ -501,8 +501,8 @@ export function renderMacroKlineChart(klineData, levels, panel) {
         },
         axisPointer: { link: [{ xAxisIndex: "all" }] },
         grid: [
-            { left: 50, right: 30, top: 20, height: "62%" },
-            { left: 50, right: 30, top: "72%", height: "22%" }
+            { left: 50, right: 62, top: 20, height: "62%" },
+            { left: 50, right: 62, top: "72%", height: "22%" }
         ],
         xAxis: [
             {

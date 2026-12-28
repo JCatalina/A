@@ -193,8 +193,8 @@ async function main() {
     assert.ok(allCss.includes("@media (max-width: 768px)"));
 
     const shellHtml = fs.readFileSync(path.join(__dirname, "index.html"), "utf8");
-    assert.ok(shellHtml.includes('/static/styles/main.css?v=4.11.3'));
-    assert.ok(shellHtml.includes('type="module" src="/static/main.js?v=4.11.3"'));
+    assert.ok(shellHtml.includes('/static/styles/main.css?v=4.11.4'));
+    assert.ok(shellHtml.includes('type="module" src="/static/main.js?v=4.11.4"'));
     assert.ok(shellHtml.includes('id="tabAtlasView"'));
     assert.ok(shellHtml.includes('id="tabVolumeSurgeView"'));
     assert.ok(shellHtml.includes('id="globalDateBar"'));

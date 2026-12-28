@@ -337,14 +337,14 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 8px;
+    gap: 6px;
     min-height: 44px;
-    padding: 8px 14px;
+    padding: 8px 11px;
     background: #f8fafc;
     border: 1px solid #e2e8f0;
     border-left: 3px solid #cbd5e1;
     border-radius: 10px;
-    font-size: 13.5px;
+    font-size: 13px;
     white-space: nowrap;
     min-width: 0;
     transition: background-color 0.18s ease, border-color 0.18s ease, box-shadow 0.18s ease, transform 0.15s ease;
@@ -371,23 +371,24 @@
 .ticker-left {
     display: inline-flex;
     align-items: center;
-    gap: 6px;
+    gap: 5px;
+    flex-shrink: 0;
     min-width: 0;
 }
 
 .ticker-name {
     color: #1e293b;
     font-weight: 800;
-    font-size: 13.5px;
-    overflow: hidden;
-    text-overflow: ellipsis;
+    font-size: 13px;
+    flex-shrink: 0;
+    white-space: nowrap;
 }
 
 .ticker-tag {
-    font-size: 10px;
+    font-size: 9.5px;
     font-weight: 700;
     line-height: 1.2;
-    padding: 1px 5px;
+    padding: 1px 4px;
     border-radius: 4px;
     background: rgba(2, 132, 199, 0.11);
     color: #0369a1;
@@ -397,24 +398,23 @@
 .ticker-vals {
     display: inline-flex;
     align-items: center;
-    gap: 7px;
+    gap: 5px;
     flex-shrink: 0;
 }
 
 .ticker-price {
     font-family: var(--font-mono);
-    font-size: 15.5px;
+    font-size: 14.5px;
     font-weight: 800;
-    letter-spacing: -0.2px;
+    letter-spacing: -0.3px;
 }
 
 .ticker-chg {
     font-family: var(--font-mono);
-    font-size: 12.5px;
+    font-size: 11.5px;
     font-weight: 700;
-    padding: 3px 8px;
+    padding: 2px 6px;
     border-radius: 6px;
-    min-width: 62px;
     text-align: center;
 }
 
