@@ -224,6 +224,35 @@ class VolumeSurgeRegressionTests(unittest.TestCase):
             self.assertTrue(live_res["available"])
             self.assertAlmostEqual(live_res["items"][0]["price"], 10.8, places=2)
 
+            # 2.5 过期实时快照 (q_date < last_panel_date) 不得覆盖面板新日期价量，且 asof_date 不倒退
+            def _stale_quotes(req_codes):
+                return {
+                    "600001": {
+                        "code": "600001",
+                        "name": "测试龙头",
+                        "price": 88.88,
+                        "prev_close": 80.0,
+                        "open": 81.0,
+                        "high": 89.0,
+                        "low": 80.5,
+                        "volume": 900_000.0,
+                        "amount": 9.9e8,
+                        "turnover": 9.9,
+                        "change_pct": 11.1,
+                        "date": dates[-3],
+                    }
+                }
+
+            eng_stale = VolumeSurgeEngine(panel_path=panel_path, quote_fetcher=_stale_quotes)
+            stale_res = eng_stale.scan(
+                multiplier=2.0, recent_days=1, baseline="ma5", mode="all_anomaly",
+                min_amount_yi=3.0, use_projected=False, now_dt=datetime(2026, 12, 4, 15, 30)
+            )
+            self.assertEqual(stale_res["asof_date"], dates[-1])
+            for it in stale_res["items"]:
+                if it["code"] == "600001":
+                    self.assertNotAlmostEqual(it["price"], 88.88, places=2)
+
             # 3. 参数化 Point-in-Time 历史回测
             bt = eng.run_backtest(multiplier=2.0, recent_days=1, baseline="ma5", mode="bullish_surge", min_amount_yi=3.0)
             self.assertEqual(bt["status"], "sufficient_data")

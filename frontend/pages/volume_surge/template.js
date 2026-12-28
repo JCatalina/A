@@ -37,6 +37,10 @@ export const volumeSurgeTemplate = `
                         <span class="vs-kpi-lbl">🔥 后期（加速/滞涨警戒）</span>
                         <span class="vs-kpi-val" id="vsKpiLate">--</span>
                     </div>
+                    <div class="vs-kpi-card tone-divergence" data-vs-kpi-stage="divergence" title="点击快速筛选放量分歧标的">
+                        <span class="vs-kpi-lbl">⚡ 分歧（放量收阴/撬板）</span>
+                        <span class="vs-kpi-val" id="vsKpiDivergence">--</span>
+                    </div>
                 </div>
             </section>
 
@@ -88,6 +92,7 @@ export const volumeSurgeTemplate = `
                             <button type="button" class="vs-chip" data-vs-stage="early">🌱 起涨点</button>
                             <button type="button" class="vs-chip" data-vs-stage="mid">🚀 中期接力</button>
                             <button type="button" class="vs-chip" data-vs-stage="late">🔥 后期警戒</button>
+                            <button type="button" class="vs-chip" data-vs-stage="divergence">⚡ 放量分歧</button>
                         </div>
                     </div>
 
@@ -145,6 +150,7 @@ export const volumeSurgeTemplate = `
                         <span><i class="vs-dot early"></i>起涨点：刚破沉寂(1~2天/低位≤4天)</span>
                         <span><i class="vs-dot mid"></i>中期：连续堆量推升(3~6天)</span>
                         <span><i class="vs-dot late"></i>后期：连放≥7天/高乖离/长上影滞涨</span>
+                        <span><i class="vs-dot divergence"></i>分歧：低中位放量收阴/撬板</span>
                     </div>
                 </div>
 

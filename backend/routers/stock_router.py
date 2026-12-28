@@ -182,6 +182,7 @@ def get_volume_surge_picks(
     sort_by: Literal["surge_ratio", "score", "amount_yi", "change_pct", "streak_days"] = Query("surge_ratio", description="排序字段"),
     limit: int = Query(80, ge=10, le=200, description="最多返回条数"),
     date: Optional[str] = Query(None, pattern=_DATE_PATTERN, description="可选历史交易日 YYYY-MM-DD（点时间截断回放）"),
+    force: bool = Query(False, description="是否跳过短缓存强制刷新实时行情与扫描"),
 ):
     """异常放量突击选股与起涨点/中期/后期量价阶段判定"""
     data = services.volume_surge_engine.scan(
@@ -196,6 +197,7 @@ def get_volume_surge_picks(
         target_date=date,
         sort_by=sort_by,
         limit=limit,
+        force=force,
     )
     return {"status": "success", "data": data}
 

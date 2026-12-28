@@ -693,7 +693,9 @@ class VolumeSurgeEngine:
                         self._quotes_event = None
                 my_ev.set()
 
-    def _get_live_quotes_and_meta(self, codes: List[str]) -> Tuple[Dict[str, Dict[str, Any]], Dict[str, Dict[str, Any]]]:
+    def _get_live_quotes_and_meta(
+        self, codes: List[str], force: bool = False
+    ) -> Tuple[Dict[str, Dict[str, Any]], Dict[str, Dict[str, Any]]]:
         """获取实时快照 + 行业/名称元数据"""
         meta_map: Dict[str, Dict[str, Any]] = {}
         if self.data_fetcher is not None:
@@ -709,7 +711,7 @@ class VolumeSurgeEngine:
         if self._quote_fetcher is not None:
             quotes = self._quote_fetcher(codes) or {}
         else:
-            quotes = self._fetch_tencent_batch_quotes(codes)
+            quotes = self._fetch_tencent_batch_quotes(codes, force=force)
         return quotes, meta_map
 
     def _resolve_stock_meta(self, code: str, quote: Optional[Dict[str, Any]], meta_map: Dict[str, Dict[str, Any]]) -> Tuple[str, str]:
@@ -764,6 +766,7 @@ class VolumeSurgeEngine:
         sort_by: str = "surge_ratio",
         limit: int = 80,
         now_dt: Optional[datetime] = None,
+        force: bool = False,
     ) -> Dict[str, Any]:
         """执行异常放量突击扫描与起涨点/中期/后期阶段判定"""
         mult = max(1.1, min(20.0, float(multiplier)))
@@ -833,13 +836,13 @@ class VolumeSurgeEngine:
             is_projected = False
             asof_date = dates_cut[-1]
         else:
-            quotes, meta_map = self._get_live_quotes_and_meta(codes)
+            quotes, meta_map = self._get_live_quotes_and_meta(codes, force=bool(force))
             dates_cut = dates
             O_cut, H_cut, L_cut, C_cut, V_cut, A_cut, RC_cut = O, H, L, C, V, A, RC
             prog_info = estimate_intraday_volume_progress(now_dt)
             is_projected = bool(use_projected and prog_info["is_intraday"])
-            snap_dates = [q.get("date") for q in quotes.values() if q.get("date")]
-            asof_date = max(snap_dates) if snap_dates else dates_cut[-1]
+            snap_dates = [str(q.get("date"))[:10] for q in quotes.values() if q.get("date")]
+            asof_date = max([dates_cut[-1], *snap_dates]) if snap_dates else dates_cut[-1]
 
         # 同参数 + 同报价版本 + 同折算进度命中轻量内存缓存（<1ms 秒返，跳过 800 股循环重算）
         scan_cache_key = None
@@ -851,11 +854,12 @@ class VolumeSurgeEngine:
                 stg_filter, round(min_amt_yi, 2), bool(use_projected), bool(exclude_limit_up),
                 sort_key, lim, round(prog_info["progress"], 3) if is_projected else 1.0,
             )
-            with self._scan_cache_lock:
-                cached_scan = self._scan_cache.get(scan_cache_key)
-                if cached_scan is not None:
-                    self._scan_cache.move_to_end(scan_cache_key)
-                    return cached_scan
+            if not force:
+                with self._scan_cache_lock:
+                    cached_scan = self._scan_cache.get(scan_cache_key)
+                    if cached_scan is not None:
+                        self._scan_cache.move_to_end(scan_cache_key)
+                        return cached_scan
 
         progress_factor = prog_info["progress"] if is_projected else 1.0
         min_amt_yuan = min_amt_yi * 1e8
@@ -877,9 +881,10 @@ class VolumeSurgeEngine:
             a_col = A_cut[:, j]
             rc_col = RC_cut[:, j] if RC_cut is not None else None
 
-            if not is_replay and q is not None and q.get("date"):
-                q_date = str(q["date"])[:10]
-                last_panel_date = dates_cut[-1]
+            q_date = str(q["date"])[:10] if (not is_replay and q is not None and q.get("date")) else ""
+            last_panel_date = dates_cut[-1]
+            # 仅当实时快照日期不早于本地面板最新交易日时才拼接实时数据，防止停牌/旧缓存与新面板串行错配
+            if q_date and q_date >= last_panel_date:
                 # 确定后复权乘数因子 hfq_k
                 if q_date == last_panel_date and len(c_col) >= 2:
                     hist_idx = len(c_col) - 2
@@ -915,7 +920,7 @@ class VolumeSurgeEngine:
                     v_seq = v_col.copy(); v_seq[-1] = q_vol
                     a_seq = a_col.copy(); a_seq[-1] = q_amt
                     seq_dates = dates_cut
-                elif q_date > last_panel_date:
+                else:
                     o_seq = np.append(o_col, q_open_hfq)
                     h_seq = np.append(h_col, q_high_hfq)
                     l_seq = np.append(l_col, q_low_hfq)
@@ -923,9 +928,6 @@ class VolumeSurgeEngine:
                     v_seq = np.append(v_col, q_vol)
                     a_seq = np.append(a_col, q_amt)
                     seq_dates = dates_cut + [q_date]
-                else:
-                    o_seq, h_seq, l_seq, c_seq, v_seq, a_seq = o_col, h_col, l_col, c_col, v_col, a_col
-                    seq_dates = dates_cut
 
                 raw_price = float(q["price"])
                 raw_scale = raw_price / max(1e-9, q_close_hfq) if q_close_hfq > 0 else 1.0

@@ -1297,7 +1297,7 @@ async function main() {
         early_warning: false,
         universe_size: 800,
         params: { multiplier: 2.0, recent_days: 3, baseline_label: "前5日均量", mode_label: "🔥 有效放量进攻" },
-        stage_counts: { ALL: 1, early: 1, mid: 0, late: 0 },
+        stage_counts: { ALL: 2, early: 1, mid: 0, late: 0, divergence: 1 },
         items: [{
             code: "600519", name: "贵州茅台", industry: "白酒", date: "2026-12-07",
             price: 1500.0, change_pct: 3.6, amount_yi: 42.5, turnover: 1.8,
@@ -1308,7 +1308,10 @@ async function main() {
             vol_bars_10d: [{ date: "2026-12-07", ratio: 2.65, is_up: true, in_recent: true }],
         }],
     });
+    assert.ok(volumeSurgeTemplate.includes('data-vs-stage="divergence"'), "放量选股缺少 divergence 阶段筛选按钮");
+    assert.ok(volumeSurgeTemplate.includes('id="vsKpiDivergence"'), "放量选股缺少 divergence KPI 卡片");
     assert.equal(element("vsKpiEarly").textContent, "1");
+    assert.equal(element("vsKpiDivergence").textContent, "1");
     assert.match(element("vsResultBody").innerHTML, /贵州茅台/);
     assert.match(element("vsResultBody").innerHTML, /起涨点/);
     assert.doesNotMatch(element("vsResultBody").innerHTML, /undefined|NaN|高胜率|多头期望/);

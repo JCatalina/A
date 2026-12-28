@@ -2,8 +2,11 @@
 setlocal
 title A-QUANT MASTER - Shutdown
 
-set "PORT=8000"
-if defined APP_PORT set "PORT=%APP_PORT%"
+set "TARGET_PORT=8000"
+if defined APP_PORT set "TARGET_PORT=%APP_PORT%"
+if defined SERVER_PORT set "TARGET_PORT=%SERVER_PORT%"
+if defined PORT set "TARGET_PORT=%PORT%"
+set "PORT=%TARGET_PORT%"
 set "NO_PAUSE=0"
 
 :parse_args

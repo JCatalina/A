@@ -2,7 +2,7 @@
  * 💥 异常放量突击选股与量价阶段判定工作区 (v4.10.0)
  */
 import { escapeHtml } from "../../core/format.js";
-import { createAbortableGuard, isAbortError } from "../../core/api.js";
+import { createAbortableGuard, handleUnauthorized, isAbortError } from "../../core/api.js";
 import { registerWorkspace } from "../../core/poller.js";
 import { subscribeChannel } from "../../core/realtime.js";
 import { store, navigateToStock, openStockQuickView } from "../../core/store.js";
@@ -86,7 +86,7 @@ function syncChipActive(containerId, attrName, value) {
     });
 }
 
-function buildQueryParams(includeStageAndSort = true) {
+function buildQueryParams(includeStageAndSort = true, force = false) {
     const qs = new URLSearchParams({
         multiplier: String(state.multiplier),
         recent_days: String(state.recent_days),
@@ -101,6 +101,7 @@ function buildQueryParams(includeStageAndSort = true) {
         qs.set("sort_by", state.sort_by);
         qs.set("limit", "100");
         if (store.selectedDate) qs.set("date", store.selectedDate);
+        if (force) qs.set("force", "true");
     }
     return qs;
 }
@@ -154,7 +155,7 @@ export function renderVolumeSurgeData(payload) {
         }
     }
 
-    const counts = payload?.stage_counts || { ALL: 0, early: 0, mid: 0, late: 0 };
+    const counts = payload?.stage_counts || { ALL: 0, early: 0, mid: 0, late: 0, divergence: 0 };
     const setTxt = (id, v) => {
         const el = document.getElementById(id);
         if (el) el.textContent = v;
@@ -163,6 +164,7 @@ export function renderVolumeSurgeData(payload) {
     setTxt("vsKpiEarly", payload?.available ? String(counts.early || 0) : "--");
     setTxt("vsKpiMid", payload?.available ? String(counts.mid || 0) : "--");
     setTxt("vsKpiLate", payload?.available ? String(counts.late || 0) : "--");
+    setTxt("vsKpiDivergence", payload?.available ? String(counts.divergence || 0) : "--");
 
     const summaryEl = document.getElementById("vsResultSummary");
     const bodyEl = document.getElementById("vsResultBody");
@@ -341,11 +343,19 @@ export function renderVolumeSurgeBacktest(bt) {
 
 export async function loadVolumeSurge(opts = {}) {
     const silent = !!opts.silent;
+    const force = !!opts.force;
     const { token: reqId, signal } = vsGuard.next();
-    const qs = buildQueryParams(true);
+    const qs = buildQueryParams(true, force);
     const qStr = qs.toString();
     try {
         const res = await fetch(`/api/screener/volume-surge?${qStr}`, signal ? { signal } : {});
+        if (res.status === 401) {
+            handleUnauthorized();
+            return;
+        }
+        if (!res.ok) {
+            throw new Error(`HTTP ${res.status}`);
+        }
         const json = await res.json();
         if (!vsGuard.isLatest(reqId)) return;
         if (json?.status === "success" && json.data) {
@@ -380,6 +390,13 @@ export async function loadVolumeSurgeBacktest() {
     const qs = buildQueryParams(false);
     try {
         const res = await fetch(`/api/screener/volume-surge/backtest?${qs.toString()}`, signal ? { signal } : {});
+        if (res.status === 401) {
+            handleUnauthorized();
+            return;
+        }
+        if (!res.ok) {
+            throw new Error(`HTTP ${res.status}`);
+        }
         const json = await res.json();
         if (!btGuard.isLatest(reqId)) return;
         btDirty = false;
@@ -492,7 +509,7 @@ function bindEvents() {
     });
 
     document.getElementById("vsRefreshBtn")?.addEventListener("click", () => {
-        loadVolumeSurge({ forceBacktest: btExpanded });
+        loadVolumeSurge({ force: true, forceBacktest: btExpanded });
     });
 
     document.getElementById("vsBtToggleBtn")?.addEventListener("click", () => {

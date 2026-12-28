@@ -106,7 +106,7 @@
 
 .vs-kpi-strip {
     display: grid;
-    grid-template-columns: repeat(4, minmax(0, 1fr));
+    grid-template-columns: repeat(5, minmax(0, 1fr));
     gap: 10px;
 }
 .vs-kpi-card {
@@ -123,6 +123,7 @@
 .vs-kpi-card.tone-early { background: #f0fdf4; border-color: #bbf7d0; }
 .vs-kpi-card.tone-mid { background: #eff6ff; border-color: #bfdbfe; }
 .vs-kpi-card.tone-late { background: #fff7ed; border-color: #fed7aa; }
+.vs-kpi-card.tone-divergence { background: #faf5ff; border-color: #e9d5ff; }
 .vs-kpi-lbl { font-size: 11.5px; color: #64748b; font-weight: 600; }
 .vs-kpi-val { font-family: var(--font-mono); font-size: 20px; font-weight: 800; color: #0f172a; }
 
@@ -266,6 +267,7 @@
 .vs-dot.early { background: #16a34a; }
 .vs-dot.mid { background: #0284c7; }
 .vs-dot.late { background: #ea580c; }
+.vs-dot.divergence { background: #9333ea; }
 
 .vs-table-wrap,
 .vs-bt-table-wrap {
@@ -426,6 +428,9 @@
     padding: 4px 10px;
 }
 
+@media (max-width: 1024px) {
+    .vs-kpi-strip { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+}
 @media (max-width: 768px) {
     .vs-workspace { padding: 12px; }
     .vs-kpi-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
