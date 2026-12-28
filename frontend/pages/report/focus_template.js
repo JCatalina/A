@@ -17,20 +17,27 @@ export const focusTemplate = `
             <div class="focus-sections" id="focusSections">
                 <div class="focus-empty">正在生成晨报…</div>
             </div>
-            <section class="focus-block journal-section" id="focusJournalSection">
-                <div class="journal-head">
-                    <div>
-                        <h2>五、次日预判与自动验证归因台账</h2>
-                        <p class="journal-sub">每日收盘自动验证前一日预判，并对命中/失误检索【外围】与【内因】原因留档</p>
-                    </div>
-                    <div class="journal-actions">
-                        <button type="button" class="report-refresh-btn" id="journalGenerateBtn">⚡ 生成/更新当期预判</button>
-                        <button type="button" class="report-refresh-btn" id="journalVerifyBtn">✅ 核对历史预判</button>
-                    </div>
+            <section class="focus-block journal-section aqm-disclosure" id="focusJournalSection" data-disc-key="focus:journal" data-disc-default="closed">
+                <div class="aqm-disc-head" style="padding: 10px 14px;">
+                    <button type="button" class="aqm-disc-toggle" aria-expanded="false">
+                        <span class="aqm-disc-title">五、次日预判与自动验证归因台账</span>
+                        <span class="aqm-disc-caret">展开 ▾</span>
+                    </button>
                 </div>
-                <div class="journal-stats" id="journalStats"></div>
-                <div class="journal-list" id="journalList">
-                    <div class="focus-empty">正在加载预判与验证记录…</div>
+                <div class="aqm-disc-body">
+                    <div class="journal-head">
+                        <div>
+                            <p class="journal-sub">每日收盘自动验证前一日预判，并对命中/失误检索【外围】与【内因】原因留档</p>
+                        </div>
+                        <div class="journal-actions">
+                            <button type="button" class="report-refresh-btn" id="journalGenerateBtn">⚡ 生成/更新当期预判</button>
+                            <button type="button" class="report-refresh-btn" id="journalVerifyBtn">✅ 核对历史预判</button>
+                        </div>
+                    </div>
+                    <div class="journal-stats" id="journalStats"></div>
+                    <div class="journal-list" id="journalList">
+                        <div class="focus-empty">正在加载预判与验证记录…</div>
+                    </div>
                 </div>
             </section>
             <footer class="report-footer">

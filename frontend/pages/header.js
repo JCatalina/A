@@ -1,5 +1,5 @@
 /**
- * 全局顶部栏控制器：三大指数行情条、个股检索下拉、盘后全市场扫描与跨页 Tab 触发
+ * 全局顶部栏控制器：五大指数行情条、个股检索下拉、盘后全市场扫描与跨页 Tab 触发
  */
 import { escapeHtml } from "../core/format.js";
 import { handleUnauthorized } from "../core/api.js";
@@ -31,11 +31,11 @@ export function syncDateBarUI() {
     if (btn) btn.classList.toggle("is-replay", Boolean(d));
     if (textEl) {
         if (d) {
-            textEl.textContent = `📅 回放 ${d}`;
+            textEl.textContent = `回放 ${d.slice(5)}`;
         } else if (store.latestTradingDate) {
-            textEl.textContent = `📅 ${store.latestTradingDate} (实时)`;
+            textEl.textContent = `${store.latestTradingDate.slice(5)} 实时`;
         } else {
-            textEl.textContent = "📅 交易日切换 (实时)";
+            textEl.textContent = "实时";
         }
     }
     if (prevBtn) {
@@ -130,18 +130,30 @@ export async function loadMarketIndices() {
         if (!res.ok) return;
         const json = await res.json();
         if (json.data) {
-            const sig = JSON.stringify(json.data.map(x => [x.name, x.price, x.change_pct]));
+            const sig = JSON.stringify(json.data.map(x => [x.code, x.name, x.tag, x.price, x.change_pct, x.stale]));
             if (sig === lastIndicesSig) return;
             lastIndicesSig = sig;
             const container = document.getElementById("marketTicker");
             if (!container) return;
             container.innerHTML = json.data.map(idx => {
-                const isUp = idx.change_pct >= 0;
+                const chg = Number(idx.change_pct ?? 0);
+                const price = Number(idx.price ?? 0);
+                const isUp = chg >= 0;
+                const tag = idx.tag || (idx.code === "932000" ? "小微盘" : "");
+                const titleParts = [`${idx.name || ""} (${idx.code || ""})`];
+                if (tag) titleParts.push(`${tag}指数`);
+                if (idx.stale) titleParts.push("缓存参考");
+                if (idx.is_demo) titleParts.push("演示数据");
                 return `
-                    <div class="ticker-item">
-                        <span class="ticker-name">${escapeHtml(idx.name)}</span>
-                        <span class="ticker-price" style="color: ${isUp ? "#e11d48" : "#059669"}">${Number(idx.price).toFixed(2)}</span>
-                        <span class="ticker-chg ${isUp ? "up" : "down"}">${isUp ? "+" : ""}${Number(idx.change_pct).toFixed(2)}%</span>
+                    <div class="ticker-item ${isUp ? "is-up" : "is-down"}" title="${escapeHtml(titleParts.join(" · "))}">
+                        <span class="ticker-left">
+                            <span class="ticker-name">${escapeHtml(idx.name)}</span>
+                            ${tag ? `<span class="ticker-tag">${escapeHtml(tag)}</span>` : ""}
+                        </span>
+                        <span class="ticker-vals">
+                            <span class="ticker-price" style="color: ${isUp ? "#e11d48" : "#059669"}">${price.toFixed(2)}</span>
+                            <span class="ticker-chg ${isUp ? "up" : "down"}">${isUp ? "+" : ""}${chg.toFixed(2)}%</span>
+                        </span>
                     </div>
                 `;
             }).join("");
@@ -466,13 +478,20 @@ export function mountHeader() {
     const syncStyleBarCollapse = (collapsed) => {
         if (styleBar) styleBar.classList.toggle("is-collapsed", collapsed);
         if (styleToggleBtn) {
-            styleToggleBtn.textContent = collapsed ? "展开外围与红利对比 ▾" : "收起 ▴";
+            styleToggleBtn.classList.toggle("is-active", !collapsed);
+            styleToggleBtn.textContent = collapsed ? "🌍 外围/风格 ▾" : "🌍 外围/风格 ▴";
         }
     };
-    let styleCollapsed = false;
+    let styleCollapsed = null;
     try {
-        styleCollapsed = localStorage.getItem("aqm_style_bar_collapsed") === "1";
+        const saved = localStorage.getItem("aqm_style_bar_collapsed");
+        if (saved === "1") styleCollapsed = true;
+        else if (saved === "0") styleCollapsed = false;
     } catch (_) {}
+    if (styleCollapsed === null) {
+        // 默认策略：桌面宽屏 ≥1280px 紧凑展开，中窄屏与移动端默认收起为胶囊
+        styleCollapsed = (typeof window !== "undefined" && window.innerWidth < 1280);
+    }
     syncStyleBarCollapse(styleCollapsed);
 
     styleToggleBtn?.addEventListener("click", () => {
@@ -481,6 +500,61 @@ export function mountHeader() {
         try {
             localStorage.setItem("aqm_style_bar_collapsed", styleCollapsed ? "1" : "0");
         } catch (_) {}
+    });
+
+    // 桌面「⋯ 更多」下拉菜单（收纳低频盘后扫描 / 退出登录）
+    const hdrMoreWrap = document.getElementById("hdrMoreWrap");
+    const hdrMoreBtn = document.getElementById("hdrMoreBtn");
+    const hdrMoreMenu = document.getElementById("hdrMoreMenu");
+    hdrMoreBtn?.addEventListener("click", (e) => {
+        e.stopPropagation();
+        const willOpen = !hdrMoreMenu?.classList.contains("is-open");
+        hdrMoreMenu?.classList.toggle("is-open", willOpen);
+        hdrMoreBtn.setAttribute?.("aria-expanded", willOpen ? "true" : "false");
+    });
+    document.addEventListener?.("click", (e) => {
+        if (hdrMoreMenu?.classList.contains("is-open") && hdrMoreWrap && !hdrMoreWrap.contains?.(e.target)) {
+            hdrMoreMenu.classList.remove("is-open");
+            hdrMoreBtn?.setAttribute?.("aria-expanded", "false");
+        }
+    });
+
+    // 移动端搜索图标弹出搜索框
+    const mobSearchBtn = document.getElementById("mobileSearchToggleBtn");
+    const searchWrap = document.getElementById("headerSearchWrapper");
+    mobSearchBtn?.addEventListener("click", (e) => {
+        e.stopPropagation();
+        const willOpen = !searchWrap?.classList.contains("is-mobile-open");
+        searchWrap?.classList.toggle("is-mobile-open", willOpen);
+        if (willOpen) {
+            setTimeout(() => document.getElementById("stockSearchInput")?.focus?.(), 40);
+        }
+    });
+    document.addEventListener?.("click", (e) => {
+        if (searchWrap?.classList.contains("is-mobile-open") && !searchWrap.contains?.(e.target) && e.target !== mobSearchBtn) {
+            searchWrap.classList.remove("is-mobile-open");
+        }
+    });
+
+    // 移动端「更多」抽屉内快捷动作
+    document.getElementById("mobileSheetToggleStyle")?.addEventListener("click", () => {
+        styleCollapsed = !styleCollapsed;
+        syncStyleBarCollapse(styleCollapsed);
+        document.getElementById("mobileMoreMask")?.classList.remove("is-open");
+        document.getElementById("mobileMoreSheet")?.classList.remove("is-open");
+    });
+    document.getElementById("mobileSheetOpenWatchlist")?.addEventListener("click", () => {
+        document.getElementById("mobileMoreMask")?.classList.remove("is-open");
+        document.getElementById("mobileMoreSheet")?.classList.remove("is-open");
+        document.getElementById("globalWatchlistBtn")?.click?.();
+    });
+    document.getElementById("mobileSheetScanBtn")?.addEventListener("click", () => {
+        document.getElementById("mobileMoreMask")?.classList.remove("is-open");
+        document.getElementById("mobileMoreSheet")?.classList.remove("is-open");
+        triggerMarketScan();
+    });
+    document.getElementById("mobileSheetLogoutBtn")?.addEventListener("click", () => {
+        document.getElementById("globalLogoutBtn")?.click?.();
     });
 
     styleBar?.addEventListener("click", (e) => {

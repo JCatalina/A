@@ -58,7 +58,7 @@ export function formatCodeBadge(code) {
 export function chartTheme() {
     return {
         textStyle: { color: "#334155", fontFamily: "Plus Jakarta Sans, Noto Sans SC, sans-serif" },
-        grid: { left: 48, right: 24, top: 36, bottom: 36 },
+        grid: { left: 14, right: 20, top: 38, bottom: 28, containLabel: true },
         tooltip: { trigger: "axis" },
     };
 }

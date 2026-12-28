@@ -145,6 +145,16 @@ function bindMacroEvents() {
     bindMacroCapsules(CN_MACRO_PANEL, "#indexCapsuleTabs", selectMacroIndex);
     bindMacroScaleButtons(CN_MACRO_PANEL, "#indexWorkspace .macro-chart-toolbar");
 
+    document.getElementById("macroAdvToggleBtn")?.addEventListener("click", (e) => {
+        const btn = e.currentTarget;
+        const panel = document.getElementById("macroAdvPanel");
+        const willOpen = !panel?.classList?.contains?.("is-open");
+        panel?.classList?.toggle?.("is-open", willOpen);
+        btn?.classList?.toggle?.("is-active", willOpen);
+        btn?.setAttribute?.("aria-expanded", willOpen ? "true" : "false");
+        if (btn) btn.textContent = willOpen ? "⚙️ 指标与图层 ▴" : "⚙️ 指标与图层 ▾";
+    });
+
     document.getElementById("macroSubviewBar")?.addEventListener("click", (e) => {
         const btn = e.target.closest("[data-macro-subview]");
         if (btn) switchMacroSubView(btn.dataset.macroSubview);

@@ -50,7 +50,17 @@ export const intradayTemplate = `
                 </div>
                 <div class="report-cards" id="intradayCompareCards"></div>
                 <div class="intraday-style-bar" id="intradayStyleBar"></div>
-                <div class="report-table-wrap" id="intradayCompareTable"></div>
+                <section class="aqm-disclosure is-subtle" data-disc-key="intraday:compare_table" data-disc-default="closed">
+                    <div class="aqm-disc-head">
+                        <button type="button" class="aqm-disc-toggle" aria-expanded="false">
+                            <span class="aqm-disc-title">📋 全维度今昨指标对比明细表</span>
+                            <span class="aqm-disc-caret">展开 ▾</span>
+                        </button>
+                    </div>
+                    <div class="aqm-disc-body is-flush">
+                        <div class="report-table-wrap aqm-table-scroll" id="intradayCompareTable"></div>
+                    </div>
+                </section>
             </section>
 
             <!-- 4. ECharts 分时量能对比 & 主力资金情绪轨迹 -->
@@ -82,45 +92,59 @@ export const intradayTemplate = `
                 <div class="report-table-wrap" id="intradayThemeTable"></div>
             </section>
 
-            <!-- 5b. 全A全市场主力资金雷达（同花顺90行业全覆盖主口径） -->
-            <section class="intraday-section" id="intradayCoreFlowSection">
-                <div class="intraday-sec-head">
-                    <h2>🏛️ 全A全市场主力资金雷达（同花顺 90 行业全覆盖 · 5,600+ 股主口径）</h2>
-                    <span class="intraday-sec-sub" id="intradayCoreFlowSummary">正在汇总同花顺全A行业主力资金流向与日内30m结构…</span>
+            <!-- 5b. 全A全市场主力资金雷达（同花顺90行业全覆盖主口径，默认折叠按需展开） -->
+            <section class="intraday-section aqm-disclosure" id="intradayCoreFlowSection" data-disc-key="intraday:core_flow" data-disc-default="closed">
+                <div class="aqm-disc-head">
+                    <button type="button" class="aqm-disc-toggle" aria-expanded="false">
+                        <span class="aqm-disc-title">🏛️ 全A全市场主力资金雷达（同花顺 90 行业全覆盖）</span>
+                        <span class="aqm-disc-summary" id="intradayCoreFlowSummary">汇总中…</span>
+                        <span class="aqm-disc-caret">展开 ▾</span>
+                    </button>
                 </div>
-                <div class="intraday-panel-box" id="intradayCoreFlowHero">
-                    <div class="intraday-hero-empty">正在聚合成交额前 240 核心标的资金净流入、中位数与 30m 形态…</div>
-                </div>
-                <div class="intraday-ecology-grid">
-                    <div class="intraday-panel-box" id="intradayCoreInflowTable"></div>
-                    <div class="intraday-panel-box" id="intradayCoreOutflowTable"></div>
-                </div>
-            </section>
-
-            <!-- 5c. 全市场每日龙虎榜「机构专用」席位扫货 / 出逃榜（官方异动辅助） -->
-            <section class="intraday-section" id="intradayOrgLeaderboardSection">
-                <div class="intraday-sec-head">
-                    <h2>🏦 龙虎榜「机构专用」席位扫货 / 出逃榜（官方异动辅助）</h2>
-                    <span class="intraday-sec-sub" id="intradayOrgSummary">正在加载交易所龙虎榜机构席位数据…</span>
-                </div>
-                <div class="intraday-ecology-grid">
-                    <div class="intraday-panel-box" id="intradayOrgBuyTable"></div>
-                    <div class="intraday-panel-box" id="intradayOrgSellTable"></div>
+                <div class="aqm-disc-body">
+                    <div class="intraday-panel-box" id="intradayCoreFlowHero">
+                        <div class="intraday-hero-empty">正在聚合成交额前 240 核心标的资金净流入、中位数与 30m 形态…</div>
+                    </div>
+                    <div class="intraday-ecology-grid" style="margin-top: 12px;">
+                        <div class="intraday-panel-box aqm-table-scroll" id="intradayCoreInflowTable"></div>
+                        <div class="intraday-panel-box aqm-table-scroll" id="intradayCoreOutflowTable"></div>
+                    </div>
                 </div>
             </section>
 
-            <!-- 6. 接力生态明细 (连板梯队今日vs昨日 / 昨涨停大肉大面对比 / 涨跌分布) -->
-            <section class="intraday-section">
-                <div class="intraday-sec-head">
-                    <h2>🧱 连板梯队、隔日溢价与全A涨跌分布（今日 vs 昨日全维度对照）</h2>
-                    <span class="intraday-sec-sub">核查空间龙头高度对比、昨日连板梯队明细、打板盈亏对比与全A涨跌分布对照</span>
+            <!-- 5c. 全市场每日龙虎榜「机构专用」席位扫货 / 出逃榜（默认折叠） -->
+            <section class="intraday-section aqm-disclosure" id="intradayOrgLeaderboardSection" data-disc-key="intraday:org_lb" data-disc-default="closed">
+                <div class="aqm-disc-head">
+                    <button type="button" class="aqm-disc-toggle" aria-expanded="false">
+                        <span class="aqm-disc-title">🏦 龙虎榜「机构专用」席位扫货 / 出逃榜</span>
+                        <span class="aqm-disc-summary" id="intradayOrgSummary">加载中…</span>
+                        <span class="aqm-disc-caret">展开 ▾</span>
+                    </button>
                 </div>
-                <div class="report-chart intraday-eco-chart" id="intradayEcologyChart"></div>
-                <div class="intraday-ecology-grid">
-                    <div class="intraday-panel-box" id="intradayLadderPanel"></div>
-                    <div class="intraday-panel-box" id="intradayPremiumPanel"></div>
+                <div class="aqm-disc-body">
+                    <div class="intraday-ecology-grid">
+                        <div class="intraday-panel-box aqm-table-scroll" id="intradayOrgBuyTable"></div>
+                        <div class="intraday-panel-box aqm-table-scroll" id="intradayOrgSellTable"></div>
+                    </div>
                 </div>
-                <div class="report-chart" id="intradayDistChart"></div>
+            </section>
+
+            <!-- 6. 接力生态明细（默认折叠，按需展开查看连板梯队/溢价/涨跌分布） -->
+            <section class="intraday-section aqm-disclosure" data-disc-key="intraday:ecology" data-disc-default="closed">
+                <div class="aqm-disc-head">
+                    <button type="button" class="aqm-disc-toggle" aria-expanded="false">
+                        <span class="aqm-disc-title">🧱 连板梯队、隔日溢价与全A涨跌分布（今 vs 昨）</span>
+                        <span class="aqm-disc-caret">展开 ▾</span>
+                    </button>
+                </div>
+                <div class="aqm-disc-body">
+                    <div class="report-chart intraday-eco-chart" id="intradayEcologyChart"></div>
+                    <div class="intraday-ecology-grid">
+                        <div class="intraday-panel-box" id="intradayLadderPanel"></div>
+                        <div class="intraday-panel-box" id="intradayPremiumPanel"></div>
+                    </div>
+                    <div class="report-chart" id="intradayDistChart" style="margin-top: 12px;"></div>
+                </div>
             </section>
 
             <footer class="report-footer">

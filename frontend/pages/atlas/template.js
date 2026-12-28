@@ -47,21 +47,23 @@ export const atlasTemplate = `
                 <div class="atlas-search-result" id="atlasSearchResult" style="display: none;"></div>
             </section>
 
-            <section class="atlas-graph-card">
-                <div class="atlas-section-head">
-                    <div>
-                        <h2>🧭 三层资金共振拓扑图谱（大盘转折 → 主攻板块 → 中大盘核心中军）</h2>
-                        <span class="atlas-sec-tip">点击板块节点可筛选下方该方向个股；点击个股节点可直接跳转「个股量化看板」深度验图</span>
-                    </div>
-                    <div class="atlas-graph-legend">
+            <section class="atlas-graph-card aqm-disclosure" data-disc-key="atlas:topology" data-disc-default="closed">
+                <div class="aqm-disc-head">
+                    <button type="button" class="aqm-disc-toggle" aria-expanded="false">
+                        <span class="aqm-disc-title">🧭 三层资金共振拓扑图谱（大盘转折 → 主攻板块 → 核心中军）</span>
+                        <span class="aqm-disc-caret">展开 ▾</span>
+                    </button>
+                </div>
+                <div class="aqm-disc-body">
+                    <div class="atlas-graph-legend" style="margin-bottom: 10px;">
                         <span class="agl-item"><i class="dot pat22"></i>2-2 双阳接力</span>
                         <span class="agl-item"><i class="dot pat11"></i>1-1 破冰首阳</span>
                         <span class="agl-item"><i class="dot patrev"></i>强反包 / 平台突破</span>
                         <span class="agl-item"><i class="dot patacc"></i>聪明资金潜伏</span>
                         <span class="agl-item"><i class="dot sec"></i>主攻板块</span>
                     </div>
+                    <div class="atlas-graph-box" id="atlasTopologyChart"></div>
                 </div>
-                <div class="atlas-graph-box" id="atlasTopologyChart"></div>
             </section>
 
             <section class="atlas-watchlist-card" id="atlasWatchlistCard">
@@ -79,7 +81,7 @@ export const atlasTemplate = `
                     <button type="button" class="atlas-chip" data-watch-zone="strong_run">🚀 强势延续</button>
                     <button type="button" class="atlas-chip" data-watch-zone="near_defense">⚠️ 逼近防守线</button>
                 </div>
-                <div class="awl-body" id="atlasWatchlistBody">
+                <div class="awl-body aqm-table-scroll" id="atlasWatchlistBody">
                     <div class="atlas-empty-mini">正在扫描近 3 日起爆且未破结构防守的观察标的...</div>
                 </div>
             </section>

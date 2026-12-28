@@ -209,13 +209,22 @@ function syncPeriodUi(period) {
     });
     const layersGroup = document.getElementById("stockKlineLayersGroup");
     const subGroup = document.getElementById("stockSubchartGroup");
+    const subAdvGroup = document.getElementById("stockSubchartAdvGroup");
+    const advBtn = document.getElementById("stockAdvToggleBtn");
+    const advPanel = document.getElementById("stockAdvPanel");
     const chipsDom = document.getElementById("chipsChart");
+    const chartsContainer = document.getElementById("stockChartsContainer");
     const envBar = document.getElementById("intradayTEnvBar");
     const sigCard = document.getElementById("intradayTSignalsCard");
     const waveBanner = document.getElementById("stockWaveBanner");
     if (layersGroup) layersGroup.style.display = isT ? "none" : "flex";
     if (subGroup) subGroup.style.display = isT ? "none" : "flex";
-    if (chipsDom) chipsDom.style.display = (isT || !layers.chips) ? "none" : "block";
+    if (subAdvGroup) subAdvGroup.style.display = isT ? "none" : "flex";
+    if (advBtn) advBtn.style.display = isT ? "none" : "inline-flex";
+    if (isT && advPanel) advPanel.classList?.remove?.("is-open");
+    const hideChips = isT || !layers.chips;
+    if (chipsDom) chipsDom.style.display = hideChips ? "none" : "block";
+    chartsContainer?.classList?.toggle?.("no-chips", hideChips);
     if (envBar) envBar.style.display = isT ? "block" : "none";
     if (sigCard) sigCard.style.display = isT ? "block" : "none";
     if (waveBanner) {
@@ -816,6 +825,12 @@ export function renderLevelsMatrix(levels) {
 
     const supports = levels.supports || [];
     const resistances = levels.resistances || [];
+    const sumEl = document.getElementById("stockLevelsSummary");
+    if (sumEl) {
+        const s1Txt = supports[0] && Number.isFinite(Number(supports[0].center_price)) ? `S1 ${Number(supports[0].center_price).toFixed(2)}` : "S1 --";
+        const r1Txt = resistances[0] && Number.isFinite(Number(resistances[0].center_price)) ? `R1 ${Number(resistances[0].center_price).toFixed(2)}` : "R1 --";
+        sumEl.textContent = `${s1Txt} / ${r1Txt} · 共 ${supports.length + resistances.length} 级`;
+    }
 
     grid.innerHTML = `
         <div class="level-column-card">
@@ -1015,11 +1030,22 @@ function bindStockEvents() {
 
     document.querySelectorAll(".subchart-toggle-group .sub-btn").forEach(btn => {
         btn.addEventListener("click", (e) => {
+            const target = e.currentTarget || e.target;
             document.querySelectorAll(".subchart-toggle-group .sub-btn").forEach(b => b.classList.remove("active"));
-            e.target.classList.add("active");
-            store.currentSubchart = e.target.dataset.sub;
+            target.classList.add("active");
+            store.currentSubchart = target.dataset.sub;
             if (store.currentStockData) renderKlineAndSubchart(store.currentStockData);
         });
+    });
+
+    document.getElementById("stockAdvToggleBtn")?.addEventListener("click", (e) => {
+        const btn = e.currentTarget;
+        const panel = document.getElementById("stockAdvPanel");
+        const willOpen = !panel?.classList?.contains?.("is-open");
+        panel?.classList?.toggle?.("is-open", willOpen);
+        btn?.classList?.toggle?.("is-active", willOpen);
+        btn?.setAttribute?.("aria-expanded", willOpen ? "true" : "false");
+        if (btn) btn.textContent = willOpen ? "⚙️ 指标与图层 ▴" : "⚙️ 指标与图层 ▾";
     });
 
     document.getElementById("layerSupport")?.addEventListener("change", (e) => {
@@ -1083,10 +1109,12 @@ function bindStockEvents() {
     document.getElementById("layerChips")?.addEventListener("change", (e) => {
         layers.chips = e.target.checked;
         const chipsDom = document.getElementById("chipsChart");
+        const container = document.getElementById("stockChartsContainer");
         if (chipsDom) {
             chipsDom.style.display = layers.chips ? "block" : "none";
-            resizeCharts(["klineChart"]);
         }
+        container?.classList?.toggle?.("no-chips", !layers.chips);
+        resizeCharts(["klineChart", "chipsChart"]);
     });
 
     document.querySelectorAll(".screener-tabs .sc-tab").forEach(tab => {

@@ -148,7 +148,7 @@ export const volumeSurgeTemplate = `
                     </div>
                 </div>
 
-                <div class="vs-table-wrap" id="vsResultBody">
+                <div class="vs-table-wrap aqm-table-scroll" id="vsResultBody">
                     <div class="vs-loading">正在计算全市场异常放量倍数与量价阶段...</div>
                 </div>
             </section>

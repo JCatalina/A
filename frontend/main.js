@@ -12,6 +12,7 @@ import {
 } from "./core/store.js";
 import { normalizeStockCode } from "./core/stock_meta.js";
 import { resizeAllCharts } from "./core/charts.js";
+import { initDisclosures } from "./core/collapsible.js";
 import { notifyTabActivated, startPoller, setWorkspacePollingPaused } from "./core/poller.js";
 import { connectRealtime, reportActiveTab } from "./core/realtime.js";
 import { initStockQuickDrawer, closeStockQuickDrawer } from "./core/stock_drawer.js";
@@ -296,7 +297,10 @@ export function switchWorkspace(tabKey, opts = {}) {
 
     if (!mountedWorkspaces.has(targetKey)) {
         const node = entry.mod.mount(rootEl);
-        if (node) mountedWorkspaces.set(targetKey, node);
+        if (node) {
+            mountedWorkspaces.set(targetKey, node);
+            initDisclosures(node);
+        }
     }
 
     for (const [key, reg] of Object.entries(WORKSPACE_REGISTRY)) {
@@ -306,6 +310,15 @@ export function switchWorkspace(tabKey, opts = {}) {
             wsEl.style.display = key === targetKey ? reg.display : "none";
         }
     }
+    // 同步移动端底部导航与「更多」抽屉激活态
+    const primaryMobTabs = new Set(["index", "intraday", "atlas", "stock"]);
+    document.querySelectorAll("#mobileBottomNav [data-mob-tab]").forEach((btn) => {
+        btn.classList?.toggle?.("active", btn.dataset?.mobTab === targetKey);
+    });
+    document.getElementById("mobileMoreNavBtn")?.classList?.toggle?.("active", !primaryMobTabs.has(targetKey));
+    document.querySelectorAll("#mobileMoreSheet [data-mob-tab]").forEach((btn) => {
+        btn.classList?.toggle?.("active", btn.dataset?.mobTab === targetKey);
+    });
 
     store.activeTab = targetKey;
     notifyTabActivated(targetKey);
@@ -366,6 +379,29 @@ export function bootstrapApp() {
             switchWorkspace(key, { historyMode: "push" });
         });
     }
+
+    // 绑定移动端底部导航与「更多」抽屉
+    const mobMask = document.getElementById("mobileMoreMask");
+    const mobSheet = document.getElementById("mobileMoreSheet");
+    const closeMobSheet = () => {
+        mobMask?.classList?.remove?.("is-open");
+        mobSheet?.classList?.remove?.("is-open");
+    };
+    document.getElementById("mobileMoreNavBtn")?.addEventListener("click", () => {
+        const willOpen = !mobSheet?.classList?.contains?.("is-open");
+        mobMask?.classList?.toggle?.("is-open", willOpen);
+        mobSheet?.classList?.toggle?.("is-open", willOpen);
+    });
+    mobMask?.addEventListener("click", closeMobSheet);
+    document.getElementById("mobileMoreCloseBtn")?.addEventListener("click", closeMobSheet);
+    document.querySelectorAll("[data-mob-tab]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+            const tabKey = btn.dataset?.mobTab;
+            closeMobSheet();
+            closeStockQuickDrawer();
+            if (tabKey) switchWorkspace(tabKey, { historyMode: "push" });
+        });
+    });
 
     on("nav:go", ({ tabKey, opts }) => {
         closeStockQuickDrawer();

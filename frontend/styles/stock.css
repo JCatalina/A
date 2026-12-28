@@ -477,6 +477,7 @@
     border-radius: var(--radius-md);
     padding: 10px 12px;
     margin-bottom: 12px;
+    container-type: inline-size;
 }
 
 .ht-title {
@@ -484,6 +485,7 @@
     color: var(--color-text-dim);
     margin-bottom: 6px;
     font-weight: 600;
+    line-height: 1.4;
 }
 
 .ht-note {
@@ -491,24 +493,38 @@
     color: var(--color-text-dim);
     margin-top: 6px;
     line-height: 1.5;
-    word-break: break-all;
+    word-break: break-word;
 }
 
 .ht-grid {
     display: grid;
-    grid-template-columns: 1fr 1fr 1fr;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 8px;
     text-align: center;
 }
 
 .ht-col {
     display: flex;
     flex-direction: column;
+    gap: 2px;
+    min-width: 0;
 }
 
 .ht-lbl {
     font-size: 10px;
     color: var(--color-text-dim);
     font-weight: 600;
+    line-height: 1.3;
+    text-wrap: balance;
+}
+
+@container (max-width: 310px) {
+    .ht-grid {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+    .ht-grid .ht-col:last-child {
+        grid-column: 1 / -1;
+    }
 }
 
 .ht-val {

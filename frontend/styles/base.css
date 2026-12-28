@@ -4,7 +4,7 @@
 .app-header {
     display: flex;
     flex-direction: column;
-    padding: 10px 24px 8px;
+    padding: 6px 18px 6px;
     background: rgba(255, 255, 255, 0.96);
     backdrop-filter: blur(16px);
     border-bottom: 1px solid var(--border-color);
@@ -12,34 +12,35 @@
     position: sticky;
     top: 0;
     z-index: 100;
-    gap: 8px;
+    gap: 5px;
 }
 
 .header-top-row {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 16px;
+    gap: 8px;
     width: 100%;
     flex-wrap: wrap;
+    min-width: 0;
 }
 
 .header-left {
     display: flex;
     align-items: center;
-    gap: 14px;
+    gap: 10px;
     flex-shrink: 0;
 }
 
 .logo-box {
     display: flex;
     align-items: center;
-    gap: 10px;
+    gap: 7px;
     position: relative;
 }
 
 .logo-icon {
-    font-size: 24px;
+    font-size: 20px;
     background: linear-gradient(135deg, var(--neon-cyan), var(--neon-green));
     -webkit-background-clip: text;
     -webkit-text-fill-color: transparent;
@@ -49,22 +50,41 @@
 .logo-text {
     display: flex;
     flex-direction: column;
+    line-height: 1.15;
 }
 
 .brand-title {
-    font-size: 17px;
+    font-size: 15px;
     font-weight: 800;
-    letter-spacing: 0.8px;
+    letter-spacing: 0.6px;
     background: linear-gradient(90deg, #0f172a, #0369a1);
     -webkit-background-clip: text;
     -webkit-text-fill-color: transparent;
+    white-space: nowrap;
 }
 
 .brand-subtitle {
-    font-size: 11px;
+    font-size: 10px;
     color: var(--color-text-dim);
-    letter-spacing: 0.3px;
+    letter-spacing: 0.2px;
     font-weight: 500;
+    white-space: nowrap;
+}
+
+/* 第二排：紧凑单行导航 + 外围/风格胶囊触发 */
+.header-nav-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    width: 100%;
+    min-width: 0;
+}
+
+.nav-scroll-wrap {
+    flex: 1;
+    min-width: 0;
+    position: relative;
 }
 
 /* 导航视图切换 Tab */
@@ -74,38 +94,51 @@
     background: #f1f5f9;
     border: 1px solid var(--border-color);
     border-radius: var(--radius-md);
-    padding: 3px;
-    gap: 4px;
+    padding: 2px;
+    gap: 2px;
     width: 100%;
     overflow-x: auto;
+    scrollbar-width: none;
+    -webkit-overflow-scrolling: touch;
+}
+
+.nav-view-switch::-webkit-scrollbar {
+    display: none;
 }
 
 .nav-tab {
     background: transparent;
-    border: none;
-    color: var(--color-text-muted);
-    padding: 6px 14px;
-    font-size: 13px;
+    border: 1px solid transparent;
+    color: #475569;
+    padding: 5px 10px;
+    font-size: 12.5px;
     font-weight: 700;
     border-radius: var(--radius-sm);
     cursor: pointer;
-    transition: all 0.2s ease;
-    display: flex;
+    transition: background-color 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+    display: inline-flex;
     align-items: center;
-    gap: 6px;
+    gap: 4px;
     white-space: nowrap;
     flex-shrink: 0;
+    font-family: inherit;
+    outline: none;
 }
 
 .nav-tab:hover {
-    color: var(--color-text-main);
+    color: #0f172a;
+    background: rgba(255, 255, 255, 0.65);
 }
 
 .nav-tab.active {
     background: #ffffff;
-    border: 1px solid var(--border-color);
+    border-color: #cbd5e1;
     color: var(--neon-cyan);
-    box-shadow: 0 2px 6px rgba(15, 23, 42, 0.06);
+    box-shadow: 0 1px 4px rgba(15, 23, 42, 0.07);
+}
+
+.nav-tab:focus-visible {
+    box-shadow: 0 0 0 2px rgba(2, 132, 199, 0.35);
 }
 
 /* 外围情绪联动 + 成长vs防守红利极细对比条 */
@@ -123,13 +156,6 @@
 }
 
 .global-style-bar.is-collapsed {
-    justify-content: flex-end;
-    padding: 2px 10px;
-    min-height: 24px;
-    background: #f1f5f9;
-}
-
-.global-style-bar.is-collapsed .gsb-content {
     display: none;
 }
 
@@ -286,56 +312,110 @@
     border-color: #94a3b8;
 }
 
-/* 大盘指数滚动展示条 */
+/* 大盘核心指数条（独立全宽自适应一行：上证/深成/创业板/科创50/中证2000） */
 .market-ticker {
-    display: flex;
-    align-items: center;
-    gap: 12px;
-    flex: 1;
-    overflow-x: auto;
-    padding: 4px 8px;
+    display: grid;
+    order: 3;
+    flex: 1 0 100%;
+    width: 100%;
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+    gap: 8px;
+    min-width: 0;
+    padding: 3px 0 1px;
+    overflow: visible;
 }
 
 .ticker-loading {
-    font-size: 12px;
+    grid-column: 1 / -1;
+    font-size: 12.5px;
     color: var(--color-text-dim);
+    padding: 8px 12px;
+    white-space: nowrap;
 }
 
 .ticker-item {
     display: flex;
     align-items: center;
+    justify-content: space-between;
     gap: 8px;
-    padding: 6px 12px;
-    background: #ffffff;
-    border: 1px solid var(--border-color);
-    border-radius: var(--radius-sm);
-    font-size: 13px;
+    min-height: 44px;
+    padding: 8px 14px;
+    background: #f8fafc;
+    border: 1px solid #e2e8f0;
+    border-left: 3px solid #cbd5e1;
+    border-radius: 10px;
+    font-size: 13.5px;
     white-space: nowrap;
-    box-shadow: 0 1px 4px rgba(15, 23, 42, 0.03);
-    transition: all 0.2s ease;
+    min-width: 0;
+    transition: background-color 0.18s ease, border-color 0.18s ease, box-shadow 0.18s ease, transform 0.15s ease;
+}
+
+.ticker-item.is-up {
+    background: linear-gradient(135deg, #fff5f6 0%, #ffffff 74%);
+    border-color: rgba(225, 29, 72, 0.2);
+    border-left-color: #e11d48;
+}
+
+.ticker-item.is-down {
+    background: linear-gradient(135deg, #f2fbf7 0%, #ffffff 74%);
+    border-color: rgba(5, 150, 105, 0.2);
+    border-left-color: #059669;
 }
 
 .ticker-item:hover {
-    border-color: #cbd5e1;
-    box-shadow: 0 2px 8px rgba(15, 23, 42, 0.06);
+    border-color: #94a3b8;
+    box-shadow: 0 3px 10px rgba(15, 23, 42, 0.08);
+    transform: translateY(-1px);
+}
+
+.ticker-left {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
 }
 
 .ticker-name {
-    color: var(--color-text-muted);
-    font-weight: 600;
+    color: #1e293b;
+    font-weight: 800;
+    font-size: 13.5px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.ticker-tag {
+    font-size: 10px;
+    font-weight: 700;
+    line-height: 1.2;
+    padding: 1px 5px;
+    border-radius: 4px;
+    background: rgba(2, 132, 199, 0.11);
+    color: #0369a1;
+    flex-shrink: 0;
+}
+
+.ticker-vals {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    flex-shrink: 0;
 }
 
 .ticker-price {
     font-family: var(--font-mono);
-    font-weight: 700;
+    font-size: 15.5px;
+    font-weight: 800;
+    letter-spacing: -0.2px;
 }
 
 .ticker-chg {
     font-family: var(--font-mono);
-    font-size: 12px;
+    font-size: 12.5px;
     font-weight: 700;
-    padding: 2px 6px;
-    border-radius: 4px;
+    padding: 3px 8px;
+    border-radius: 6px;
+    min-width: 62px;
+    text-align: center;
 }
 
 .ticker-chg.up {
@@ -352,7 +432,8 @@
 .header-right {
     display: flex;
     align-items: center;
-    gap: 12px;
+    gap: 6px;
+    flex-shrink: 0;
 }
 
 /* 全局交易日切换器 */
@@ -629,10 +710,10 @@
     background: #ffffff;
     border: 1px solid var(--border-color);
     border-radius: var(--radius-md) 0 0 var(--radius-md);
-    padding: 8px 12px;
+    padding: 6px 10px;
     color: #0f172a;
-    font-size: 13px;
-    width: 175px;
+    font-size: 12.5px;
+    width: 150px;
     transition: all 0.2s ease;
 }
 
@@ -644,7 +725,7 @@
     outline: none;
     border-color: var(--neon-cyan);
     box-shadow: 0 0 0 3px rgba(2, 132, 199, 0.15);
-    width: 210px;
+    width: 185px;
 }
 
 .search-btn {
@@ -653,7 +734,7 @@
     border-left: none;
     border-radius: 0 var(--radius-md) var(--radius-md) 0;
     color: #334155;
-    padding: 8px 11px;
+    padding: 6px 9px;
     font-size: 12px;
     font-weight: 700;
     cursor: pointer;

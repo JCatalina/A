@@ -193,8 +193,8 @@ async function main() {
     assert.ok(allCss.includes("@media (max-width: 768px)"));
 
     const shellHtml = fs.readFileSync(path.join(__dirname, "index.html"), "utf8");
-    assert.ok(shellHtml.includes('/static/styles/main.css?v=4.10.1'));
-    assert.ok(shellHtml.includes('type="module" src="/static/main.js?v=4.10.1"'));
+    assert.ok(shellHtml.includes('/static/styles/main.css?v=4.11.3'));
+    assert.ok(shellHtml.includes('type="module" src="/static/main.js?v=4.11.3"'));
     assert.ok(shellHtml.includes('id="tabAtlasView"'));
     assert.ok(shellHtml.includes('id="tabVolumeSurgeView"'));
     assert.ok(shellHtml.includes('id="globalDateBar"'));
@@ -1477,7 +1477,53 @@ async function main() {
     tChartMod.renderIntradayTChart({ setOption: (opt) => { lastOption = opt; }, clear: () => { throw new Error("不应只调用 clear() 留白屏"); } }, { available: false, message: "暂未获取到分时数据" });
     assert.ok(lastOption?.graphic?.length >= 1, "分时无数据时应渲染 graphic 空态文案");
 
-    console.log("PASS: ESM architecture, hash router, active-tab poller, modular CSS, score/ICE/factor/screener/news/intraday/journal/guide/resonance/rebound-picks/volume-pulse/atlas/realtime-perf/stock-nav display regressions");
+    // -----------------------------------------------------------------------
+    // 16. 响应式壳层、渐进式折叠、图表左防裁切与支撑压力标签防重叠回归
+    // -----------------------------------------------------------------------
+    const discMod = await import("./core/collapsible.js");
+    const stockCacheMod = await import("./core/stock_analysis_cache.js");
+
+    // 16.1 移动端底部 5 格导航 + 更多抽屉 DOM 契约 + 禁止在任意断点隐藏五大A股指数条
+    assert.ok(shellHtml.includes('id="mobileBottomNav"'), "缺少移动端底部固定导航");
+    assert.ok(shellHtml.includes('id="mobileMoreSheet"'), "缺少移动端更多抽屉");
+    assert.ok(shellHtml.includes('id="hdrMoreBtn"'), "缺少桌面端更多菜单按钮");
+    const respCss = fs.readFileSync(path.join(__dirname, "styles", "responsive.css"), "utf8");
+    const baseCss = fs.readFileSync(path.join(__dirname, "styles", "base.css"), "utf8");
+    const macroCss = fs.readFileSync(path.join(__dirname, "styles", "macro.css"), "utf8");
+    assert.doesNotMatch(respCss, /\.market-ticker\s*\{\s*display\s*:\s*none/i, "严禁在任何视口隐藏五大 A 股核心指数条 .market-ticker");
+    assert.doesNotMatch(respCss, /\.gsb-chip-price\s*\{\s*display\s*:\s*none/i, "严禁在窄屏隐藏外围/风格现价点位 .gsb-chip-price");
+    assert.doesNotMatch(respCss, /\.chips-viewport\s*\{\s*display\s*:\s*none/i, "严禁在移动端强制隐藏默认勾选的筹码图 .chips-viewport");
+    assert.doesNotMatch(macroCss, /(^|[\r\n])\s*\.macro-indicator-bar\s*\{\s*display\s*:\s*none/i, "严禁直接隐藏公共 .macro-indicator-bar（会误杀美股页副图/图层栏）");
+    assert.match(baseCss, /\.market-ticker\s*\{[\s\S]*grid-template-columns:\s*repeat\(5,\s*minmax\(0,\s*1fr\)\)/, "桌面端 .market-ticker 应采用 5 列等宽自适应栅格");
+    assert.match(respCss, /\.ticker-item:last-child:nth-child\(odd\)\s*\{[\s\S]*grid-column:\s*1\s*\/\s*-1/, "移动端 5 个指数时第 5 张应横跨整行避免半行留白");
+
+    // 16.2 chartTheme() 启用 containLabel 防 Y 轴刻度左裁切
+    assert.equal(formatMod.chartTheme().grid?.containLabel, true, "chartTheme 必须开启 containLabel 防止长数字 Y 轴裁切");
+
+    // 16.3 collapsible.js 默认态、切换展开与无 localStorage 降级
+    const mockDisc = createMockNode("discTest");
+    mockDisc.dataset = { discKey: "test:panel", discDefault: "closed" };
+    discMod.applyDisclosureState(mockDisc, false, { persist: false, resize: false, notify: false });
+    assert.equal(discMod.isDisclosureOpen(mockDisc), false);
+    discMod.applyDisclosureState(mockDisc, true, { persist: false, resize: false, notify: false });
+    assert.equal(discMod.isDisclosureOpen(mockDisc), true);
+
+    // 16.4 个股 K 线默认精简支撑压力短标签（仅标近端 2 级，保留全部 5 级线防重叠）
+    const denseLevels = {
+        supports: [1, 2, 3, 4, 5].map((i) => ({ label: `S${i}`, center_price: 70 - i, stars: 3, price_range: [69 - i, 71 - i] })),
+        resistances: [1, 2, 3, 4, 5].map((i) => ({ label: `R${i}`, center_price: 80 + i, stars: 3, price_range: [79 + i, 81 + i] })),
+    };
+    const mk = stockCacheMod.buildStockKlineMarkings(
+        { kline_chart_data: [], clustered_levels: denseLevels },
+        "daily",
+        { support: true, resistance: true, maxLabelCount: 2 }
+    );
+    assert.equal(mk.markLines.length, 10, "全部 10 条支撑压力参考线仍应保留绘制");
+    const visibleLabels = mk.markLines.filter((l) => l.label?.show === true);
+    assert.equal(visibleLabels.length, 4, "默认桌面仅应显示 S1/S2 与 R1/R2 共 4 个短标签");
+    assert.equal(visibleLabels[0].label.formatter, "S1 69.00");
+
+    console.log("PASS: ESM architecture, hash router, active-tab poller, modular CSS, score/ICE/factor/screener/news/intraday/journal/guide/resonance/rebound-picks/volume-pulse/atlas/realtime-perf/stock-nav/responsive-ux display regressions");
     process.exit(0);
 }
 

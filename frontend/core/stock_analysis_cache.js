@@ -157,28 +157,37 @@ export function buildStockKlineMarkings(data, period = "daily", layers = { suppo
     }
 
     const levels = data?.clustered_levels || {};
+    const maxLabels = Number.isFinite(Number(layers.maxLabelCount))
+        ? Math.max(0, Number(layers.maxLabelCount))
+        : (typeof window !== "undefined" && window.innerWidth < 768 ? 1 : 2);
+    const showAllLabels = Boolean(layers.showAllLabels);
+
     if (layers.support && levels.supports) {
-        levels.supports.forEach((s) => {
+        levels.supports.forEach((s, idx) => {
             const cp = Number(s?.center_price);
             if (!Number.isFinite(cp)) return;
             const stars = Math.max(0, Number(s?.stars) || 0);
+            const showLbl = showAllLabels || idx < maxLabels;
             markLines.push({
                 yAxis: cp,
-                lineStyle: { color: "#059669", type: "dashed", width: stars >= 4 ? 2 : 1 },
-                label: {
+                lineStyle: { color: "#059669", type: "dashed", width: idx === 0 ? 1.8 : (stars >= 4 ? 1.4 : 1), opacity: showLbl ? 0.95 : 0.45 },
+                label: showLbl ? {
                     show: true,
-                    formatter: `${s.label || "S"} 强支撑 ${cp.toFixed(2)} (⭐${stars})`,
+                    formatter: `${s.label || `S${idx + 1}`} ${cp.toFixed(2)}`,
                     position: "insideEndBottom",
-                    color: "#059669",
-                    fontSize: 11,
-                    backgroundColor: "rgba(5, 150, 105, 0.12)",
-                    padding: [2, 6],
+                    color: "#047857",
+                    fontSize: 10.5,
+                    fontWeight: 700,
+                    backgroundColor: "rgba(255, 255, 255, 0.88)",
+                    borderColor: "rgba(5, 150, 105, 0.35)",
+                    borderWidth: 1,
+                    padding: [1, 5],
                     borderRadius: 3,
-                },
+                } : { show: false },
             });
-            if (Array.isArray(s.price_range) && s.price_range.length === 2) {
+            if (Array.isArray(s.price_range) && s.price_range.length === 2 && idx < 2) {
                 markAreas.push([
-                    { yAxis: s.price_range[0], itemStyle: { color: "rgba(5, 150, 105, 0.08)" } },
+                    { yAxis: s.price_range[0], itemStyle: { color: "rgba(5, 150, 105, 0.06)" } },
                     { yAxis: s.price_range[1] },
                 ]);
             }
@@ -186,27 +195,31 @@ export function buildStockKlineMarkings(data, period = "daily", layers = { suppo
     }
 
     if (layers.resistance && levels.resistances) {
-        levels.resistances.forEach((r) => {
+        levels.resistances.forEach((r, idx) => {
             const cp = Number(r?.center_price);
             if (!Number.isFinite(cp)) return;
             const stars = Math.max(0, Number(r?.stars) || 0);
+            const showLbl = showAllLabels || idx < maxLabels;
             markLines.push({
                 yAxis: cp,
-                lineStyle: { color: "#dc2626", type: "dashed", width: stars >= 4 ? 2 : 1 },
-                label: {
+                lineStyle: { color: "#dc2626", type: "dashed", width: idx === 0 ? 1.8 : (stars >= 4 ? 1.4 : 1), opacity: showLbl ? 0.95 : 0.45 },
+                label: showLbl ? {
                     show: true,
-                    formatter: `${r.label || "R"} 强压力 ${cp.toFixed(2)} (⭐${stars})`,
+                    formatter: `${r.label || `R${idx + 1}`} ${cp.toFixed(2)}`,
                     position: "insideEndTop",
-                    color: "#dc2626",
-                    fontSize: 11,
-                    backgroundColor: "rgba(220, 38, 38, 0.12)",
-                    padding: [2, 6],
+                    color: "#b91c1c",
+                    fontSize: 10.5,
+                    fontWeight: 700,
+                    backgroundColor: "rgba(255, 255, 255, 0.88)",
+                    borderColor: "rgba(220, 38, 38, 0.35)",
+                    borderWidth: 1,
+                    padding: [1, 5],
                     borderRadius: 3,
-                },
+                } : { show: false },
             });
-            if (Array.isArray(r.price_range) && r.price_range.length === 2) {
+            if (Array.isArray(r.price_range) && r.price_range.length === 2 && idx < 2) {
                 markAreas.push([
-                    { yAxis: r.price_range[0], itemStyle: { color: "rgba(220, 38, 38, 0.08)" } },
+                    { yAxis: r.price_range[0], itemStyle: { color: "rgba(220, 38, 38, 0.06)" } },
                     { yAxis: r.price_range[1] },
                 ]);
             }

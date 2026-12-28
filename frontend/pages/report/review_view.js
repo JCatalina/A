@@ -120,7 +120,8 @@ export function renderReviewReport(d) {
 
     const hl = document.getElementById("reviewHeadline");
     if (hl) {
-        hl.innerHTML = (d.headline || []).map(line => `<li>${escapeHtml(line)}</li>`).join("")
+        const lines = d.headline || [];
+        hl.innerHTML = lines.map(line => `<li>${escapeHtml(line)}</li>`).join("")
             || `<li class="report-empty">暂无摘要</li>`;
     }
 

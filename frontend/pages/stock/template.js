@@ -34,46 +34,48 @@ export const stockTemplate = `
                             <span class="m-label">90%筹码集中度</span>
                             <span class="m-val" id="metricConc90">--%</span>
                         </div>
-                        <div class="metric-item">
+                        <div class="metric-item is-wide-mobile">
                             <span class="m-label">周K大趋势</span>
                             <span class="m-val highlight" id="metricWeeklyTrend">--</span>
                         </div>
                     </div>
                 </div>
 
-                <!-- 图表控制与副图切换栏 -->
+                <!-- 图表控制与副图切换栏（默认精简主行，进阶副图与叠加层按需展开） -->
                 <div class="chart-toolbar">
                     <div class="period-toggle-group">
-                        <button class="tab-btn active" data-period="daily">日K线 (短线波段)</button>
-                        <button class="tab-btn" data-period="weekly">周K线 (中线大势)</button>
+                        <button class="tab-btn active" data-period="daily">日K</button>
+                        <button class="tab-btn" data-period="weekly">周K</button>
                         <button class="tab-btn" data-period="intraday_t">⚡ 分时做T</button>
-                    </div>
-                    <div class="indicator-layers-group" id="stockKlineLayersGroup">
-                        <label class="layer-checkbox"><input type="checkbox" id="layerSupport" checked> <span>🟢
-                                强支撑带(S1-S3)</span></label>
-                        <label class="layer-checkbox"><input type="checkbox" id="layerResistance" checked> <span>🔴
-                                强压力带(R1-R3)</span></label>
-                        <label class="layer-checkbox"><input type="checkbox" id="layerBoll" checked>
-                            <span>布林通道</span></label>
-                        <label class="layer-checkbox"><input type="checkbox" id="layerBbi" checked>
-                            <span>BBI多空线</span></label>
-                        <label class="layer-checkbox" id="layerAtlasWrap" style="display: none;"><input type="checkbox" id="layerAtlas" checked>
-                            <span>🧭 图谱低吸/防守带</span></label>
-                        <label class="layer-checkbox wave-layer-toggle"><input type="checkbox" id="layerWave">
-                            <span>🌊 波浪ABC结构</span></label>
-                        <label class="layer-checkbox"><input type="checkbox" id="layerChips" checked>
-                            <span>右侧筹码直方图</span></label>
                     </div>
                     <div class="subchart-toggle-group" id="stockSubchartGroup">
                         <span class="sub-label">副图:</span>
-                        <button class="sub-btn active" data-sub="MACD">MACD背离</button>
-                        <button class="sub-btn" data-sub="KDJ">KDJ动量</button>
-                        <button class="sub-btn" data-sub="SKDJ">SKDJ慢速</button>
-                        <button class="sub-btn" data-sub="DMI">DMI趋势</button>
-                        <button class="sub-btn" data-sub="MFI">MFI资金</button>
-                        <button class="sub-btn" data-sub="OBV">OBV能量</button>
-                        <button class="sub-btn" data-sub="FLOW">🏦 机构资金</button>
+                        <button class="sub-btn active" data-sub="MACD">MACD</button>
+                        <button class="sub-btn" data-sub="KDJ">KDJ</button>
                         <button class="sub-btn" data-sub="VOL">成交量</button>
+                    </div>
+                    <button type="button" class="aqm-adv-toggle-btn" id="stockAdvToggleBtn" aria-expanded="false">⚙️ 指标与图层 ▾</button>
+
+                    <!-- 可折叠进阶副图与主图叠加层面板 -->
+                    <div class="aqm-adv-panel" id="stockAdvPanel">
+                        <div class="aqm-adv-row subchart-toggle-group" id="stockSubchartAdvGroup">
+                            <span class="aqm-adv-label">进阶副图:</span>
+                            <button class="sub-btn" data-sub="SKDJ">SKDJ慢速</button>
+                            <button class="sub-btn" data-sub="DMI">DMI趋势</button>
+                            <button class="sub-btn" data-sub="MFI">MFI资金</button>
+                            <button class="sub-btn" data-sub="OBV">OBV能量</button>
+                            <button class="sub-btn" data-sub="FLOW">🏦 机构资金</button>
+                        </div>
+                        <div class="aqm-adv-row indicator-layers-group" id="stockKlineLayersGroup">
+                            <span class="aqm-adv-label">主图叠加:</span>
+                            <label class="layer-checkbox"><input type="checkbox" id="layerSupport" checked> <span>🟢 支撑带(S1-S5)</span></label>
+                            <label class="layer-checkbox"><input type="checkbox" id="layerResistance" checked> <span>🔴 压力带(R1-R5)</span></label>
+                            <label class="layer-checkbox"><input type="checkbox" id="layerBoll" checked> <span>布林通道</span></label>
+                            <label class="layer-checkbox"><input type="checkbox" id="layerBbi" checked> <span>BBI多空线</span></label>
+                            <label class="layer-checkbox" id="layerAtlasWrap" style="display: none;"><input type="checkbox" id="layerAtlas" checked> <span>🧭 图谱低吸/防守</span></label>
+                            <label class="layer-checkbox wave-layer-toggle"><input type="checkbox" id="layerWave"> <span>🌊 波浪ABC</span></label>
+                            <label class="layer-checkbox"><input type="checkbox" id="layerChips" checked> <span>右侧筹码图</span></label>
+                        </div>
                     </div>
                 </div>
 
@@ -84,7 +86,7 @@ export const stockTemplate = `
                 <div class="intraday-t-env-bar" id="intradayTEnvBar" style="display: none;"></div>
 
                 <!-- K线与筹码分布图表容器 -->
-                <div class="charts-master-container" style="position: relative;">
+                <div class="charts-master-container" id="stockChartsContainer" style="position: relative;">
                     <div class="stock-chart-loading" id="stockChartLoadingMask" style="display: none;">正在同步个股 K 线与多维结构位...</div>
                     <div class="kline-viewport" id="klineChart"></div>
                     <!-- 筹码分布横向侧挂图 -->
@@ -98,17 +100,21 @@ export const stockTemplate = `
                 <!-- 机构资金建仓 / 出逃分析警示卡 -->
                 <div class="smart-money-card" id="stockSmartMoneyCard" style="display: none;"></div>
 
-                <!-- 关键支撑/压力带共振明细表 -->
-                <div class="levels-detail-card">
-                    <div class="card-header-sm">
-                        <span class="header-icon">🎯</span>
-                        <span class="header-title">多维支撑位与压力位共振解析矩阵</span>
-                        <span class="header-tip">（基于筹码密集峰、大周期生命线、前高低结构、缺口与黄金分割共振聚类）</span>
+                <!-- 关键支撑/压力带共振明细表（默认折叠，摘要显示核心 S1/R1） -->
+                <section class="aqm-disclosure levels-detail-card-wrap" data-disc-key="stock:levels_matrix" data-disc-default="closed">
+                    <div class="aqm-disc-head">
+                        <button type="button" class="aqm-disc-toggle" aria-expanded="false">
+                            <span class="aqm-disc-title">🎯 多维支撑位与压力位共振解析矩阵</span>
+                            <span class="aqm-disc-summary" id="stockLevelsSummary">主图仅标注近端核心位，点此展开全部 5 级明细</span>
+                            <span class="aqm-disc-caret">展开 ▾</span>
+                        </button>
                     </div>
-                    <div class="levels-grid" id="levelsGrid">
-                        <!-- 动态填充支撑与压力条目 -->
+                    <div class="aqm-disc-body">
+                        <div class="levels-grid" id="levelsGrid">
+                            <!-- 动态填充支撑与压力条目 -->
+                        </div>
                     </div>
-                </div>
+                </section>
             </section>
 
             <!-- 右侧决策与智能选股面板 (占 30% 宽) -->
@@ -220,34 +226,35 @@ export const stockTemplate = `
                     </div>
                 </div>
 
-                <!-- 3. 规则筛选选股雷达池 (Screener Radar) -->
-                <div class="glass-card screener-card">
-                    <div class="card-header screener-card-head">
-                        <div class="screener-head-left">
-                            <span class="header-badge gold">SCREENER</span>
-                            <h2>规则筛选选股雷达池</h2>
+                <!-- 3. 规则筛选选股雷达池（桌面展开，可通过折叠条按需收起） -->
+                <section class="aqm-disclosure glass-card screener-card-wrap" data-disc-key="stock:screener_pool" data-disc-default="open">
+                    <div class="aqm-disc-head" style="padding: 12px 16px;">
+                        <button type="button" class="aqm-disc-toggle" aria-expanded="true">
+                            <span class="aqm-disc-title"><span class="header-badge gold">SCREENER</span> 规则筛选选股雷达池</span>
+                            <span class="aqm-disc-caret">收起 ▴</span>
+                        </button>
+                        <button type="button" class="sc-vs-goto-btn" id="screenerGotoVsBtn" title="前往放量选股工作区自由调节倍数、观察周期与阶段">调参 →</button>
+                    </div>
+                    <div class="aqm-disc-body" style="padding: 12px 16px;">
+                        <!-- 全局环境联动提示条 (v3.8.0: 同步大周期 + 小周期共振 + 情绪闸门) -->
+                        <div class="screener-env-bar" id="screenerEnvBar" style="display: none;"></div>
+
+                        <!-- 策略切换标签 -->
+                        <div class="screener-tabs">
+                            <button class="sc-tab active" data-strategy="ALL">全部</button>
+                            <button class="sc-tab" data-strategy="SUPPORT_PULLBACK">回踩支撑</button>
+                            <button class="sc-tab" data-strategy="BREAKOUT_PRESSURE">放量突破</button>
+                            <button class="sc-tab" data-strategy="MAIN_WAVE_TREND">主升浪</button>
+                            <button class="sc-tab" data-strategy="OVERSOLD_DIVERGENCE">超跌背离</button>
+                            <button class="sc-tab" data-strategy="VOLUME_SURGE">💥 放量</button>
                         </div>
-                        <button type="button" class="sc-vs-goto-btn" id="screenerGotoVsBtn" title="前往放量选股工作区自由调节倍数、观察周期与阶段">自由调参 →</button>
-                    </div>
 
-                    <!-- 全局环境联动提示条 (v3.8.0: 同步大周期 + 小周期共振 + 情绪闸门) -->
-                    <div class="screener-env-bar" id="screenerEnvBar" style="display: none;"></div>
-
-                    <!-- 策略切换标签 -->
-                    <div class="screener-tabs">
-                        <button class="sc-tab active" data-strategy="ALL">全部规则筛选</button>
-                        <button class="sc-tab" data-strategy="SUPPORT_PULLBACK">回踩强支撑</button>
-                        <button class="sc-tab" data-strategy="BREAKOUT_PRESSURE">放量突破</button>
-                        <button class="sc-tab" data-strategy="MAIN_WAVE_TREND">中线主升浪</button>
-                        <button class="sc-tab" data-strategy="OVERSOLD_DIVERGENCE">超跌背离</button>
-                        <button class="sc-tab" data-strategy="VOLUME_SURGE">💥 放量激增</button>
+                        <!-- 选股列表 -->
+                        <div class="screener-list" id="screenerList">
+                            <div class="screener-loading">正在载入规则筛选标的...</div>
+                        </div>
                     </div>
-
-                    <!-- 选股列表 -->
-                    <div class="screener-list" id="screenerList">
-                        <div class="screener-loading">正在载入规则筛选标的...</div>
-                    </div>
-                </div>
+                </section>
 
             </aside>
         </main>

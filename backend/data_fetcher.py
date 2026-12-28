@@ -6,6 +6,7 @@ import threading
 import time
 import requests
 import pandas as pd
+from concurrent.futures import ThreadPoolExecutor
 from typing import Dict, List, Optional, Any
 from datetime import datetime
 from core.atomic_io import atomic_write_json
@@ -913,10 +914,10 @@ class DataFetcher:
         return df
 
     # ------------------------------------------------------------
-    # 大盘指数
+    # 大盘指数（腾讯四大核心指数 + 东财中证2000小微盘股指数）
     # ------------------------------------------------------------
     def get_market_indices(self, force: bool = False) -> List[Dict[str, Any]]:
-        """获取大盘核心指数（上证指数、深证成指、创业板指、科创50）; 15s SWR 非阻塞快照缓存"""
+        """获取大盘核心指数（上证指数、深证成指、创业板指、科创50、中证2000）; 15s SWR 非阻塞快照缓存"""
         now = time.time()
         stale_indices = None
         need_bg = False
@@ -943,43 +944,98 @@ class DataFetcher:
 
         return self._fetch_market_indices_sync()
 
+    def _fetch_tencent_core_indices(self) -> List[Dict[str, Any]]:
+        url = "https://qt.gtimg.cn/q=s_sh000001,s_sz399001,s_sz399006,s_sh000688"
+        resp = self._http_get(url, timeout=5)
+        lines = resp.text.strip().split(";")
+        indices: List[Dict[str, Any]] = []
+        name_map = {
+            "s_sh000001": ("000001", "上证指数"),
+            "s_sz399001": ("399001", "深证成指"),
+            "s_sz399006": ("399006", "创业板指"),
+            "s_sh000688": ("000688", "科创50"),
+        }
+        for line in lines:
+            if not line.strip():
+                continue
+            var_name = line.split("=")[0].replace("v_", "").strip()
+            parts = line.split("~")
+            if len(parts) >= 6:
+                meta = name_map.get(var_name, (parts[2], parts[1]))
+                indices.append({
+                    "code": meta[0],
+                    "name": meta[1],
+                    "price": float(parts[3]) if parts[3] else 0.0,
+                    "change_pct": float(parts[5]) if parts[5] else 0.0,
+                    "change_amt": float(parts[4]) if parts[4] else 0.0,
+                    "volume": float(parts[6]) * self.TENCENT_VOL_HAND_TO_SHARE if len(parts) > 6 and parts[6] else 0.0,
+                    "amount": float(parts[7]) * self.TENCENT_AMOUNT_WAN_TO_YUAN if len(parts) > 7 and parts[7] else 0.0,
+                })
+        return indices
+
+    def _fetch_csi2000_index(self) -> Optional[Dict[str, Any]]:
+        """拉取东财中证2000（2.932000）实时指数；成交量 f5 为手（×100→股），成交额 f6 已为元。"""
+        url = (
+            "https://push2.eastmoney.com/api/qt/ulist.np/get"
+            "?fltt=2&invt=2&fields=f2,f3,f4,f5,f6,f12,f14&secids=2.932000"
+        )
+        try:
+            resp = self._http_get(url, timeout=3.5, retries=0)
+            payload = resp.json() if resp is not None else None
+            diff = (payload or {}).get("data", {}).get("diff") or []
+            for item in diff:
+                if str(item.get("f12") or "") != "932000":
+                    continue
+                price = float(item.get("f2") or 0.0)
+                if price <= 0:
+                    continue
+                return {
+                    "code": "932000",
+                    "name": "中证2000",
+                    "tag": "小微盘",
+                    "price": price,
+                    "change_pct": float(item.get("f3") or 0.0),
+                    "change_amt": float(item.get("f4") or 0.0),
+                    "volume": float(item.get("f5") or 0.0) * self.TENCENT_VOL_HAND_TO_SHARE,
+                    "amount": float(item.get("f6") or 0.0),
+                }
+        except Exception as e:
+            logger.warning(f"Fetch CSI2000 index error: {e}")
+        return None
+
     def _fetch_market_indices_sync(self) -> List[Dict[str, Any]]:
         now = time.time()
-        url = "https://qt.gtimg.cn/q=s_sh000001,s_sz399001,s_sz399006,s_sh000688"
-        try:
-            resp = self._http_get(url, timeout=5)
-            lines = resp.text.strip().split(";")
-            indices = []
-            name_map = {
-                "s_sh000001": ("000001", "上证指数"),
-                "s_sz399001": ("399001", "深证成指"),
-                "s_sz399006": ("399006", "创业板指"),
-                "s_sh000688": ("000688", "科创50")
-            }
-            for line in lines:
-                if not line.strip():
-                    continue
-                var_name = line.split("=")[0].replace("v_", "").strip()
-                parts = line.split("~")
-                if len(parts) >= 6:
-                    meta = name_map.get(var_name, (parts[2], parts[1]))
-                    indices.append({
-                        "code": meta[0],
-                        "name": meta[1],
-                        "price": float(parts[3]) if parts[3] else 0.0,
-                        "change_pct": float(parts[5]) if parts[5] else 0.0,
-                        "change_amt": float(parts[4]) if parts[4] else 0.0,
-                        "volume": float(parts[6]) * self.TENCENT_VOL_HAND_TO_SHARE if len(parts) > 6 and parts[6] else 0.0,
-                        "amount": float(parts[7]) * self.TENCENT_AMOUNT_WAN_TO_YUAN if len(parts) > 7 and parts[7] else 0.0
-                    })
-            if indices:
+        indices: List[Dict[str, Any]] = []
+        csi2000: Optional[Dict[str, Any]] = None
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            fut_core = pool.submit(self._fetch_tencent_core_indices)
+            fut_csi = pool.submit(self._fetch_csi2000_index)
+            try:
+                indices = fut_core.result() or []
+            except Exception as e:
+                logger.warning(f"Fetch indices error: {e}")
+            try:
+                csi2000 = fut_csi.result()
+            except Exception as e:
+                logger.warning(f"Fetch CSI2000 future error: {e}")
+
+        if indices:
+            if csi2000 is not None:
+                indices.append(csi2000)
+            else:
                 with self._cache_lock:
-                    self._indices_cache = indices
-                    self._indices_cache_time = now
-                realtime_hub.publish("indices")
-                return indices
-        except Exception as e:
-            logger.warning(f"Fetch indices error: {e}")
+                    prev_csi = next(
+                        (x for x in (self._indices_cache or []) if x.get("code") == "932000" and not x.get("is_demo")),
+                        None,
+                    )
+                if prev_csi is not None:
+                    indices.append(dict(prev_csi, stale=True))
+            with self._cache_lock:
+                self._indices_cache = indices
+                self._indices_cache_time = now
+            realtime_hub.publish("indices")
+            return indices
 
         # 断网或上游瞬断时优先降级复用最近一份真实缓存，避免直接覆写假指数
         with self._cache_lock:
@@ -991,5 +1047,6 @@ class DataFetcher:
             {"code": "000001", "name": "上证指数", "price": 3285.6, "change_pct": 0.58, "is_demo": True},
             {"code": "399001", "name": "深证成指", "price": 10588.3, "change_pct": 0.92, "is_demo": True},
             {"code": "399006", "name": "创业板指", "price": 2195.8, "change_pct": 1.46, "is_demo": True},
-            {"code": "000688", "name": "科创50", "price": 986.2, "change_pct": 1.72, "is_demo": True}
+            {"code": "000688", "name": "科创50", "price": 986.2, "change_pct": 1.72, "is_demo": True},
+            {"code": "932000", "name": "中证2000", "tag": "小微盘", "price": 2479.32, "change_pct": -0.01, "is_demo": True},
         ]

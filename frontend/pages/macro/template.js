@@ -36,41 +36,7 @@ export const macroTemplate = `
                     </div>
                 </div>
 
-                <!-- 大盘10日波动穿越概率 (v3 波动率条件化模型) -->
-                <div class="glass-card ice-prob-card" id="iceProbCard">
-                    <div class="card-header">
-                        <span class="header-badge cyan">ICE</span>
-                        <h2>大盘10日反弹概率</h2>
-                        <span class="header-tip"><span id="iceIndexName">上证指数</span> · 波动率条件化 · 非预测承诺 · 更新 <span
-                                id="iceUpdateTime">--</span></span>
-                    </div>
-                    <div class="ice-body">
-                        <div class="ice-gauge-block">
-                            <div class="ice-prob-big" id="iceProbNum">--</div>
-                            <div class="ice-prob-unit">%</div>
-                            <div class="ice-prob-lab">10交易日涨幅 ≥ +2.5% 的概率</div>
-                            <div class="ice-ci" id="iceSymmetry"></div>
-                            <div class="ice-ci" id="iceCI"></div>
-                            <div class="ice-lift" id="iceLift"></div>
-                        </div>
-                        <div class="ice-detail-block">
-                            <div class="ice-score-row">
-                                <span class="ice-lbl">冰点分</span>
-                                <div class="ice-score-track">
-                                    <div class="ice-score-fill" id="iceScoreFill" style="width:0%"></div>
-                                </div>
-                                <span class="ice-score-val" id="iceScoreVal">--</span>
-                            </div>
-                            <div class="ice-ci" id="iceBand"></div>
-                            <div class="ice-factors" id="iceFactors"></div>
-                            <div class="ice-sentiment" id="iceSentiment"></div>
-                            <div class="ice-ci" id="iceValidation" role="status"></div>
-                            <div class="ice-ci" id="iceDisclaimer"></div>
-                        </div>
-                    </div>
-                </div>
-
-                <!-- 核心结论大卡片 -->
+                <!-- 核心结论大卡片（L0 首屏置顶：一眼看清操作许可与仓位） -->
                 <div class="macro-conclusion-card">
                     <div class="card-header-row">
                         <div class="header-left-title">
@@ -130,6 +96,50 @@ export const macroTemplate = `
                     </div>
                 </div>
 
+                <!-- 大盘10日波动穿越概率（紧凑横条 + 四因子详情按需折叠，对称下跌概率常显） -->
+                <div class="glass-card ice-prob-card ice-compact-card" id="iceProbCard">
+                    <div class="ice-compact-top">
+                        <div class="ice-compact-left">
+                            <span class="header-badge cyan">ICE</span>
+                            <span class="ice-compact-title">10日波动概率 (<span id="iceIndexName">上证指数</span>)</span>
+                            <span class="ice-prob-inline">
+                                <strong class="ice-prob-big" id="iceProbNum">--</strong><span class="ice-prob-unit">%</span>
+                            </span>
+                            <span class="ice-prob-lab">涨≥+2.5%</span>
+                            <span class="ice-ci ice-sym-inline" id="iceSymmetry"></span>
+                        </div>
+                        <div class="ice-compact-right">
+                            <div class="ice-score-row ice-score-mini">
+                                <span class="ice-lbl">冰点分</span>
+                                <div class="ice-score-track">
+                                    <div class="ice-score-fill" id="iceScoreFill" style="width:0%"></div>
+                                </div>
+                                <span class="ice-score-val" id="iceScoreVal">--</span>
+                            </div>
+                            <span class="ice-update-mini">更新 <span id="iceUpdateTime">--</span></span>
+                        </div>
+                    </div>
+                    <div class="ice-compact-meta">
+                        <span class="ice-ci" id="iceCI"></span>
+                        <span class="ice-lift" id="iceLift"></span>
+                    </div>
+                    <section class="aqm-disclosure is-subtle ice-detail-disc" data-disc-key="macro:ice_details" data-disc-default="closed">
+                        <div class="aqm-disc-head">
+                            <button type="button" class="aqm-disc-toggle" aria-expanded="false">
+                                <span class="aqm-disc-title">波动率四因子明细、经验区间与模型校验说明</span>
+                                <span class="aqm-disc-caret">展开 ▾</span>
+                            </button>
+                        </div>
+                        <div class="aqm-disc-body">
+                            <div class="ice-ci" id="iceBand"></div>
+                            <div class="ice-factors" id="iceFactors"></div>
+                            <div class="ice-sentiment" id="iceSentiment"></div>
+                            <div class="ice-ci" id="iceValidation" role="status"></div>
+                            <div class="ice-ci" id="iceDisclaimer"></div>
+                        </div>
+                    </section>
+                </div>
+
                 <!-- 大盘多维支撑位与压力位矩阵 -->
                 <div class="macro-levels-banner">
                     <div class="macro-levels-col support">
@@ -142,15 +152,18 @@ export const macroTemplate = `
                     </div>
                 </div>
 
-                <!-- 多周期研判对比四联卡片 (30分钟 / 60分钟 / 日线 / 周线) -->
-                <div class="periods-quad-container">
-                    <div class="section-title-bar">
-                        <span class="title-icon">📊</span>
-                        <h2>指数多周期结构剖析与理解矩阵</h2>
-                        <span class="title-sub">（30分钟捕捉超短节奏，60分钟确认盘中延续，日线决定波段，周线定战略仓位）</span>
+                <!-- 多周期研判对比四联卡片（默认折叠，按需展开查看 30/60/日/周 详细解读） -->
+                <section class="aqm-disclosure periods-quad-container" data-disc-key="macro:periods_quad" data-disc-default="closed">
+                    <div class="aqm-disc-head">
+                        <button type="button" class="aqm-disc-toggle" aria-expanded="false">
+                            <span class="aqm-disc-title">📊 指数多周期结构剖析与理解矩阵（30m / 60m / 日线 / 周线）</span>
+                            <span class="aqm-disc-caret">展开 ▾</span>
+                        </button>
                     </div>
-                    <div class="periods-quad-grid" id="periodsQuadGrid"></div>
-                </div>
+                    <div class="aqm-disc-body">
+                        <div class="periods-quad-grid" id="periodsQuadGrid"></div>
+                    </div>
+                </section>
 
                 <!-- 大盘K线图表视窗 -->
                 <div class="macro-chart-box">
@@ -162,13 +175,15 @@ export const macroTemplate = `
                             <button class="m-btn" data-scale="60">60分钟</button>
                             <button class="m-btn" data-scale="30">30分钟</button>
                         </div>
+                        <button type="button" class="aqm-adv-toggle-btn" id="macroAdvToggleBtn" aria-expanded="false">⚙️ 指标与图层 ▾</button>
                     </div>
-                    <div class="macro-indicator-bar">
+                    <div class="aqm-adv-panel macro-indicator-bar" id="macroAdvPanel">
                         <div class="m-layer-group">
+                            <span class="aqm-adv-label">叠加:</span>
                             <label class="layer-checkbox"><input type="checkbox" data-mlayer="levels" checked> <span>支撑/压力带</span></label>
                             <label class="layer-checkbox"><input type="checkbox" data-mlayer="boll" checked> <span>布林通道</span></label>
                             <label class="layer-checkbox"><input type="checkbox" data-mlayer="bbi" checked> <span>BBI多空线</span></label>
-                            <label class="layer-checkbox wave-layer-toggle"><input type="checkbox" data-mlayer="wave"> <span>🌊 波浪ABC结构</span></label>
+                            <label class="layer-checkbox wave-layer-toggle"><input type="checkbox" data-mlayer="wave"> <span>🌊 波浪ABC</span></label>
                         </div>
                         <div class="m-subchart-btns">
                             <span class="m-sub-lbl">副图:</span>
