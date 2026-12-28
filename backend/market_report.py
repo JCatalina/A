@@ -985,10 +985,15 @@ class MarketReportEngine:
 
         def _worker() -> None:
             try:
-                val = self._cached_singleflight(key, 0.0, fn)
+                from core.http_client import request_priority
+                from core.realtime_hub import realtime_hub
+                with request_priority("background"):
+                    val = self._cached_singleflight(key, 0.0, fn)
                 if val is not None:
                     with self._mem_lock:
                         self._store(key, val, time.time())
+                    ch = "review" if key.startswith("review:") else ("focus" if key.startswith("focus:") else key)
+                    realtime_hub.publish(ch, updated_at=val.get("generated_at") if isinstance(val, dict) else None)
             except Exception as exc:
                 logger.warning("report SWR refresh failed %s: %s", key, exc)
             finally:

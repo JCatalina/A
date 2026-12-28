@@ -2,6 +2,10 @@
  * 全局轻量响应式 Store 与跨页导航事件总线
  */
 
+import { rememberStockName, normalizeStockCode } from "./stock_meta.js";
+
+export const ORIGIN_STORAGE_KEY = "aquant_last_origin_v1";
+
 export const REPLAY_SUPPORTED_TABS = new Set([
     "index",
     "mrdi",
@@ -44,9 +48,33 @@ export const store = {
     intradayData: null,
     atlasData: null,
     volumeSurgeData: null,
-    lastNonStockOrigin: null,   // { tabKey, label, macroSubView, scrollY }
-    pendingScrollRestore: null, // { tabKey, scrollY }
+    lastNonStockOrigin: null,   // { tabKey, label, macroSubView, scrollY, sourceCode, historyDepth, ts }
+    pendingScrollRestore: null, // { tabKey, scrollY, sourceCode }
 };
+
+export function persistOrigin(origin) {
+    try {
+        if (typeof sessionStorage === "undefined") return;
+        if (origin && origin.tabKey && origin.tabKey !== "stock") {
+            sessionStorage.setItem(ORIGIN_STORAGE_KEY, JSON.stringify(origin));
+        } else {
+            sessionStorage.removeItem(ORIGIN_STORAGE_KEY);
+        }
+    } catch (_) {}
+}
+
+export function loadPersistedOrigin() {
+    try {
+        if (typeof sessionStorage === "undefined") return null;
+        const raw = sessionStorage.getItem(ORIGIN_STORAGE_KEY);
+        if (!raw) return null;
+        const parsed = JSON.parse(raw);
+        if (!parsed || typeof parsed !== "object" || !parsed.tabKey || parsed.tabKey === "stock") return null;
+        return parsed;
+    } catch (_) {
+        return null;
+    }
+}
 
 export function getWorkspaceLabel(tabKey, macroSubView = "single") {
     if (tabKey === "index") {
@@ -106,19 +134,31 @@ export function navigateTo(tabKey, opts = {}) {
 }
 
 /**
- * 跨模块导航到个股分析页并加载指定股票
+ * 跨模块导航到个股分析页并加载指定股票（可附带名称/行业/来源锚点等元数据实现 0ms 标题呈现）
  * @param {string} code
+ * @param {{name?: string, industry?: string, sourceCode?: string}} [meta]
  */
-export function navigateToStock(code) {
-    emit("nav:stock", { code });
+export function navigateToStock(code, meta = {}) {
+    const cleanCode = normalizeStockCode(code);
+    if (!cleanCode) return;
+    if (meta?.name || meta?.industry) {
+        rememberStockName(cleanCode, meta.name || "", meta.industry || "");
+    }
+    emit("nav:stock", { code: cleanCode, meta: meta || {} });
 }
 
 /**
  * 打开右侧宽幅「👁 个股速览抽屉」而不离开当前选股列表
  * @param {string} code
+ * @param {{name?: string, industry?: string, period?: string}} [meta]
  */
-export function openStockQuickView(code) {
-    emit("stock:quick-view", { code });
+export function openStockQuickView(code, meta = {}) {
+    const cleanCode = normalizeStockCode(code);
+    if (!cleanCode) return;
+    if (meta?.name || meta?.industry) {
+        rememberStockName(cleanCode, meta.name || "", meta.industry || "");
+    }
+    emit("stock:quick-view", { code: cleanCode, opts: meta || {} });
 }
 
 /**

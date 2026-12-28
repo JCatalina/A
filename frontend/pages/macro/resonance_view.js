@@ -2,27 +2,37 @@
  * 六指数小周期共振低点博弈雷达与全局环境联动
  */
 import { escapeHtml, rptPct, rptNum } from "../../core/format.js";
-import { createRequestGuard } from "../../core/api.js";
+import { createAbortableGuard, isAbortError } from "../../core/api.js";
 import { store, emit } from "../../core/store.js";
 
-const resonanceGuard = createRequestGuard();
+const resonanceGuard = createAbortableGuard();
+let lastResonanceSig = "";
+
+export function abortResonanceRequest() {
+    resonanceGuard.abort();
+}
 
 export async function loadResonanceData(opts = {}) {
     const force = !!opts.force;
     const silent = !!opts.silent;
-    const reqId = resonanceGuard.next();
+    const { token: reqId, signal } = resonanceGuard.next();
     const timeEl = document.getElementById("resonanceUpdateTime");
     if (!silent && timeEl) timeEl.textContent = "扫描六指数小周期…";
     try {
-        const res = await fetch(`/api/index/resonance${force ? "?force=true" : ""}`);
+        const res = await fetch(`/api/index/resonance${force ? "?force=true" : ""}`, signal ? { signal } : {});
         const js = await res.json();
         if (!resonanceGuard.isLatest(reqId)) return;
         if (js.status !== "success" || !js.data) throw new Error(js.message || "共振数据拉取失败");
         store.resonanceData = js.data;
-        renderResonancePanel(store.resonanceData);
+        const sig = `${js.data.generated_at || ""}|${js.data.summary?.phase || ""}|${js.data.summary?.confirm_count ?? ""}`;
+        if (!silent || sig !== lastResonanceSig) {
+            lastResonanceSig = sig;
+            renderResonancePanel(store.resonanceData);
+        }
         emit("resonance:updated", store.resonanceData);
         if (timeEl) timeEl.textContent = `更新 ${store.resonanceData.generated_at || "—"} · 耗时 ${store.resonanceData.elapsed_sec ?? "—"}s`;
     } catch (e) {
+        if (isAbortError(e)) return;
         if (!resonanceGuard.isLatest(reqId)) return;
         if (timeEl) timeEl.textContent = "拉取失败: " + (e.message || e);
         if (!store.resonanceData) {

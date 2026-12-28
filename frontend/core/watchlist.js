@@ -5,7 +5,9 @@
  */
 import { escapeHtml } from "./format.js";
 import { store, navigateToStock, openStockQuickView } from "./store.js";
+import { rememberStockList, resolveStockName } from "./stock_meta.js";
 import { registerGlobal } from "./poller.js";
+import { subscribeChannel } from "./realtime.js";
 
 const ALERT_TOAST_CODES = new Set(["broken_defense", "in_dip_zone", "hit_target"]);
 const SOUND_PREF_KEY = "aquant_wl_sound_v1";
@@ -21,6 +23,7 @@ let wlGroupFilter = "ALL";
 let wlDrawerOpen = false;
 let wlInitialized = false;
 let wlEditingCode = null;
+let wlLastRenderSig = "";
 const wlListeners = new Set();
 
 function safeGetStorage(key) {
@@ -207,7 +210,7 @@ function showWatchlistToast(item) {
     toast.querySelector(".wl-toast-close")?.addEventListener("click", () => toast.remove());
     toast.querySelector(".wl-toast-goto")?.addEventListener("click", () => {
         toggleWatchlistDrawer(false);
-        navigateToStock(item.code);
+        navigateToStock(item.code, { name: item.name || resolveStockName(item.code) });
         toast.remove();
     });
     tc.appendChild(toast);
@@ -344,9 +347,20 @@ export async function refreshWatchlist({ withQuotes = true, allowToast = false }
         const res = await fetch(`/api/watchlist?quotes=${withQuotes ? "true" : "false"}`);
         const json = await res.json();
         if (json?.status === "success" && json.data) {
+            rememberStockList(json.data.items);
+            const nextSig = JSON.stringify({
+                u: json.data.updated_at,
+                s: json.data.alert_summary,
+                i: (json.data.items || []).map((x) => [x.code, x.price, x.pct, x.alert_status, x.group, x.smart_money?.state]),
+            });
             wlState = json.data;
             updateHeaderBadge();
-            renderWatchlistDrawer();
+            if (wlDrawerOpen && (nextSig !== wlLastRenderSig || wlEditingCode)) {
+                wlLastRenderSig = nextSig;
+                renderWatchlistDrawer();
+            } else if (!wlDrawerOpen) {
+                wlLastRenderSig = "";
+            }
             notifyWatchlistChange();
             if (allowToast) checkAndTriggerAlerts(wlState.items);
         }
@@ -416,14 +430,18 @@ function bindDrawerEvents() {
     document.getElementById("wlListBody")?.addEventListener("click", async (e) => {
         const peekEl = e.target.closest?.("[data-wl-peek]");
         if (peekEl?.dataset.wlPeek) {
+            const c = peekEl.dataset.wlPeek;
+            const ref = (wlState.items || []).find(x => x.code === c);
             toggleWatchlistDrawer(false);
-            openStockQuickView(peekEl.dataset.wlPeek);
+            openStockQuickView(c, { name: ref?.name || resolveStockName(c) });
             return;
         }
         const jumpEl = e.target.closest?.("[data-wl-jump]");
         if (jumpEl) {
+            const c = jumpEl.dataset.wlJump;
+            const ref = (wlState.items || []).find(x => x.code === c);
             toggleWatchlistDrawer(false);
-            navigateToStock(jumpEl.dataset.wlJump);
+            navigateToStock(c, { name: ref?.name || resolveStockName(c) });
             return;
         }
         const editEl = e.target.closest?.("[data-wl-edit]");
@@ -471,7 +489,11 @@ export function initGlobalWatchlist() {
     wlInitialized = true;
     ensureDrawerDom();
     bindDrawerEvents();
-    refreshWatchlist({ withQuotes: true, allowToast: false });
+    // 首屏错峰 260ms 拉取自选，避免与首屏大盘研判争抢浏览器 6 并发连接槽
+    setTimeout(() => refreshWatchlist({ withQuotes: true, allowToast: false }), 260);
+    subscribeChannel("watchlist", () => {
+        refreshWatchlist({ withQuotes: true, allowToast: true });
+    }, { debounceMs: 250 });
     registerGlobal("watchlist:poll", () => refreshWatchlist({ withQuotes: true, allowToast: true }), 30000);
 }
 

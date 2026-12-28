@@ -1,18 +1,22 @@
 import json
 import logging
+import os
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 import requests
 import pandas as pd
 import numpy as np
 from datetime import datetime
+from core.atomic_io import atomic_write_json
 from core.cn_calendar import now_cn
 from typing import Dict, List, Any, Optional
 
 from indicator_engine import IndicatorEngine
 from cluster_engine import ClusterEngine
 from wave_engine import WaveEngine
-from core.http_client import throttled_request
+from core.http_client import ThreadLocalHttpClient, get_request_priority, request_priority, throttled_request
+from core.realtime_hub import realtime_hub
 
 logger = logging.getLogger(__name__)
 
@@ -42,20 +46,93 @@ class IndexEngine:
     DEFAULT_SYMBOL = "sh000001"
     # 预热/研判所需的各周期K线根数 (60分130根、周K260根保证 MA120/MA250 为真实窗口)
     PERIOD_COUNTS = {"30": 100, "60": 130, "240": 250, "1200": 260}
+    CHANNEL_PREFIX = "macro"
 
     def __init__(self):
-        self.session = requests.Session()
-        self.session.trust_env = False
+        self._http = ThreadLocalHttpClient(
+            pool_size=12,
+            default_timeout=6.0,
+            default_headers={
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+                "Referer": "https://finance.sina.com.cn",
+            },
+        )
+        self._custom_session: Optional[requests.Session] = None
         self._macro_cache: Dict[str, tuple] = {}  # (symbol:scale) -> (ts, result), TTL 分级缓存
+        self._disk_snapshots: Dict[str, Dict[str, Any]] = {}  # 冷启动磁盘快照（独立隔离，不污染 _macro_cache）
         self._kline_cache: Dict[tuple, tuple] = {}  # (symbol, scale, count) -> (ts, df), 原始K线 TTL 缓存
         self._rt_cache: Dict[str, tuple] = {}      # symbol -> (ts, 实时快照)
-        self._http_lock = threading.RLock()        # requests.Session 多线程并发保护
+        self._http_lock = threading.RLock()        # 仅用于外部注入自定义 session 时的向后兼容保护
+        self._cache_lock = threading.RLock()
         self._recompute_lock = threading.Lock()
         self._recomputing: set = set()             # 后台刷新去重键集合
-        self.session.headers.update({
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-            "Referer": "https://finance.sina.com.cn"
-        })
+        self._inflight_lock = threading.Lock()
+        self._inflight_events: Dict[str, threading.Event] = {}
+        self._snapshot_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cache", "live")
+        self._hydrate_macro_snapshots()
+
+    @property
+    def session(self) -> requests.Session:
+        if self._custom_session is not None:
+            return self._custom_session
+        return self._http.get_session()
+
+    @session.setter
+    def session(self, val: requests.Session) -> None:
+        self._custom_session = val
+
+    def _http_get_direct(self, url: str, timeout: float = 6.0):
+        """无全局锁并发 HTTP GET（兼容单测手动替换 engine.session）。"""
+        if self._custom_session is not None:
+            with throttled_request(url):
+                with self._http_lock:
+                    return self._custom_session.get(url, timeout=timeout)
+        sess = self._http.get_session()
+        with throttled_request(url) as probe:
+            resp = sess.get(url, timeout=timeout)
+            sc = getattr(resp, "status_code", None)
+            if isinstance(sc, int):
+                if sc == 429 or sc >= 500:
+                    probe.mark_error(f"HTTP {sc}")
+                elif sc >= 400:
+                    probe.mark_client_error(f"HTTP {sc}")
+            return resp
+
+    def _macro_snapshot_path(self, symbol: str, scale: str) -> str:
+        safe_sym = "".join(ch for ch in str(symbol) if ch.isalnum() or ch in ("_", "-"))
+        safe_sc = "".join(ch for ch in str(scale) if ch.isalnum() or ch in ("_", "-"))
+        return os.path.join(self._snapshot_dir, f"{self.CHANNEL_PREFIX}_{safe_sym}_{safe_sc}.json")
+
+    def _hydrate_macro_snapshots(self) -> None:
+        if not os.path.isdir(self._snapshot_dir):
+            return
+        now_ts = time.time()
+        default_scale = "240" if "240" in self.PERIOD_COUNTS else next(iter(self.PERIOD_COUNTS))
+        for sym in self.META_MAP:
+            path = self._macro_snapshot_path(sym, default_scale)
+            if not os.path.exists(path):
+                continue
+            try:
+                if (now_ts - os.path.getmtime(path)) > 7 * 86400:
+                    continue
+                with open(path, "r", encoding="utf-8") as fh:
+                    payload = json.load(fh)
+                if isinstance(payload, dict) and payload.get("symbol") == sym and payload.get("periods"):
+                    # 放入独立冷启动快照池：首次实时请求秒返并触发后台刷新，同时不污染 _macro_cache
+                    self._disk_snapshots[f"{sym}:{default_scale}"] = payload
+            except Exception:
+                pass
+
+    def _save_macro_snapshot(self, symbol: str, scale: str, payload: Dict[str, Any]) -> None:
+        if not isinstance(payload, dict) or payload.get("is_replay"):
+            return
+        default_scale = "240" if "240" in self.PERIOD_COUNTS else next(iter(self.PERIOD_COUNTS))
+        if str(scale) != str(default_scale):
+            return
+        try:
+            atomic_write_json(self._macro_snapshot_path(symbol, scale), payload, ensure_ascii=False)
+        except Exception as e:
+            logger.debug("save macro snapshot failed %s:%s: %s", symbol, scale, e)
 
     def fetch_index_realtime(self, symbol: str) -> Optional[Dict[str, Any]]:
         """获取指数实时快照 (v2.7: 10s TTL 内存缓存, 避免 K线合并与研判入口重复打点)"""
@@ -72,9 +149,7 @@ class IndexEngine:
         # 使用完整接口而非简化接口，获取完整OHLC
         url = f"http://qt.gtimg.cn/q={symbol}"
         try:
-            with throttled_request(url):
-                with self._http_lock:
-                    resp = self.session.get(url, timeout=4)
+            resp = self._http_get_direct(url, timeout=4)
             resp.encoding = "gbk"
             parts = resp.text.strip().split("~")
             if len(parts) >= 35:
@@ -135,9 +210,7 @@ class IndexEngine:
         url = f"http://money.finance.sina.com.cn/quotes_service/api/json_v2.php/CN_MarketData.getKLineData?symbol={symbol}&scale={scale}&ma=no&datalen={count}"
         df = pd.DataFrame()
         try:
-            with throttled_request(url):
-                with self._http_lock:
-                    resp = self.session.get(url, timeout=6)
+            resp = self._http_get_direct(url, timeout=6)
             if resp.status_code == 200:
                 raw_data = resp.json()
                 if raw_data and isinstance(raw_data, list):
@@ -480,19 +553,50 @@ class IndexEngine:
 
         cached = self._macro_cache.get(cache_key)
         if cached:
-            if time.time() - cached[0] < cache_ttl:
+            if cached[0] > 0.0 and (time.time() - cached[0]) < cache_ttl:
                 return cached[1]
-            # 过期: 立即回旧值, 同时后台刷新 (同键去重, 防止并发请求重复打外部接口)
+            # 过期: 立即回旧值, 同时后台单飞刷新 (切 tab 毫秒级零阻塞)
             self._refresh_async(cache_key, symbol, scale)
             return cached[1]
 
-        res = self._analyze_sync(symbol, scale)
-        if res:
-            self._macro_cache[cache_key] = (time.time(), res)
-        return res
+        disk_snap = self._disk_snapshots.get(cache_key)
+        if disk_snap is not None:
+            self._refresh_async(cache_key, symbol, scale)
+            return disk_snap
+
+        # 首次无缓存时走 Single-Flight 合并，避免多请求并发重复拉取同一指数
+        wait_ev: Optional[threading.Event] = None
+        my_ev: Optional[threading.Event] = None
+        with self._inflight_lock:
+            existing = self._inflight_events.get(cache_key)
+            if existing is not None:
+                wait_ev = existing
+            else:
+                my_ev = threading.Event()
+                self._inflight_events[cache_key] = my_ev
+
+        if wait_ev is not None:
+            wait_ev.wait(timeout=15.0)
+            after = self._macro_cache.get(cache_key)
+            if after:
+                return after[1]
+
+        try:
+            res = self._analyze_sync(symbol, scale)
+            if res:
+                self._macro_cache[cache_key] = (time.time(), res)
+                self._save_macro_snapshot(symbol, scale, res)
+                realtime_hub.publish(f"{self.CHANNEL_PREFIX}:{symbol}", updated_at=res.get("update_time"))
+            return res
+        finally:
+            if my_ev is not None:
+                with self._inflight_lock:
+                    if self._inflight_events.get(cache_key) is my_ev:
+                        self._inflight_events.pop(cache_key, None)
+                my_ev.set()
 
     def _refresh_async(self, cache_key: str, symbol: str, scale: str) -> None:
-        """后台刷新过期缓存 (同键去重, 静默失败不影响已有结果)"""
+        """后台刷新过期缓存 (同键去重, 静默失败不影响已有结果, 完成后通过 SSE 广播)"""
         with self._recompute_lock:
             if cache_key in self._recomputing:
                 return
@@ -500,9 +604,12 @@ class IndexEngine:
 
         def _run():
             try:
-                res = self._analyze_sync(symbol, scale)
+                with request_priority("background"):
+                    res = self._analyze_sync(symbol, scale)
                 if res:
                     self._macro_cache[cache_key] = (time.time(), res)
+                    self._save_macro_snapshot(symbol, scale, res)
+                    realtime_hub.publish(f"{self.CHANNEL_PREFIX}:{symbol}", updated_at=res.get("update_time"))
             except Exception as e:
                 logger.warning(f"Index macro async refresh failed {cache_key}: {e}")
             finally:
@@ -512,26 +619,34 @@ class IndexEngine:
         threading.Thread(target=_run, name=f"macro-refresh-{cache_key}", daemon=True).start()
 
     def _analyze_sync(self, symbol: str, scale: str, asof_date: Optional[str] = None) -> Dict[str, Any]:
-        """同步计算大盘研判 (无缓存逻辑): 拉取四大周期K线 + 指标/聚类/结论；asof_date 非空时严格截至该日收盘。"""
+        """同步计算大盘研判 (无缓存逻辑): 并发拉取四大周期K线 + 指标/聚类/结论；asof_date 非空时严格截至该日收盘。"""
         meta = self.META_MAP[symbol]
         asof = str(asof_date).strip()[:10] if asof_date else None
+        prio = get_request_priority()
 
-        # 1. 获取四大周期K线 (v2.6: 60分100→130根、周K120→260根, 保证MA120/MA250为真实窗口而非expanding伪值)
+        # 1. 并发获取四大周期K线 (v2.6: 60分100→130根、周K120→260根, 保证MA120/MA250为真实窗口而非expanding伪值)
         counts = dict(self.PERIOD_COUNTS)
         if asof:
             counts["30"] = max(counts.get("30", 120), 320)
             counts["60"] = max(counts.get("60", 130), 260)
             counts["240"] = max(counts.get("240", 250), 400)
             counts["1200"] = max(counts.get("1200", 260), 300)
-            df_30m = self.fetch_index_kline(symbol, scale="30", count=counts["30"], include_realtime=False, asof_date=asof)
-            df_60m = self.fetch_index_kline(symbol, scale="60", count=counts["60"], include_realtime=False, asof_date=asof)
-            df_daily = self.fetch_index_kline(symbol, scale="240", count=counts["240"], include_realtime=False, asof_date=asof)
-            df_weekly = self.fetch_index_kline(symbol, scale="1200", count=counts["1200"], include_realtime=False, asof_date=asof)
-        else:
-            df_30m = self.fetch_index_kline(symbol, scale="30", count=counts["30"])
-            df_60m = self.fetch_index_kline(symbol, scale="60", count=counts["60"])
-            df_daily = self.fetch_index_kline(symbol, scale="240", count=counts["240"])
-            df_weekly = self.fetch_index_kline(symbol, scale="1200", count=counts["1200"])
+
+        def _load_scale(sc: str) -> pd.DataFrame:
+            with request_priority(prio):
+                if asof:
+                    return self.fetch_index_kline(symbol, scale=sc, count=counts[sc], include_realtime=False, asof_date=asof)
+                return self.fetch_index_kline(symbol, scale=sc, count=counts[sc])
+
+        with ThreadPoolExecutor(max_workers=4) as ex:
+            f30 = ex.submit(_load_scale, "30")
+            f60 = ex.submit(_load_scale, "60")
+            f240 = ex.submit(_load_scale, "240")
+            f1200 = ex.submit(_load_scale, "1200")
+            df_30m = f30.result()
+            df_60m = f60.result()
+            df_daily = f240.result()
+            df_weekly = f1200.result()
 
         if df_daily.empty:
             return {}

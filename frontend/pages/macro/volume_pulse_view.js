@@ -2,14 +2,19 @@
  * 五指数分时量价脉搏 · 去 U 型同时段带量诊断
  */
 import { escapeHtml, fmtRatio } from "../../core/format.js";
-import { createRequestGuard } from "../../core/api.js";
+import { createAbortableGuard, isAbortError } from "../../core/api.js";
 import { getOrInitChart, resizeCharts } from "../../core/charts.js";
 import { store } from "../../core/store.js";
 
-const pulseGuard = createRequestGuard();
+const pulseGuard = createAbortableGuard();
 const pulseCacheByDate = new Map();
 let currentPulseSymbol = "sh000001";
 let selectedPulseSegId = null;
+let lastPulseSig = "";
+
+export function abortVolumePulseRequest() {
+    pulseGuard.abort();
+}
 
 export const PULSE_BAR_COLORS = {
     expand_up: "#e11d48",
@@ -36,7 +41,7 @@ export async function loadVolumePulseData(opts = {}) {
     const dateStr = opts.date !== undefined ? opts.date : store.selectedDate;
     if (silent && dateStr) return;
 
-    const reqId = pulseGuard.next();
+    const { token: reqId, signal } = pulseGuard.next();
     const metaEl = document.getElementById("pulseMetaInfo");
     if (!force && dateStr && pulseCacheByDate.has(dateStr)) {
         store.volumePulseData = pulseCacheByDate.get(dateStr);
@@ -53,7 +58,7 @@ export async function loadVolumePulseData(opts = {}) {
         if (force) qs.set("force", "true");
         if (dateStr) qs.set("date", dateStr);
         const qStr = qs.toString();
-        const res = await fetch(`/api/index/volume-pulse${qStr ? `?${qStr}` : ""}`);
+        const res = await fetch(`/api/index/volume-pulse${qStr ? `?${qStr}` : ""}`, signal ? { signal } : {});
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const js = await res.json();
         if (!pulseGuard.isLatest(reqId)) return;
@@ -64,8 +69,13 @@ export async function loadVolumePulseData(opts = {}) {
         if (!store.volumePulseData.indices?.[currentPulseSymbol]) {
             currentPulseSymbol = store.volumePulseData.default_symbol || "sh000001";
         }
-        renderVolumePulsePanel(store.volumePulseData);
+        const sig = `${js.data.trade_date || ""}|${js.data.generated_at || ""}|${js.data.cross_summary?.headline || ""}`;
+        if (!silent || sig !== lastPulseSig) {
+            lastPulseSig = sig;
+            renderVolumePulsePanel(store.volumePulseData);
+        }
     } catch (e) {
+        if (isAbortError(e)) return;
         if (!pulseGuard.isLatest(reqId)) return;
         if (metaEl) metaEl.textContent = `拉取失败: ${e.message || e}`;
         if (!store.volumePulseData) {

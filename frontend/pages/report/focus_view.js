@@ -2,14 +2,19 @@
  * 明日重点关注晨报工作区
  */
 import { escapeHtml, rptPct } from "../../core/format.js";
+import { createAbortableGuard, isAbortError } from "../../core/api.js";
 import { store, navigateTo, navigateToStock, openStockQuickView } from "../../core/store.js";
+import { rememberStockList, resolveStockName } from "../../core/stock_meta.js";
 import { registerWorkspace } from "../../core/poller.js";
+import { subscribeChannel } from "../../core/realtime.js";
 import { toggleWatchlistStock, isInWatchlist, onWatchlistChange } from "../../core/watchlist.js";
 import { focusTemplate } from "./focus_template.js";
 import { loadPredictionJournal, bindJournalEvents } from "./journal_view.js";
 
+const focusGuard = createAbortableGuard();
 let focusReportData = null;
 const focusCacheByKey = new Map();
+let lastFocusSig = "";
 let mountedEl = null;
 
 export async function loadFocusReport(force = false, opts = {}) {
@@ -19,7 +24,11 @@ export async function loadFocusReport(force = false, opts = {}) {
     const cacheKey = dateStr || "latest";
     if (!force && focusCacheByKey.has(cacheKey)) {
         focusReportData = focusCacheByKey.get(cacheKey);
-        renderFocusReport(focusReportData);
+        const sig = `${cacheKey}|${focusReportData?.generated_at || ""}|${focusReportData?.base_date || ""}`;
+        if (sig !== lastFocusSig) {
+            lastFocusSig = sig;
+            renderFocusReport(focusReportData);
+        }
         const t = document.getElementById("focusUpdateTime");
         if (t && focusReportData) {
             t.textContent = focusReportData.is_replay
@@ -28,24 +37,32 @@ export async function loadFocusReport(force = false, opts = {}) {
         }
         return;
     }
+    const { token, signal } = focusGuard.next();
     const t = document.getElementById("focusUpdateTime");
     if (t && !silent) t.textContent = dateStr ? `重构 ${dateStr} 盘后重点…` : "拉取晨报…";
     try {
         const qs = dateStr ? `?date=${encodeURIComponent(dateStr)}` : "";
-        const res = await fetch(`/api/report/focus${qs}`);
+        const res = await fetch(`/api/report/focus${qs}`, signal ? { signal } : {});
         const js = await res.json();
+        if (!focusGuard.isLatest(token)) return;
         if (js.status !== "success") throw new Error(js.message || "加载失败");
         focusCacheByKey.set(cacheKey, js.data);
         const activeKey = store.selectedDate || "latest";
         if (activeKey !== cacheKey) return;
         focusReportData = js.data;
-        renderFocusReport(focusReportData);
+        const sig = `${cacheKey}|${focusReportData?.generated_at || ""}|${focusReportData?.base_date || ""}`;
+        if (!silent || sig !== lastFocusSig) {
+            lastFocusSig = sig;
+            renderFocusReport(focusReportData);
+        }
         if (t) {
             t.textContent = focusReportData.is_replay
                 ? `历史回放 · 基准 ${focusReportData.base_date || dateStr}`
                 : `生成于 ${focusReportData.generated_at || "—"} · 耗时 ${focusReportData.elapsed_sec || "—"}s`;
         }
     } catch (e) {
+        if (isAbortError(e)) return;
+        if (!focusGuard.isLatest(token)) return;
         if (!silent) {
             if (t) t.textContent = "加载失败: " + (e.message || e);
             const sec = document.getElementById("focusSections");
@@ -147,6 +164,7 @@ function renderFocusAtlasSection(summary) {
     }
     const sectors = summary.sectors || [];
     const wl = summary.watchlist_top || [];
+    rememberStockList(wl);
     return `
       <section class="focus-block focus-atlas-block" id="focusAtlasSection">
         <div class="focus-atlas-head">
@@ -205,12 +223,16 @@ export function mount(rootEl) {
         }
         const peekEl = e.target.closest?.("[data-fa-peek]");
         if (peekEl?.dataset.faPeek) {
-            openStockQuickView(peekEl.dataset.faPeek);
+            const c = peekEl.dataset.faPeek;
+            const ref = (focusReportData?.atlas_summary?.watchlist_top || []).find(x => x.code === c);
+            openStockQuickView(c, { name: ref?.name || resolveStockName(c) });
             return;
         }
         const jumpEl = e.target.closest?.("[data-fa-jump]");
         if (jumpEl) {
-            navigateToStock(jumpEl.dataset.faJump);
+            const c = jumpEl.dataset.faJump;
+            const ref = (focusReportData?.atlas_summary?.watchlist_top || []).find(x => x.code === c);
+            navigateToStock(c, { name: ref?.name || resolveStockName(c) });
             return;
         }
         const starEl = e.target.closest?.("[data-fa-star]");
@@ -235,6 +257,12 @@ export function mount(rootEl) {
     });
     bindJournalEvents();
 
+    subscribeChannel(["focus", "journal"], (ev) => {
+        if (store.activeTab !== "focus" || store.selectedDate) return;
+        if (ev?.channel === "journal") loadPredictionJournal();
+        else loadFocusReport(true, { silent: true });
+    });
+
     registerWorkspace("focus", () => {
         loadFocusReport(true, { silent: true });
         loadPredictionJournal();
@@ -252,5 +280,7 @@ export function onDateChange(date) {
     loadFocusReport(false, { date });
 }
 
-export function onLeave() {}
+export function onLeave() {
+    focusGuard.abort();
+}
 

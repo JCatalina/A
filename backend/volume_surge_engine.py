@@ -33,8 +33,10 @@ from atlas_picker_engine import (
     _board_limit_params,
     _load_panel_matrix_cached,
 )
+from core.atomic_io import atomic_write_json
 from core.cn_calendar import is_cn_trading_day, now_cn, to_cn_naive
-from core.http_client import ThreadLocalHttpClient
+from core.http_client import ThreadLocalHttpClient, get_request_priority, request_priority
+from core.realtime_hub import realtime_hub
 
 logger = logging.getLogger(__name__)
 
@@ -527,84 +529,169 @@ class VolumeSurgeEngine:
         self._quote_fetcher = quote_fetcher
         self._http = ThreadLocalHttpClient(pool_size=6, default_timeout=5.0)
         self._quotes_lock = threading.Lock()
-        self._quotes_cache: Dict[str, Any] = {"ts": 0.0, "data": {}}
+        self._quotes_cache: Dict[str, Any] = {"ts": 0.0, "data": {}, "version": 0}
+        self._quotes_refreshing = False
+        self._quotes_event: Optional[threading.Event] = None
+        self._quotes_snapshot_path = os.path.join(
+            os.path.dirname(os.path.abspath(__file__)), "cache", "live", "volume_surge_quotes.json"
+        )
+        self._scan_cache_lock = threading.Lock()
+        self._scan_cache: OrderedDict[Tuple[Any, ...], Dict[str, Any]] = OrderedDict()
         self._bt_lock = threading.Lock()
         self._bt_cache: OrderedDict[Tuple[Any, ...], Dict[str, Any]] = OrderedDict()
+        if self._quote_fetcher is None:
+            self._hydrate_quotes_snapshot()
 
-    def _fetch_tencent_batch_quotes(self, codes: List[str]) -> Dict[str, Dict[str, Any]]:
-        """批量拉取腾讯完整实时快照 (每批60只, trust_env=False, 限流保护)"""
-        if not codes:
-            return {}
-        now_ts = time.time()
-        with self._quotes_lock:
-            if self._quotes_cache["data"] and (now_ts - self._quotes_cache["ts"] < LIVE_QUOTES_TTL_SEC):
-                return self._quotes_cache["data"]
+    def _hydrate_quotes_snapshot(self) -> None:
+        if not os.path.exists(self._quotes_snapshot_path):
+            return
+        try:
+            if (time.time() - os.path.getmtime(self._quotes_snapshot_path)) > 7 * 86400:
+                return
+            import json as _json
+            with open(self._quotes_snapshot_path, "r", encoding="utf-8") as fh:
+                data = _json.load(fh)
+            if isinstance(data, dict) and data:
+                # ts=0.0 标记冷启动磁盘旧报价：首次进放量 Tab 毫秒秒返并后台单飞刷新最新 800 股报价
+                self._quotes_cache = {"ts": 0.0, "data": data, "version": 1}
+        except Exception:
+            pass
 
+    def _save_quotes_snapshot(self, data: Dict[str, Dict[str, Any]]) -> None:
+        if not data:
+            return
+        try:
+            atomic_write_json(self._quotes_snapshot_path, data, ensure_ascii=False)
+        except Exception as exc:
+            logger.debug("volume_surge quotes snapshot save failed: %s", exc)
+
+    def _fetch_tencent_batch_quotes_live(self, codes: List[str]) -> Dict[str, Dict[str, Any]]:
         chunks = [codes[i : i + 60] for i in range(0, len(codes), 60)]
         results: Dict[str, Dict[str, Any]] = {}
         res_lock = threading.Lock()
+        prio = get_request_priority()
 
         def _fetch_chunk(chunk: List[str]) -> None:
-            syms = ",".join(_symbol_prefix(c) for c in chunk)
-            url = f"http://qt.gtimg.cn/q={syms}"
-            try:
-                text = self._http.get_text(url, timeout=5.0, encoding="gbk", attempts=1)
-                if not text:
-                    return
-                local_map: Dict[str, Dict[str, Any]] = {}
-                for line in text.strip().split(";"):
-                    if "~" not in line:
-                        continue
-                    parts = line.split("~")
-                    if len(parts) < 39:
-                        continue
-                    code = _norm_code(parts[2])
-                    price = _f(parts[3])
-                    prev_close = _f(parts[4])
-                    open_p = _f(parts[5])
-                    vol_hands = _f(parts[6])
-                    high_p = _f(parts[33])
-                    low_p = _f(parts[34])
-                    amt_wan = _f(parts[37])
-                    turnover = _f(parts[38])
-                    raw_dt = str(parts[30] or "")
-                    snap_date = f"{raw_dt[:4]}-{raw_dt[4:6]}-{raw_dt[6:8]}" if len(raw_dt) >= 8 and raw_dt[:8].isdigit() else None
-                    if not code or price is None or price <= 0:
-                        continue
-                    if open_p is None or open_p <= 0:
-                        continue
-                    vol_shares = (vol_hands or 0.0) * 100.0
-                    amt_yuan = (amt_wan or 0.0) * 10000.0
-                    if vol_shares <= 0:
-                        continue
-                    chg_pct = ((price / prev_close) - 1.0) * 100.0 if (prev_close and prev_close > 0) else 0.0
-                    local_map[code] = {
-                        "code": code,
-                        "name": str(parts[1] or "").strip(),
-                        "price": price,
-                        "prev_close": prev_close or price,
-                        "open": open_p,
-                        "high": high_p if (high_p and high_p > 0) else max(open_p, price),
-                        "low": low_p if (low_p and low_p > 0) else min(open_p, price),
-                        "volume": vol_shares,
-                        "amount": amt_yuan,
-                        "turnover": turnover,
-                        "change_pct": chg_pct,
-                        "date": snap_date,
-                    }
-                if local_map:
-                    with res_lock:
-                        results.update(local_map)
-            except Exception as e:
-                logger.debug("batch tencent quote chunk failed: %s", e)
+            with request_priority(prio):
+                syms = ",".join(_symbol_prefix(c) for c in chunk)
+                url = f"http://qt.gtimg.cn/q={syms}"
+                try:
+                    text = self._http.get_text(url, timeout=5.0, encoding="gbk", attempts=1)
+                    if not text:
+                        return
+                    local_map: Dict[str, Dict[str, Any]] = {}
+                    for line in text.strip().split(";"):
+                        if "~" not in line:
+                            continue
+                        parts = line.split("~")
+                        if len(parts) < 39:
+                            continue
+                        code = _norm_code(parts[2])
+                        price = _f(parts[3])
+                        prev_close = _f(parts[4])
+                        open_p = _f(parts[5])
+                        vol_hands = _f(parts[6])
+                        high_p = _f(parts[33])
+                        low_p = _f(parts[34])
+                        amt_wan = _f(parts[37])
+                        turnover = _f(parts[38])
+                        raw_dt = str(parts[30] or "")
+                        snap_date = f"{raw_dt[:4]}-{raw_dt[4:6]}-{raw_dt[6:8]}" if len(raw_dt) >= 8 and raw_dt[:8].isdigit() else None
+                        if not code or price is None or price <= 0:
+                            continue
+                        if open_p is None or open_p <= 0:
+                            continue
+                        vol_shares = (vol_hands or 0.0) * 100.0
+                        amt_yuan = (amt_wan or 0.0) * 10000.0
+                        if vol_shares <= 0:
+                            continue
+                        chg_pct = ((price / prev_close) - 1.0) * 100.0 if (prev_close and prev_close > 0) else 0.0
+                        local_map[code] = {
+                            "code": code,
+                            "name": str(parts[1] or "").strip(),
+                            "price": price,
+                            "prev_close": prev_close or price,
+                            "open": open_p,
+                            "high": high_p if (high_p and high_p > 0) else max(open_p, price),
+                            "low": low_p if (low_p and low_p > 0) else min(open_p, price),
+                            "volume": vol_shares,
+                            "amount": amt_yuan,
+                            "turnover": turnover,
+                            "change_pct": chg_pct,
+                            "date": snap_date,
+                        }
+                    if local_map:
+                        with res_lock:
+                            results.update(local_map)
+                except Exception as e:
+                    logger.debug("batch tencent quote chunk failed: %s", e)
 
         with ThreadPoolExecutor(max_workers=4) as pool:
             list(pool.map(_fetch_chunk, chunks))
 
         if results:
             with self._quotes_lock:
-                self._quotes_cache = {"ts": time.time(), "data": results}
+                ver = int(self._quotes_cache.get("version", 0)) + 1
+                self._quotes_cache = {"ts": time.time(), "data": results, "version": ver}
+            self._save_quotes_snapshot(results)
+            realtime_hub.publish("volume_surge")
         return results
+
+    def _fetch_tencent_batch_quotes(self, codes: List[str], force: bool = False) -> Dict[str, Dict[str, Any]]:
+        """批量拉取腾讯完整实时快照 (每批60只, SWR + Single-Flight 非阻塞刷新)"""
+        if not codes:
+            return {}
+        now_ts = time.time()
+        stale_data = None
+        need_bg = False
+        wait_ev: Optional[threading.Event] = None
+        my_ev: Optional[threading.Event] = None
+        with self._quotes_lock:
+            cached_data = self._quotes_cache.get("data") or {}
+            if not force and cached_data:
+                if (now_ts - self._quotes_cache["ts"]) < LIVE_QUOTES_TTL_SEC:
+                    return cached_data
+                stale_data = cached_data
+                if not self._quotes_refreshing:
+                    self._quotes_refreshing = True
+                    need_bg = True
+            elif self._quotes_refreshing and self._quotes_event is not None:
+                wait_ev = self._quotes_event
+            else:
+                self._quotes_refreshing = True
+                my_ev = threading.Event()
+                self._quotes_event = my_ev
+
+        if stale_data is not None:
+            if need_bg:
+                bg_codes = list(codes)
+
+                def _bg_quotes() -> None:
+                    try:
+                        with request_priority("background"):
+                            self._fetch_tencent_batch_quotes_live(bg_codes)
+                    finally:
+                        with self._quotes_lock:
+                            self._quotes_refreshing = False
+
+                threading.Thread(target=_bg_quotes, daemon=True, name="volume-surge-quotes-swr").start()
+            return stale_data
+
+        if wait_ev is not None:
+            wait_ev.wait(timeout=12.0)
+            with self._quotes_lock:
+                if self._quotes_cache.get("data"):
+                    return self._quotes_cache["data"]
+
+        try:
+            return self._fetch_tencent_batch_quotes_live(codes)
+        finally:
+            if my_ev is not None:
+                with self._quotes_lock:
+                    self._quotes_refreshing = False
+                    if self._quotes_event is my_ev:
+                        self._quotes_event = None
+                my_ev.set()
 
     def _get_live_quotes_and_meta(self, codes: List[str]) -> Tuple[Dict[str, Dict[str, Any]], Dict[str, Dict[str, Any]]]:
         """获取实时快照 + 行业/名称元数据"""
@@ -753,6 +840,22 @@ class VolumeSurgeEngine:
             is_projected = bool(use_projected and prog_info["is_intraday"])
             snap_dates = [q.get("date") for q in quotes.values() if q.get("date")]
             asof_date = max(snap_dates) if snap_dates else dates_cut[-1]
+
+        # 同参数 + 同报价版本 + 同折算进度命中轻量内存缓存（<1ms 秒返，跳过 800 股循环重算）
+        scan_cache_key = None
+        if self._quote_fetcher is None and now_dt is None:
+            with self._quotes_lock:
+                q_ver = int(self._quotes_cache.get("version", 0))
+            scan_cache_key = (
+                bundle["sig"], q_ver, td or "live", round(mult, 2), rec_days, base, md,
+                stg_filter, round(min_amt_yi, 2), bool(use_projected), bool(exclude_limit_up),
+                sort_key, lim, round(prog_info["progress"], 3) if is_projected else 1.0,
+            )
+            with self._scan_cache_lock:
+                cached_scan = self._scan_cache.get(scan_cache_key)
+                if cached_scan is not None:
+                    self._scan_cache.move_to_end(scan_cache_key)
+                    return cached_scan
 
         progress_factor = prog_info["progress"] if is_projected else 1.0
         min_amt_yuan = min_amt_yi * 1e8
@@ -981,7 +1084,7 @@ class VolumeSurgeEngine:
         }
         filtered.sort(key=sort_map[sort_key], reverse=True)
 
-        return {
+        out_payload = {
             "available": True,
             "asof_date": asof_date,
             "is_replay": is_replay,
@@ -997,6 +1100,13 @@ class VolumeSurgeEngine:
             "items": filtered[:lim],
             "disclaimer": "异常放量突击选股基于客观量价规则与位置分位筛选，0~100结构分非未来涨跌概率，请结合防守位严控回撤。",
         }
+        if scan_cache_key is not None:
+            with self._scan_cache_lock:
+                self._scan_cache[scan_cache_key] = out_payload
+                self._scan_cache.move_to_end(scan_cache_key)
+                while len(self._scan_cache) > 24:
+                    self._scan_cache.popitem(last=False)
+        return out_payload
 
     def warm_default(self) -> None:
         """启动后台预热默认参数扫描与回测缓存，确保首次切换至放量选股 Tab 秒开。"""

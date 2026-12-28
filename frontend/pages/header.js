@@ -4,7 +4,9 @@
 import { escapeHtml } from "../core/format.js";
 import { handleUnauthorized } from "../core/api.js";
 import { store, emit, on, navigateToStock, navigateToMacroIndex, setSelectedDate } from "../core/store.js";
+import { rememberStockList, resolveStockName } from "../core/stock_meta.js";
 import { registerGlobal } from "../core/poller.js";
+import { subscribeChannel } from "../core/realtime.js";
 import { initGlobalWatchlist } from "../core/watchlist.js";
 
 let marketIndicesLoading = false;
@@ -13,6 +15,8 @@ let tradingDatesLoading = false;
 let headerMounted = false;
 let dateDocClickBound = false;
 let lastGlobalStyleData = null;
+let lastIndicesSig = "";
+let lastGlobalStyleSig = "";
 
 export function syncDateBarUI() {
     const btn = document.getElementById("globalDateBtn");
@@ -126,6 +130,9 @@ export async function loadMarketIndices() {
         if (!res.ok) return;
         const json = await res.json();
         if (json.data) {
+            const sig = JSON.stringify(json.data.map(x => [x.name, x.price, x.change_pct]));
+            if (sig === lastIndicesSig) return;
+            lastIndicesSig = sig;
             const container = document.getElementById("marketTicker");
             if (!container) return;
             container.innerHTML = json.data.map(idx => {
@@ -212,7 +219,15 @@ export async function loadGlobalStyleBar() {
         if (!res.ok) return;
         const json = await res.json();
         if (json?.status === "success" && json.data) {
-            renderGlobalStyleBar(json.data);
+            const sig = JSON.stringify([
+                json.data.style_compare?.spread_pct,
+                (json.data.global_indices || []).map(x => [x.symbol, x.price, x.change_pct]),
+                (json.data.defense_indices || []).map(x => [x.symbol, x.price, x.change_pct]),
+            ]);
+            if (sig !== lastGlobalStyleSig) {
+                lastGlobalStyleSig = sig;
+                renderGlobalStyleBar(json.data);
+            }
         }
     } catch (e) {
         console.warn("Failed to load global style bar", e);
@@ -327,8 +342,9 @@ export function mountHeader() {
                 const res = await fetch(`/api/stock/list?query=${encodeURIComponent(val)}`);
                 const json = await res.json();
                 if (json.data && json.data.length > 0 && searchDropdown) {
+                    rememberStockList(json.data);
                     searchDropdown.innerHTML = json.data.slice(0, 8).map(s => `
-                        <div class="search-item" data-code="${escapeHtml(s.code)}">
+                        <div class="search-item" data-code="${escapeHtml(s.code)}" data-name="${escapeHtml(s.name || "")}">
                             <span><strong>${escapeHtml(s.code)}</strong> ${escapeHtml(s.name)}</span>
                             <span style="color: ${s.change_pct >= 0 ? "#e11d48" : "#059669"}">${Number(s.price).toFixed(2)} (${s.change_pct > 0 ? "+" : ""}${Number(s.change_pct)}%)</span>
                         </div>
@@ -347,9 +363,10 @@ export function mountHeader() {
         const item = e.target.closest(".search-item");
         if (item) {
             const code = item.dataset.code;
+            const nm = item.dataset.name || resolveStockName(code);
             if (searchInput) searchInput.value = "";
             searchDropdown.style.display = "none";
-            if (code) navigateToStock(code);
+            if (code) navigateToStock(code, { name: nm });
         }
     });
 
@@ -474,10 +491,13 @@ export function mountHeader() {
     });
 
     syncDateBarUI();
-    loadTradingDates();
     loadMarketIndices();
-    loadGlobalStyleBar();
+    // 首屏非关键请求错峰拉取，保证大盘主屏首包 0 排队
+    setTimeout(() => loadTradingDates(), 120);
+    setTimeout(() => loadGlobalStyleBar(), 180);
     initGlobalWatchlist();
+    subscribeChannel("indices", () => loadMarketIndices(), { debounceMs: 200 });
+    subscribeChannel("global_style", () => loadGlobalStyleBar(), { debounceMs: 250 });
     registerGlobal("marketIndices", loadMarketIndices, 30000);
     registerGlobal("globalStyleBar", loadGlobalStyleBar, 30000);
 }

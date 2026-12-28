@@ -4,8 +4,10 @@
 import { store, emit } from "../../core/store.js";
 import { getChart, resizeCharts } from "../../core/charts.js";
 import { registerWorkspace } from "../../core/poller.js";
+import { subscribeChannel } from "../../core/realtime.js";
 import {
     loadMacroIndexAnalysis,
+    abortMacroPanelRequest,
     renderMacroAnalysis,
     renderMacroHeader,
     renderMacroConclusion,
@@ -16,11 +18,12 @@ import {
     bindMacroScaleButtons,
 } from "../../core/macro_panel.js";
 import { macroTemplate } from "./template.js";
-import { loadIceRebound, renderIcePanel } from "./ice_panel.js";
-import { loadResonanceData, renderResonancePanel, renderMacroResonanceLink } from "./resonance_view.js";
-import { loadReboundPicks, renderReboundPicks, bindReboundPicksEvents } from "./rebound_picks.js";
+import { loadIceRebound, abortIceRequest, renderIcePanel } from "./ice_panel.js";
+import { loadResonanceData, abortResonanceRequest, renderResonancePanel, renderMacroResonanceLink } from "./resonance_view.js";
+import { loadReboundPicks, abortReboundPicksRequest, renderReboundPicks, bindReboundPicksEvents } from "./rebound_picks.js";
 import {
     loadVolumePulseData,
+    abortVolumePulseRequest,
     renderVolumePulsePanel,
     renderPulseDualChart,
     resizeVolumePulseChart,
@@ -28,6 +31,7 @@ import {
 } from "./volume_pulse_view.js";
 import {
     loadBottomSignalData,
+    abortBottomSignalRequest,
     renderBottomSignalPanel,
     renderMacroBottomLink,
     bindBottomSignalEvents,
@@ -206,8 +210,40 @@ export function mount(rootEl) {
 
     registerWorkspace("index", () => {
         if (store.selectedDate) return;
-        loadIceRebound(store.currentMacroSymbol);
+        loadIceRebound(store.currentMacroSymbol, { silent: true });
     }, 120000, "index:ice120s");
+
+    // SSE 实时推送接力：后台刷完最新快照时仅在当前页签激活且非历史回放时静默秒更
+    subscribeChannel("macro:*", (ev) => {
+        if (store.activeTab !== "index" || store.selectedDate) return;
+        if ((store.macroSubView || "single") !== "single") return;
+        const ch = String(ev?.channel || "");
+        if (ch === `macro:${store.currentMacroSymbol}` || ch === "macro") {
+            loadMacroIndexAnalysis(store.currentMacroSymbol, { panel: CN_MACRO_PANEL, silent: true });
+        }
+    });
+    subscribeChannel("ice:*", (ev) => {
+        if (store.activeTab !== "index" || store.selectedDate) return;
+        if ((store.macroSubView || "single") !== "single") return;
+        const ch = String(ev?.channel || "");
+        if (ch === `ice:${store.currentMacroSymbol}` || ch === "ice") {
+            loadIceRebound(store.currentMacroSymbol, { silent: true });
+        }
+    });
+    subscribeChannel(["resonance", "rebound_picks"], (ev) => {
+        if (store.activeTab !== "index" || store.selectedDate) return;
+        if (store.macroSubView !== "resonance") return;
+        if (ev?.channel === "rebound_picks") loadReboundPicks({ silent: true });
+        else loadResonanceData({ silent: true });
+    });
+    subscribeChannel("volume_pulse", () => {
+        if (store.activeTab !== "index" || store.selectedDate) return;
+        if (store.macroSubView === "volume_pulse") loadVolumePulseData({ silent: true });
+    });
+    subscribeChannel("bottom_signal", () => {
+        if (store.activeTab !== "index" || store.selectedDate) return;
+        if (store.macroSubView === "bottom") loadBottomSignalData({ silent: true });
+    });
 
     return mountedEl;
 }
@@ -245,7 +281,14 @@ export function onDateChange(date) {
     loadBottomSignalData({ date });
 }
 
-export function onLeave() {}
+export function onLeave() {
+    abortMacroPanelRequest(CN_MACRO_PANEL);
+    abortIceRequest();
+    abortResonanceRequest();
+    abortReboundPicksRequest();
+    abortVolumePulseRequest();
+    abortBottomSignalRequest();
+}
 
 export {
     loadMacroIndexAnalysis,

@@ -2,40 +2,47 @@
  * 个股量化分析与选股雷达池工作区
  */
 import { escapeHtml, formatCodeBadge } from "../../core/format.js";
-import { createRequestGuard } from "../../core/api.js";
+import { createAbortableGuard, isAbortError } from "../../core/api.js";
 import { getOrInitChart, resizeCharts } from "../../core/charts.js";
-import { fetchStockAnalysisCached, buildStockKlineMarkings } from "../../core/stock_analysis_cache.js";
+import {
+    BUILTIN_STOCK_NAMES,
+    normalizeStockCode,
+    resolveStockName,
+    resolveStockIndustry,
+    rememberStockName,
+    rememberStockList,
+    isPlaceholderStockName,
+} from "../../core/stock_meta.js";
+import {
+    fetchStockAnalysisCached,
+    peekStockAnalysisCache,
+    buildStockKlineMarkings,
+} from "../../core/stock_analysis_cache.js";
 import { buildWaveChartOverlays, renderWaveBannerHtml } from "../../core/wave_chart.js";
 import {
     isCnTradingHoursNow,
     fetchIntradayT,
+    peekIntradayTCache,
     renderIntradayTChart,
     renderIntradayTEnvHtml,
     renderIntradayTSignalsHtml,
 } from "../../core/intraday_t_chart.js";
-import { store, on, navigateTo, navigateToMacroSubView, returnToOriginWorkspace } from "../../core/store.js";
+import { store, on, emit, navigateTo, navigateToMacroSubView, returnToOriginWorkspace } from "../../core/store.js";
 import { registerWorkspace } from "../../core/poller.js";
+import { subscribeChannel } from "../../core/realtime.js";
 import { toggleWatchlistStock, isInWatchlist, onWatchlistChange } from "../../core/watchlist.js";
 import { stockTemplate } from "./template.js";
 
-export const STOCK_NAMES = {
-    "600519": "贵州茅台", "300750": "宁德时代", "300308": "中际旭创", "002594": "比亚迪",
-    "300033": "同花顺", "601127": "赛力斯", "002475": "立讯精密", "600900": "长江电力",
-    "601318": "中国平安", "000858": "五粮液", "300059": "东方财富", "002230": "科大讯飞",
-    "601899": "紫金矿业", "600036": "招商银行", "603259": "药明康德", "002415": "海康威视",
-    "300274": "阳光电源", "002460": "赣锋锂业", "600418": "江淮汽车", "300418": "昆仑万维",
-    "601138": "工业富联", "600111": "北方稀土", "000333": "美的集团", "600030": "中信证券",
-    "002241": "歌尔股份", "603993": "洛阳钼业", "300124": "汇川技术", "601988": "中国银行",
-    "600050": "中国联通", "000001": "平安银行", "601857": "中国石油", "601288": "农业银行",
-    "600028": "中国石化", "000002": "万科A", "600276": "恒瑞医药", "601012": "隆基绿能",
-    "300760": "迈瑞医疗", "601668": "中国建筑", "601398": "工商银行", "600019": "宝钢股份",
-};
+export const STOCK_NAMES = BUILTIN_STOCK_NAMES;
 
-const stockGuard = createRequestGuard();
+const stockGuard = createAbortableGuard();
+const smartMoneyGuard = createAbortableGuard();
 let screenerPollPending = false;
 let screenerLastSig = null;
 let mountedEl = null;
 let userPickedPeriod = false;
+let lastLoadedPeriod = null;
+let lastLoadFailed = false;
 
 const layers = {
     support: true,
@@ -63,11 +70,127 @@ function syncStockOriginBar() {
     const ori = store.lastNonStockOrigin;
     if (ori && ori.tabKey && ori.tabKey !== "stock") {
         btn.textContent = `← 返回${ori.label || "上一页"}`;
-        if (tip) tip.textContent = `当前来自「${ori.label || "来源页"}」，点此一键直达原位置（浏览器后退可逐只回退）`;
+        if (tip) {
+            tip.textContent = ori.sourceCode
+                ? `来自「${ori.label || "来源页"}」(${ori.sourceCode})，点击一键直达原位置并高亮锚点`
+                : `当前来自「${ori.label || "来源页"}」，点此一键直达原位置（浏览器后退可逐级回退）`;
+        }
         bar.style.display = "flex";
     } else {
-        bar.style.display = "none";
+        btn.textContent = "← 返回大盘研判";
+        if (tip) tip.textContent = "当前为直达链接打开，点击返回默认工作区";
+        bar.style.display = "flex";
     }
+}
+
+function setStockLoadingMask(visible, text = "正在同步个股 K 线与多维结构位...") {
+    const mask = document.getElementById("stockChartLoadingMask");
+    if (!mask) return;
+    if (text) mask.textContent = text;
+    mask.style.display = visible ? "flex" : "none";
+}
+
+function showStockStatusBanner(tone, message, opts = {}) {
+    const banner = document.getElementById("stockStatusBanner");
+    if (!banner) return;
+    if (!message) {
+        banner.style.display = "none";
+        banner.innerHTML = "";
+        return;
+    }
+    const actions = [];
+    if (opts.showSwitchDaily) {
+        actions.push(`<button type="button" class="ssb-btn" data-stock-switch-daily="1">切换日K线</button>`);
+    }
+    if (opts.showRetry !== false) {
+        actions.push(`<button type="button" class="ssb-btn primary" data-stock-retry="1">↻ 重试</button>`);
+    }
+    banner.className = `stock-status-banner tone-${escapeHtml(tone || "warn")}`;
+    banner.innerHTML = `<span class="ssb-text">${escapeHtml(message)}</span><div class="ssb-actions">${actions.join("")}</div>`;
+    banner.style.display = "flex";
+}
+
+function clearStockStatusBanner() {
+    showStockStatusBanner("", "");
+}
+
+function paintStockChartMessage(message) {
+    const { klineChartInst } = getStockCharts();
+    if (!klineChartInst) return;
+    klineChartInst.setOption({
+        backgroundColor: "transparent",
+        animation: false,
+        xAxis: { show: false },
+        yAxis: { show: false },
+        series: [],
+        graphic: [{
+            type: "text",
+            left: "center",
+            top: "middle",
+            style: { text: message || "暂无图表数据", fill: "#64748b", fontSize: 13, fontWeight: 600, align: "center" },
+        }],
+    }, true);
+}
+
+function resetStockViewForTransition(cleanCode, meta = {}, dateStr = null) {
+    const set = (id, v) => { const el = document.getElementById(id); if (el) el.innerText = v; };
+    const knownName = resolveStockName(cleanCode, meta?.name || "");
+    const knownInd = resolveStockIndustry(cleanCode, meta?.industry || "");
+    set("stockTitle", knownName || `代码 ${cleanCode}`);
+    set("stockCodeBadge", formatCodeBadge(cleanCode));
+    set("stockIndustryBadge", dateStr ? `⏪ 回放 ${dateStr} · ${knownInd || "同步中"}` : (knownInd || (knownName ? "同步中…" : "名称同步中…")));
+
+    const priceEl = document.getElementById("currentPrice");
+    if (priceEl) { priceEl.innerText = "--"; priceEl.style.color = "#64748b"; }
+    const chgEl = document.getElementById("changePct");
+    if (chgEl) {
+        chgEl.innerText = "--%";
+        chgEl.className = "change-pct-badge";
+        chgEl.style.background = "#f1f5f9";
+        chgEl.style.color = "#64748b";
+    }
+    set("metricTurnover", "--%");
+    set("metricProfitRatio", "--%");
+    set("metricConc90", "--%");
+    set("metricWeeklyTrend", "--");
+
+    const atlasBadge = document.getElementById("stockAtlasBadge");
+    if (atlasBadge) atlasBadge.style.display = "none";
+    const layerAtlasWrap = document.getElementById("layerAtlasWrap");
+    if (layerAtlasWrap) layerAtlasWrap.style.display = "none";
+    const waveBanner = document.getElementById("stockWaveBanner");
+    if (waveBanner) waveBanner.style.display = "none";
+    const smCard = document.getElementById("stockSmartMoneyCard");
+    if (smCard) { smCard.style.display = "none"; smCard.innerHTML = ""; }
+    const envBar = document.getElementById("intradayTEnvBar");
+    if (envBar) envBar.innerHTML = "";
+    const sigCard = document.getElementById("intradayTSignalsCard");
+    if (sigCard) sigCard.innerHTML = "";
+    const levelsGrid = document.getElementById("levelsGrid");
+    if (levelsGrid) levelsGrid.innerHTML = '<div style="color:#64748b;font-size:12px;padding:12px;">正在计算多维支撑压力位...</div>';
+
+    set("bullishProbNum", "--");
+    set("signalTitle", "正在计算中...");
+    set("signalDesc", `正在拉取 ${knownName || cleanCode} 行情与多维技术特征`);
+    set("htWin5d", "--");
+    set("htWin10d", "--");
+    set("htWin20d", "--");
+    set("planEntry", "--");
+    set("planTp1", "--");
+    set("planSl", "--");
+    set("planRr", "--");
+    set("planPeriod", "--");
+    const { chipsChartInst } = getStockCharts();
+    if (chipsChartInst) chipsChartInst.clear?.();
+    syncStockWatchlistBtn(cleanCode);
+}
+
+function scheduleStockChartsResize() {
+    const run = () => resizeCharts(["klineChart", "chipsChart", "probGaugeChart", "radarChart"]);
+    if (typeof requestAnimationFrame === "function") {
+        requestAnimationFrame(() => requestAnimationFrame(run));
+    }
+    setTimeout(run, 80);
 }
 
 function getStockCharts() {
@@ -101,94 +224,175 @@ function syncPeriodUi(period) {
 }
 
 export async function loadStockAnalysis(code, period = store.currentPeriod, autoScroll = true, opts = {}) {
-    const requestId = stockGuard.next();
+    const cleanCode = normalizeStockCode(code);
+    if (!cleanCode) return;
+    if (opts?.meta?.name || opts?.meta?.industry) {
+        rememberStockName(cleanCode, opts.meta.name || "", opts.meta.industry || "");
+    }
+    const { token: requestId, signal } = stockGuard.next();
     const dateStr = opts && opts.date !== undefined ? opts.date : store.selectedDate;
-    try {
-        store.currentStockCode = code;
-        store.currentPeriod = period;
-        syncPeriodUi(period);
+    const targetPeriod = period === "weekly" ? "weekly" : (period === "intraday_t" ? "intraday_t" : "daily");
+    const prevData = store.currentStockData;
+    const prevCode = normalizeStockCode(prevData?.code || "");
+    const prevDate = prevData?.is_replay ? (prevData.asof_date || null) : null;
+    const isSameLoaded = prevCode === cleanCode && prevDate === (dateStr || null);
 
-        if (period === "intraday_t") {
-            const [tData, dailyData] = await Promise.all([
-                fetchIntradayT(code, dateStr, { force: !!opts.force }).catch(err => ({ available: false, message: err?.message || "分时数据加载失败" })),
-                (store.currentStockData && store.currentStockData.code === code && (store.currentStockData.asof_date || null) === (dateStr || null))
-                    ? Promise.resolve(store.currentStockData)
-                    : fetchStockAnalysisCached(code, "daily", dateStr).catch(() => null),
-            ]);
+    try {
+        store.currentStockCode = cleanCode;
+        store.currentPeriod = targetPeriod;
+        syncPeriodUi(targetPeriod);
+        clearStockStatusBanner();
+
+        // 若目标股票已不在当前画面上，先尝试本地缓存 0ms 瞬显；否则立即清空上一只股票的残留视觉，杜绝错配！
+        if (!isSameLoaded) {
+            smartMoneyGuard.abort();
+            const instantDaily = peekStockAnalysisCache(cleanCode, targetPeriod === "weekly" ? "weekly" : "daily", dateStr);
+            if (instantDaily) {
+                store.currentStockData = instantDaily;
+                renderStockSummary(instantDaily);
+                renderPredictionAndPlan(instantDaily);
+                renderLevelsMatrix(instantDaily.clustered_levels);
+                if (targetPeriod !== "intraday_t") {
+                    renderKlineAndSubchart(instantDaily);
+                    renderChipsDistribution(instantDaily.chips, instantDaily.price);
+                }
+            } else {
+                store.currentStockData = null;
+                resetStockViewForTransition(cleanCode, opts?.meta, dateStr);
+            }
+        }
+
+        if (targetPeriod === "intraday_t") {
+            const cachedT = !opts.force ? peekIntradayTCache(cleanCode, dateStr) : null;
+            if (!cachedT) {
+                setStockLoadingMask(true, `正在同步 ${resolveStockName(cleanCode, opts?.meta?.name) || cleanCode} 分时做T与日线结构...`);
+            }
+            const dailyPromise = (store.currentStockData && normalizeStockCode(store.currentStockData.code) === cleanCode && ((store.currentStockData.is_replay ? store.currentStockData.asof_date : null) || null) === (dateStr || null))
+                ? Promise.resolve(store.currentStockData)
+                : fetchStockAnalysisCached(cleanCode, "daily", dateStr, { force: !!opts.force, signal }).catch(() => null);
+            const tPromise = cachedT
+                ? Promise.resolve(cachedT)
+                : fetchIntradayT(cleanCode, dateStr, { force: !!opts.force, signal }).catch(err => {
+                    if (isAbortError(err)) throw err;
+                    return { available: false, message: err?.message || "分时数据加载失败" };
+                });
+
+            const [tData, dailyData] = await Promise.all([tPromise, dailyPromise]);
             if (!stockGuard.isLatest(requestId)) return;
             if ((store.selectedDate || null) !== (dateStr || null)) return;
 
-            if (dailyData) {
+            setStockLoadingMask(false);
+            lastLoadFailed = false;
+            lastLoadedPeriod = "intraday_t";
+
+            if (dailyData && normalizeStockCode(dailyData.code) === cleanCode) {
                 store.currentStockData = dailyData;
                 renderStockSummary(dailyData);
                 renderPredictionAndPlan(dailyData);
                 renderLevelsMatrix(dailyData.clustered_levels);
+                loadStockSmartMoney(cleanCode, dateStr, requestId, !!opts.force);
+            } else if (!store.currentStockData) {
+                const knownName = resolveStockName(cleanCode, tData?.name || opts?.meta?.name || "");
+                const titleEl = document.getElementById("stockTitle");
+                if (titleEl && knownName) titleEl.innerText = knownName;
             }
             const envBar = document.getElementById("intradayTEnvBar");
             const sigCard = document.getElementById("intradayTSignalsCard");
             if (envBar) envBar.innerHTML = renderIntradayTEnvHtml(tData);
             if (sigCard) sigCard.innerHTML = renderIntradayTSignalsHtml(tData);
+            if (!tData?.available) {
+                showStockStatusBanner("warn", tData?.message || "当前标的暂无可用分时数据", { showSwitchDaily: true });
+            }
             const { klineChartInst } = getStockCharts();
             if (klineChartInst) {
                 klineChartInst.resize();
                 renderIntradayTChart(klineChartInst, tData, { compact: false });
             }
+            scheduleStockChartsResize();
             if (autoScroll && typeof window !== "undefined") {
                 window.scrollTo({ top: 0, behavior: "smooth" });
             }
             return;
         }
 
-        const data = await fetchStockAnalysisCached(code, period, dateStr, { force: !!opts.force });
+        const cachedMain = !opts.force ? peekStockAnalysisCache(cleanCode, targetPeriod, dateStr) : null;
+        if (!cachedMain) {
+            setStockLoadingMask(true, `正在加载 ${resolveStockName(cleanCode, opts?.meta?.name) || cleanCode} ${targetPeriod === "weekly" ? "周K" : "日K"}量化分析...`);
+        }
+
+        const data = cachedMain || await fetchStockAnalysisCached(cleanCode, targetPeriod, dateStr, { force: !!opts.force, signal });
         if (!stockGuard.isLatest(requestId)) return;
         if ((store.selectedDate || null) !== (dateStr || null)) return;
+        setStockLoadingMask(false);
         if (!data) {
-            if (typeof alert === "function") alert(dateStr ? `未能获取 ${code} 截至 ${dateStr} 的历史K线数据` : "未能获取股票数据，请检查代码是否正确（如 600519 或 300033）");
+            lastLoadFailed = true;
+            showStockStatusBanner("error", dateStr ? `未能获取 ${cleanCode} 截至 ${dateStr} 的历史K线数据` : `未能获取 ${cleanCode} 股票数据，请检查代码是否正确`);
+            paintStockChartMessage("暂无可用 K 线数据，请点击上方重试");
             return;
         }
 
+        lastLoadFailed = false;
+        lastLoadedPeriod = targetPeriod;
         store.currentStockData = data;
         renderStockSummary(data);
         renderKlineAndSubchart(data);
         renderChipsDistribution(data.chips, data.price);
         renderPredictionAndPlan(data);
         renderLevelsMatrix(data.clustered_levels);
-        loadStockSmartMoney(code, dateStr, requestId, !!opts.force);
+        loadStockSmartMoney(cleanCode, dateStr, requestId, !!opts.force);
+        scheduleStockChartsResize();
 
         if (autoScroll && typeof window !== "undefined") {
             window.scrollTo({ top: 0, behavior: "smooth" });
         }
     } catch (e) {
-        if (e?.payload && typeof alert === "function") {
-            alert(dateStr ? `未能获取 ${code} 截至 ${dateStr} 的历史K线数据` : "未能获取股票数据，请检查代码是否正确（如 600519 或 300033）");
+        if (isAbortError(e)) return;
+        if (!stockGuard.isLatest(requestId)) return;
+        setStockLoadingMask(false);
+        lastLoadFailed = true;
+        const msg = e?.message || (dateStr ? `未能获取 ${cleanCode} 截至 ${dateStr} 的历史K线数据` : `未能获取 ${cleanCode} 股票数据，请检查代码是否正确`);
+        showStockStatusBanner("error", msg, { showRetry: true, showSwitchDaily: targetPeriod === "intraday_t" });
+        if (!store.currentStockData || normalizeStockCode(store.currentStockData.code) !== cleanCode) {
+            paintStockChartMessage(msg);
         }
         console.error("Error loading stock analysis", e);
     }
 }
 
 export function renderStockSummary(data) {
+    if (!data || typeof data !== "object") return;
     const set = (id, v) => { const el = document.getElementById(id); if (el) el.innerText = v; };
-    set("stockTitle", data.name);
-    set("stockCodeBadge", formatCodeBadge(data.code));
-    const industryBase = data.industry || "主板";
+    const code = normalizeStockCode(data.code || store.currentStockCode);
+    const resolvedName = resolveStockName(code, data.name);
+    if (resolvedName && !isPlaceholderStockName(resolvedName, code)) {
+        rememberStockName(code, resolvedName, data.industry || "");
+    }
+    set("stockTitle", resolvedName || (code ? `代码 ${code}` : "--"));
+    set("stockCodeBadge", formatCodeBadge(code));
+    const industryBase = resolveStockIndustry(code, data.industry) || "主板";
     set("stockIndustryBadge", data.is_replay && data.asof_date ? `⏪ 回放 ${data.asof_date} · ${industryBase}` : industryBase);
+
+    const priceNum = Number(data.price);
+    const hasPrice = data.price != null && Number.isFinite(priceNum);
+    const chgNum = Number(data.change_pct);
+    const hasChg = data.change_pct != null && Number.isFinite(chgNum);
+    const isUp = hasChg ? chgNum >= 0 : true;
 
     const priceEl = document.getElementById("currentPrice");
     const chgEl = document.getElementById("changePct");
-    const isUp = data.change_pct >= 0;
-
     if (priceEl) {
-        priceEl.innerText = data.price.toFixed(2);
-        priceEl.style.color = isUp ? "#e11d48" : "#059669";
+        priceEl.innerText = hasPrice ? priceNum.toFixed(2) : "--";
+        priceEl.style.color = hasPrice ? (isUp ? "#e11d48" : "#059669") : "#64748b";
     }
     if (chgEl) {
-        chgEl.innerText = `${isUp ? "+" : ""}${data.change_pct.toFixed(2)}%`;
-        chgEl.className = `change-pct-badge ${isUp ? "up" : "down"}`;
-        chgEl.style.background = isUp ? "rgba(225, 29, 72, 0.12)" : "rgba(5, 150, 105, 0.12)";
-        chgEl.style.color = isUp ? "#e11d48" : "#059669";
+        chgEl.innerText = hasChg ? `${isUp ? "+" : ""}${chgNum.toFixed(2)}%` : "--%";
+        chgEl.className = `change-pct-badge ${hasChg ? (isUp ? "up" : "down") : ""}`;
+        chgEl.style.background = hasChg ? (isUp ? "rgba(225, 29, 72, 0.12)" : "rgba(5, 150, 105, 0.12)") : "#f1f5f9";
+        chgEl.style.color = hasChg ? (isUp ? "#e11d48" : "#059669") : "#64748b";
     }
 
-    set("metricTurnover", data.turnover != null ? `${data.turnover.toFixed(2)}%` : "--%");
+    const turnNum = Number(data.turnover);
+    set("metricTurnover", data.turnover != null && Number.isFinite(turnNum) ? `${turnNum.toFixed(2)}%` : "--%");
     set("metricProfitRatio", data.chips?.profit_ratio != null ? `${data.chips.profit_ratio}%` : "--%");
     set("metricConc90", data.chips?.concentration_90 != null ? `${data.chips.concentration_90}%` : "--%");
     set("metricWeeklyTrend", data.prediction?.weekly_trend_text || "数据不足");
@@ -208,7 +412,7 @@ export function renderStockSummary(data) {
     if (layerAtlasWrap) {
         layerAtlasWrap.style.display = ac ? "inline-flex" : "none";
     }
-    syncStockWatchlistBtn(data.code);
+    syncStockWatchlistBtn(code);
 }
 
 export function renderKlineAndSubchart(data) {
@@ -619,18 +823,23 @@ export function renderLevelsMatrix(levels) {
                 <span>🟢 核心支撑价格带 (下探低吸防守)</span>
                 <span>共 ${supports.length} 级</span>
             </div>
-            ${supports.length === 0 ? '<div style="color: #64748b; font-size: 12px;">当前价下方暂未探测到密集支撑</div>' : supports.map(s => `
+            ${supports.length === 0 ? '<div style="color: #64748b; font-size: 12px;">当前价下方暂未探测到密集支撑</div>' : supports.map(s => {
+                const cp = Number(s?.center_price);
+                const rng = Array.isArray(s?.price_range) && s.price_range.length === 2 ? `[${s.price_range[0]} - ${s.price_range[1]}]` : "";
+                const stars = Math.max(0, Number(s?.stars) || 0);
+                const srcs = Array.isArray(s?.sources) ? s.sources : [];
+                return `
                 <div class="level-item-row s-item">
                     <div class="level-item-header">
-                        <span class="level-label" style="color: var(--neon-green)">${escapeHtml(s.label)} [${s.price_range[0]} - ${s.price_range[1]}]</span>
-                        <span class="level-price">${s.center_price.toFixed(2)}元</span>
-                        <span class="level-stars">${"⭐".repeat(s.stars)}</span>
+                        <span class="level-label" style="color: var(--neon-green)">${escapeHtml(s.label || "S")} ${escapeHtml(rng)}</span>
+                        <span class="level-price">${Number.isFinite(cp) ? cp.toFixed(2) + "元" : "--"}</span>
+                        <span class="level-stars">${"⭐".repeat(stars)}</span>
                     </div>
                     <div class="level-sources">
-                        ${s.sources.map(src => `<span class="source-tag">${escapeHtml(src)}</span>`).join("")}
+                        ${srcs.map(src => `<span class="source-tag">${escapeHtml(src)}</span>`).join("")}
                     </div>
-                </div>
-            `).join("")}
+                </div>`;
+            }).join("")}
         </div>
 
         <div class="level-column-card">
@@ -638,18 +847,23 @@ export function renderLevelsMatrix(levels) {
                 <span>🔴 核心压力价格带 (冲击冲高止盈)</span>
                 <span>共 ${resistances.length} 级</span>
             </div>
-            ${resistances.length === 0 ? '<div style="color: #64748b; font-size: 12px;">上方空间广阔，暂无强阻力阻碍</div>' : resistances.map(r => `
+            ${resistances.length === 0 ? '<div style="color: #64748b; font-size: 12px;">上方空间广阔，暂无强阻力阻碍</div>' : resistances.map(r => {
+                const cp = Number(r?.center_price);
+                const rng = Array.isArray(r?.price_range) && r.price_range.length === 2 ? `[${r.price_range[0]} - ${r.price_range[1]}]` : "";
+                const stars = Math.max(0, Number(r?.stars) || 0);
+                const srcs = Array.isArray(r?.sources) ? r.sources : [];
+                return `
                 <div class="level-item-row r-item">
                     <div class="level-item-header">
-                        <span class="level-label" style="color: var(--neon-red)">${escapeHtml(r.label)} [${r.price_range[0]} - ${r.price_range[1]}]</span>
-                        <span class="level-price">${r.center_price.toFixed(2)}元</span>
-                        <span class="level-stars">${"⭐".repeat(r.stars)}</span>
+                        <span class="level-label" style="color: var(--neon-red)">${escapeHtml(r.label || "R")} ${escapeHtml(rng)}</span>
+                        <span class="level-price">${Number.isFinite(cp) ? cp.toFixed(2) + "元" : "--"}</span>
+                        <span class="level-stars">${"⭐".repeat(stars)}</span>
                     </div>
                     <div class="level-sources">
-                        ${r.sources.map(src => `<span class="source-tag">${escapeHtml(src)}</span>`).join("")}
+                        ${srcs.map(src => `<span class="source-tag">${escapeHtml(src)}</span>`).join("")}
                     </div>
-                </div>
-            `).join("")}
+                </div>`;
+            }).join("")}
         </div>
     `;
 }
@@ -672,6 +886,7 @@ export async function loadScreenerResults(strategy = store.currentScreenerStrate
         const res = await fetch(`/api/screener/results?strategy=${strategy}`);
         const json = await res.json();
         if (json.data && json.data.length > 0) {
+            rememberStockList(json.data);
             const sig = json.data.map(i => `${i.code}:${i.price}:${i.matched_strategies?.[0] || ""}`).join("|");
             if (silent && sig === screenerLastSig) return;
             screenerLastSig = sig;
@@ -691,13 +906,13 @@ export async function loadScreenerResults(strategy = store.currentScreenerStrate
                 const plan = pred.trade_plan || {};
                 const tag = strategyTagMap[item.matched_strategies?.[0]] || "综合共振";
                 const demoBadge = item.is_demo ? '<span class="sc-demo-tag" title="演示数据: 服务启动后的核心标的池预分析，非全市场扫描结果">演示</span>' : "";
-                const displayName = STOCK_NAMES[item.code] || item.name || `标的 ${item.code}`;
+                const displayName = resolveStockName(item.code, item.name) || `代码 ${item.code}`;
                 const chgHtml = item.change_pct != null
                     ? `<span class="sc-chg-num ${item.change_pct >= 0 ? "up" : "down"}">(${item.change_pct >= 0 ? "+" : ""}${item.change_pct}%)</span>`
                     : '<span class="sc-chg-num">--</span>';
 
                 return `
-                    <div class="screener-item-card" data-code="${escapeHtml(item.code)}">
+                    <div class="screener-item-card" data-code="${escapeHtml(item.code)}" data-name="${escapeHtml(displayName)}">
                         <div class="sc-info-left">
                             <div class="sc-stock-name">
                                 <span class="stock-cn-name">${escapeHtml(displayName)}</span>
@@ -706,7 +921,7 @@ export async function loadScreenerResults(strategy = store.currentScreenerStrate
                                 ${demoBadge}
                             </div>
                             <div class="sc-price-line">
-                                现价: <strong class="sc-price-num">${item.price ? item.price.toFixed(2) : "--"}</strong>
+                                现价: <strong class="sc-price-num">${item.price ? Number(item.price).toFixed(2) : "--"}</strong>
                                 ${chgHtml}
                             </div>
                         </div>
@@ -721,7 +936,18 @@ export async function loadScreenerResults(strategy = store.currentScreenerStrate
             listEl.querySelectorAll(".screener-item-card").forEach(card => {
                 card.addEventListener("click", () => {
                     const code = card.dataset.code;
-                    if (code) loadStockAnalysis(code);
+                    if (code) {
+                        const nm = card.dataset.name || "";
+                        loadStockAnalysis(code, store.currentPeriod, true, { meta: { name: nm } });
+                        if (typeof window !== "undefined" && window.history?.replaceState) {
+                            const d = store.selectedDate;
+                            const nextHash = `#/stock/${encodeURIComponent(code)}${d ? `?date=${encodeURIComponent(d)}` : ""}`;
+                            if (window.location.hash !== nextHash) {
+                                window.history.replaceState(window.history.state, "", nextHash);
+                                emit("nav:hash-synced", nextHash);
+                            }
+                        }
+                    }
                 });
             });
         } else {
@@ -823,6 +1049,16 @@ function bindStockEvents() {
     document.getElementById("stockBackOriginBtn")?.addEventListener("click", () => {
         returnToOriginWorkspace();
     });
+    document.getElementById("stockStatusBanner")?.addEventListener("click", (e) => {
+        if (e.target.closest?.("[data-stock-switch-daily]")) {
+            userPickedPeriod = true;
+            loadStockAnalysis(store.currentStockCode, "daily", false);
+            return;
+        }
+        if (e.target.closest?.("[data-stock-retry]")) {
+            loadStockAnalysis(store.currentStockCode, store.currentPeriod, false, { force: true });
+        }
+    });
     document.getElementById("stockWatchlistBtn")?.addEventListener("click", async () => {
         const d = store.currentStockData;
         const code = d?.code || store.currentStockCode;
@@ -902,6 +1138,11 @@ export function mount(rootEl) {
     loadScreenerResults(store.currentScreenerStrategy);
     if (store.resonanceData) renderScreenerEnvLink(store.resonanceData);
 
+    subscribeChannel("screener", () => {
+        if (store.activeTab !== "stock" || store.selectedDate) return;
+        loadScreenerResults(store.currentScreenerStrategy, { silent: true });
+    });
+
     registerWorkspace("stock", () => {
         loadScreenerResults(store.currentScreenerStrategy, { silent: true });
         if (store.currentPeriod === "intraday_t" && !store.selectedDate && isCnTradingHoursNow()) {
@@ -917,6 +1158,8 @@ export function onEnter(opts = {}) {
     const targetDate = opts?.date !== undefined ? opts.date : store.selectedDate;
     const loadedDate = store.currentStockData?.is_replay ? store.currentStockData.asof_date : null;
     const dateMismatch = (targetDate || null) !== (loadedDate || null);
+    const targetCode = normalizeStockCode(opts.code || store.currentStockCode);
+    const loadedCode = normalizeStockCode(store.currentStockData?.code || "");
 
     // 盘中实时时段首次进入默认直接展示 ⚡ 分时做T；历史回放或非盘中默认日K
     if (!userPickedPeriod) {
@@ -927,40 +1170,61 @@ export function onEnter(opts = {}) {
         }
     }
 
-    if (opts.code && opts.code !== store.currentStockCode) {
-        loadStockAnalysis(opts.code, store.currentPeriod, true, { date: targetDate });
-    } else if (!store.currentStockData || dateMismatch || store.currentPeriod === "intraday_t") {
-        loadStockAnalysis(store.currentStockCode, store.currentPeriod, false, { date: targetDate });
+    const needReload = Boolean(
+        !store.currentStockData
+        || lastLoadFailed
+        || targetCode !== loadedCode
+        || dateMismatch
+        || (store.currentPeriod !== "intraday_t" && lastLoadedPeriod !== store.currentPeriod)
+        || store.currentPeriod === "intraday_t"
+    );
+
+    if (needReload) {
+        loadStockAnalysis(targetCode, store.currentPeriod, targetCode !== loadedCode, {
+            date: targetDate,
+            meta: opts.meta || {},
+        });
     } else {
         syncPeriodUi(store.currentPeriod);
+        clearStockStatusBanner();
     }
     if (store.resonanceData) renderScreenerEnvLink(store.resonanceData);
-    setTimeout(() => {
-        resizeCharts(["klineChart", "chipsChart", "probGaugeChart", "radarChart"]);
-    }, 60);
+    scheduleStockChartsResize();
 }
 
 export function onDateChange(date) {
     loadStockAnalysis(store.currentStockCode, store.currentPeriod, false, { date });
 }
 
-export function onLeave() {}
+export function onLeave() {
+    stockGuard.abort();
+    smartMoneyGuard.abort();
+    setStockLoadingMask(false);
+}
 
 export async function loadStockSmartMoney(code, dateStr = null, requestId = null, force = false) {
+    const cleanCode = normalizeStockCode(code);
     const card = document.getElementById("stockSmartMoneyCard");
-    if (card && (!store.currentStockData || store.currentStockData.code !== code)) {
+    if (card && (!store.currentStockData || normalizeStockCode(store.currentStockData.code) !== cleanCode)) {
         card.style.display = "none";
     }
+    const { token: smToken, signal } = smartMoneyGuard.next();
     try {
-        const qs = new URLSearchParams({ code });
+        const qs = new URLSearchParams({ code: cleanCode });
         if (dateStr) qs.set("date", dateStr);
         if (force) qs.set("force", "true");
-        const res = await fetch(`/api/stock/smart-money?${qs.toString()}`);
+        const res = await fetch(`/api/stock/smart-money?${qs.toString()}`, signal ? { signal } : {});
+        if (!res.ok) {
+            if (card) card.style.display = "none";
+            return;
+        }
         const json = await res.json();
+        if (!smartMoneyGuard.isLatest(smToken)) return;
         if (requestId !== null && !stockGuard.isLatest(requestId)) return;
         if ((store.selectedDate || null) !== (dateStr || null)) return;
         if (json?.status === "success" && json.data) {
-            if (store.currentStockData && store.currentStockData.code === code) {
+            const loadedCode = normalizeStockCode(store.currentStockData?.code || "");
+            if (store.currentStockData && loadedCode === cleanCode) {
                 store.currentStockData.smart_money = json.data;
                 if (store.currentSubchart === "FLOW" && store.currentPeriod !== "intraday_t") {
                     renderKlineAndSubchart(store.currentStockData);
@@ -969,6 +1233,7 @@ export async function loadStockSmartMoney(code, dateStr = null, requestId = null
             renderSmartMoneyCard(json.data);
         }
     } catch (err) {
+        if (isAbortError(err)) return;
         console.warn("Smart money load failed:", err);
         if (card) {
             card.style.display = "none";

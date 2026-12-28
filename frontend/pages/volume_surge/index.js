@@ -2,14 +2,16 @@
  * 💥 异常放量突击选股与量价阶段判定工作区 (v4.10.0)
  */
 import { escapeHtml } from "../../core/format.js";
-import { createRequestGuard } from "../../core/api.js";
+import { createAbortableGuard, isAbortError } from "../../core/api.js";
 import { registerWorkspace } from "../../core/poller.js";
+import { subscribeChannel } from "../../core/realtime.js";
 import { store, navigateToStock, openStockQuickView } from "../../core/store.js";
+import { rememberStockList } from "../../core/stock_meta.js";
 import { toggleWatchlistStock, isInWatchlist, onWatchlistChange } from "../../core/watchlist.js";
 import { volumeSurgeTemplate } from "./template.js";
 
-const vsGuard = createRequestGuard();
-const btGuard = createRequestGuard();
+const vsGuard = createAbortableGuard();
+const btGuard = createAbortableGuard();
 
 let mountedEl = null;
 let reloadTimer = null;
@@ -17,6 +19,8 @@ let btExpanded = false;
 let btDirty = true;
 let latestPayload = null;
 let latestBtPayload = null;
+let lastVsQuerySig = "";
+let lastVsRenderSig = "";
 
 const state = {
     multiplier: 2.0,
@@ -114,7 +118,10 @@ function matchLocalFilter(item, query) {
 
 export function renderVolumeSurgeData(payload) {
     latestPayload = payload || null;
-    if (payload) store.volumeSurgeData = payload;
+    if (payload) {
+        store.volumeSurgeData = payload;
+        rememberStockList(payload.items);
+    }
 
     const replayBanner = document.getElementById("vsReplayBanner");
     const replayText = document.getElementById("vsReplayText");
@@ -333,36 +340,46 @@ export function renderVolumeSurgeBacktest(bt) {
 }
 
 export async function loadVolumeSurge(opts = {}) {
-    const reqId = vsGuard.next();
+    const silent = !!opts.silent;
+    const { token: reqId, signal } = vsGuard.next();
     const qs = buildQueryParams(true);
+    const qStr = qs.toString();
     try {
-        const res = await fetch(`/api/screener/volume-surge?${qs.toString()}`);
+        const res = await fetch(`/api/screener/volume-surge?${qStr}`, signal ? { signal } : {});
         const json = await res.json();
         if (!vsGuard.isLatest(reqId)) return;
         if (json?.status === "success" && json.data) {
-            renderVolumeSurgeData(json.data);
-        } else {
+            const topCodes = (json.data.items || []).slice(0, 8).map(x => `${x.code}:${x.price}:${x.surge_ratio}`).join(",");
+            const renderSig = `${qStr}|${json.data.asof_date || ""}|${json.data.elapsed_minutes || 0}|${json.data.stage_counts?.ALL ?? 0}|${topCodes}`;
+            lastVsQuerySig = qStr;
+            if (!silent || renderSig !== lastVsRenderSig) {
+                lastVsRenderSig = renderSig;
+                renderVolumeSurgeData(json.data);
+            }
+        } else if (!silent) {
+            lastVsRenderSig = "";
             renderVolumeSurgeData({ available: false, reason: json?.message || "加载放量突击数据失败" });
         }
         if (btExpanded && (btDirty || opts.forceBacktest)) {
             loadVolumeSurgeBacktest();
         }
     } catch (err) {
+        if (isAbortError(err)) return;
         if (!vsGuard.isLatest(reqId)) return;
         console.warn("loadVolumeSurge error:", err);
-        if (!opts.silent) {
+        if (!silent) {
             renderVolumeSurgeData({ available: false, reason: "网络请求失败，请确认后端服务正常运行" });
         }
     }
 }
 
 export async function loadVolumeSurgeBacktest() {
-    const reqId = btGuard.next();
+    const { token: reqId, signal } = btGuard.next();
     const contentEl = document.getElementById("vsBtContent");
     if (contentEl) contentEl.innerHTML = '<div class="vs-loading">正在运行参数化 Point-in-Time 历史统计体检...</div>';
     const qs = buildQueryParams(false);
     try {
-        const res = await fetch(`/api/screener/volume-surge/backtest?${qs.toString()}`);
+        const res = await fetch(`/api/screener/volume-surge/backtest?${qs.toString()}`, signal ? { signal } : {});
         const json = await res.json();
         if (!btGuard.isLatest(reqId)) return;
         btDirty = false;
@@ -370,6 +387,7 @@ export async function loadVolumeSurgeBacktest() {
             renderVolumeSurgeBacktest(json.data);
         }
     } catch (err) {
+        if (isAbortError(err)) return;
         if (!btGuard.isLatest(reqId)) return;
         console.warn("loadVolumeSurgeBacktest error:", err);
         if (contentEl) contentEl.innerHTML = '<div class="vs-empty-box">历史体检请求失败</div>';
@@ -492,13 +510,15 @@ function bindEvents() {
         const openBtn = e.target.closest("[data-vs-open-stock]");
         if (openBtn) {
             const code = openBtn.dataset.vsOpenStock;
-            if (code) navigateToStock(code);
+            const item = (latestPayload?.items || []).find(it => it.code === code);
+            if (code) navigateToStock(code, { name: item?.name || "", industry: item?.industry || "" });
             return;
         }
         const quickBtn = e.target.closest("[data-vs-quick]");
         if (quickBtn) {
             const code = quickBtn.dataset.vsQuick;
-            if (code) openStockQuickView(code);
+            const item = (latestPayload?.items || []).find(it => it.code === code);
+            if (code) openStockQuickView(code, { name: item?.name || "", industry: item?.industry || "" });
             return;
         }
         const wlBtn = e.target.closest("[data-vs-wl]");
@@ -532,6 +552,10 @@ export function mount(rootEl) {
     rootEl.appendChild(mountedEl);
 
     bindEvents();
+    subscribeChannel("volume_surge", () => {
+        if (store.activeTab !== "volume_surge" || store.selectedDate) return;
+        loadVolumeSurge({ silent: true });
+    });
     registerWorkspace("volume_surge", () => {
         if (!store.selectedDate) {
             loadVolumeSurge({ silent: true });
@@ -542,12 +566,23 @@ export function mount(rootEl) {
 }
 
 export function onEnter() {
-    loadVolumeSurge();
+    const qStr = buildQueryParams(true).toString();
+    const canSilent = Boolean(latestPayload && lastVsQuerySig === qStr);
+    loadVolumeSurge({ silent: canSilent });
 }
 
 export function onDateChange() {
+    lastVsQuerySig = "";
+    lastVsRenderSig = "";
     loadVolumeSurge();
 }
 
-export function onLeave() {}
+export function onLeave() {
+    vsGuard.abort();
+    btGuard.abort();
+    if (reloadTimer) {
+        clearTimeout(reloadTimer);
+        reloadTimer = null;
+    }
+}
 

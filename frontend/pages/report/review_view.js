@@ -2,30 +2,52 @@
  * A股多维数据统计复盘日报工作区（红涨绿跌）
  */
 import { escapeHtml, rptPct, rptNum, rptTone, rptCard, chartTheme } from "../../core/format.js";
+import { createAbortableGuard, isAbortError } from "../../core/api.js";
 import { getOrInitChart, resizeCharts } from "../../core/charts.js";
 import { store } from "../../core/store.js";
 import { registerWorkspace } from "../../core/poller.js";
+import { subscribeChannel } from "../../core/realtime.js";
 import { reviewTemplate } from "./review_template.js";
 
-const REVIEW_CHART_IDS = [
-    "reviewTurnoverChart",
-    "reviewIndexChart",
-    "reviewLimitChart",
-    "reviewNorthChart",
-    "reviewSwChart",
-    "reviewValChart",
-    "reviewFgChart",
-    "reviewMarginChart",
-    "reviewAvgChart",
-    "reviewDistChart",
-];
+const REVIEW_DIM_CHARTS = {
+    overview: ["reviewTurnoverChart", "reviewIndexChart"],
+    sentiment: ["reviewLimitChart"],
+    north: ["reviewNorthChart"],
+    sw: ["reviewSwChart"],
+    valuation: ["reviewValChart"],
+    fear: ["reviewFgChart"],
+    margin: ["reviewMarginChart"],
+    avgprice: ["reviewAvgChart", "reviewDistChart"],
+};
 
+const reviewGuard = createAbortableGuard();
 let reviewReportData = null;
 const reviewCacheByKey = new Map();
+let activeReviewDim = "overview";
+let renderedReviewDims = new Set();
+let lastReviewRenderSig = "";
 let mountedEl = null;
 
-function resizeReportCharts() {
-    resizeCharts(REVIEW_CHART_IDS);
+function resizeReportCharts(dim = activeReviewDim) {
+    const ids = REVIEW_DIM_CHARTS[dim] || REVIEW_DIM_CHARTS.overview;
+    resizeCharts(ids);
+}
+
+function renderActiveReviewDim(dim = activeReviewDim) {
+    if (!reviewReportData || renderedReviewDims.has(dim)) return;
+    renderedReviewDims.add(dim);
+    const renderers = {
+        overview: renderReviewOverview,
+        sentiment: renderReviewSentiment,
+        north: renderReviewNorth,
+        sw: renderReviewSw,
+        valuation: renderReviewValuation,
+        fear: renderReviewFear,
+        margin: renderReviewMargin,
+        avgprice: renderReviewAvgPrice,
+    };
+    const fn = renderers[dim];
+    if (fn) fn(reviewReportData);
 }
 
 export async function loadReviewReport(force = false, opts = {}) {
@@ -44,12 +66,14 @@ export async function loadReviewReport(force = false, opts = {}) {
         }
         return;
     }
+    const { token, signal } = reviewGuard.next();
     const t = document.getElementById("reviewUpdateTime");
     if (t && !silent) t.textContent = dateStr ? `加载 ${dateStr} 复盘日报…` : "拉取复盘日报…";
     try {
         const qs = dateStr ? `?date=${encodeURIComponent(dateStr)}` : "";
-        const res = await fetch(`/api/report/review${qs}`);
+        const res = await fetch(`/api/report/review${qs}`, signal ? { signal } : {});
         const js = await res.json();
+        if (!reviewGuard.isLatest(token)) return;
         if (js.status !== "success") throw new Error(js.message || "加载失败");
         reviewCacheByKey.set(cacheKey, js.data);
         const activeKey = store.selectedDate || "latest";
@@ -62,6 +86,8 @@ export async function loadReviewReport(force = false, opts = {}) {
                 : `生成于 ${reviewReportData.generated_at || "—"} · 耗时 ${reviewReportData.elapsed_sec || "—"}s`;
         }
     } catch (e) {
+        if (isAbortError(e)) return;
+        if (!reviewGuard.isLatest(token)) return;
         if (!silent) {
             if (t) t.textContent = "加载失败: " + (e.message || e);
             const hl = document.getElementById("reviewHeadline");
@@ -72,6 +98,14 @@ export async function loadReviewReport(force = false, opts = {}) {
 
 export function renderReviewReport(d) {
     if (!d) return;
+    reviewReportData = d;
+    const sig = `${d.date || ""}|${d.generated_at || ""}|${d.data_asof || ""}|${d.state?.label || ""}`;
+    if (sig === lastReviewRenderSig && renderedReviewDims.has(activeReviewDim)) {
+        return;
+    }
+    lastReviewRenderSig = sig;
+    renderedReviewDims = new Set();
+
     const title = document.getElementById("reviewTitle");
     if (title) title.textContent = `A股多维数据统计日报 · ${d.date}（${d.weekday}）`;
     const meta = document.getElementById("reviewMeta");
@@ -90,15 +124,9 @@ export function renderReviewReport(d) {
             || `<li class="report-empty">暂无摘要</li>`;
     }
 
-    renderReviewOverview(d);
-    renderReviewSentiment(d);
-    renderReviewNorth(d);
-    renderReviewSw(d);
-    renderReviewValuation(d);
-    renderReviewFear(d);
-    renderReviewMargin(d);
-    renderReviewAvgPrice(d);
-    setTimeout(() => resizeReportCharts(), 80);
+    // 仅渲染当前可见维度面板的 ECharts 与 DOM，切维度 Tab 时按需惰性渲染其余 7 个维度
+    renderActiveReviewDim(activeReviewDim);
+    setTimeout(() => resizeReportCharts(activeReviewDim), 60);
 }
 
 function renderReviewOverview(d) {
@@ -481,13 +509,20 @@ function bindReviewEvents() {
         btn.addEventListener("click", () => {
             document.querySelectorAll("#reviewDimTabs .report-dim-tab").forEach(b => b.classList.remove("active"));
             btn.classList.add("active");
-            const dim = btn.dataset.dim;
+            const dim = btn.dataset.dim || "overview";
+            activeReviewDim = dim;
             document.querySelectorAll("#reviewPanels [data-dim-panel]").forEach(p => {
                 p.classList.toggle("active", p.dataset.dimPanel === dim);
             });
-            setTimeout(() => resizeReportCharts(), 60);
+            renderActiveReviewDim(dim);
+            setTimeout(() => resizeReportCharts(dim), 50);
         });
     });
+}
+
+export function switchReviewDim(dim) {
+    activeReviewDim = dim || "overview";
+    renderActiveReviewDim(activeReviewDim);
 }
 
 export function mount(rootEl) {
@@ -499,18 +534,24 @@ export function mount(rootEl) {
     rootEl.appendChild(mountedEl);
 
     bindReviewEvents();
+    subscribeChannel("review", () => {
+        if (store.activeTab !== "review" || store.selectedDate) return;
+        loadReviewReport(true, { silent: true });
+    });
     registerWorkspace("review", () => loadReviewReport(true, { silent: true }), 300000, "review:poll");
     return mountedEl;
 }
 
 export function onEnter(opts = {}) {
     loadReviewReport(false, { date: opts?.date });
-    setTimeout(() => resizeReportCharts(), 120);
+    setTimeout(() => resizeReportCharts(activeReviewDim), 80);
 }
 
 export function onDateChange(date) {
     loadReviewReport(false, { date });
 }
 
-export function onLeave() {}
+export function onLeave() {
+    reviewGuard.abort();
+}
 

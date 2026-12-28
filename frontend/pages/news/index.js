@@ -2,11 +2,15 @@
  * 金融消息面聚合与规则/大模型通俗解读工作区
  */
 import { escapeHtml } from "../../core/format.js";
-import { navigateToMacroIndex } from "../../core/store.js";
+import { createAbortableGuard, isAbortError } from "../../core/api.js";
+import { store, navigateToMacroIndex } from "../../core/store.js";
 import { registerWorkspace } from "../../core/poller.js";
+import { subscribeChannel } from "../../core/realtime.js";
 import { newsTemplate } from "./template.js";
 
 const NEWS_PAGE_SIZE = 80;
+const newsFeedGuard = createAbortableGuard();
+const newsDigestGuard = createAbortableGuard();
 let currentNewsRegion = "all";
 let currentNewsSource = "";
 let currentNewsQuery = "";
@@ -17,7 +21,7 @@ export const newsExpandedIds = new Set();
 let newsLoadedOnce = false;
 let currentNewsItems = [];
 let currentNewsTotal = 0;
-let newsRequestId = 0;
+let lastNewsSig = "";
 let newsLoadingMore = false;
 let mountedEl = null;
 
@@ -43,7 +47,8 @@ function newsRelTime(ts, fallback) {
     return fallback || `${Math.floor(diff / 86400)} 天前`;
 }
 
-export async function loadNewsFeed(append = false) {
+export async function loadNewsFeed(append = false, opts = {}) {
+    const silent = !!opts.silent;
     const listEl = document.getElementById("newsFeedList");
     const timeEl = document.getElementById("newsUpdateTime");
     const countEl = document.getElementById("newsCountText");
@@ -53,7 +58,7 @@ export async function loadNewsFeed(append = false) {
     if (!listEl) return;
     if (append && newsLoadingMore) return;
 
-    const reqId = ++newsRequestId;
+    const { token: reqId, signal } = newsFeedGuard.next();
     const offset = append ? currentNewsItems.length : 0;
     if (append) {
         newsLoadingMore = true;
@@ -61,7 +66,7 @@ export async function loadNewsFeed(append = false) {
             moreBtn.disabled = true;
             moreBtn.textContent = "加载中…";
         }
-    } else if (!newsLoadedOnce) {
+    } else if (!newsLoadedOnce && !silent) {
         listEl.innerHTML = `<div class="news-empty">正在拉取权威财经快讯并生成通俗解读…</div>`;
         if (moreWrap) moreWrap.hidden = true;
     }
@@ -79,15 +84,21 @@ export async function loadNewsFeed(append = false) {
 
     if (!append) loadNewsDigest();
     try {
-        const res = await fetch(`/api/news/feed?${params.toString()}`);
+        const res = await fetch(`/api/news/feed?${params.toString()}`, signal ? { signal } : {});
         const json = await res.json();
-        if (reqId !== newsRequestId) return;
+        if (!newsFeedGuard.isLatest(reqId)) return;
         if (!res.ok || json.status === "error") {
-            if (!append) listEl.innerHTML = `<div class="news-empty">消息面暂时不可用，请稍后刷新。</div>`;
+            if (!append && !silent) listEl.innerHTML = `<div class="news-empty">消息面暂时不可用，请稍后刷新。</div>`;
             return;
         }
         newsLoadedOnce = true;
         const pageItems = json.data || [];
+        const sig = `${params.toString()}|${json.updated_at || ""}|${json.total || 0}|${pageItems[0]?.id || ""}`;
+        if (!append && silent && sig === lastNewsSig) {
+            if (timeEl) timeEl.textContent = json.updated_at ? `更新于 ${json.updated_at}` : "首次同步中…";
+            return;
+        }
+        if (!append) lastNewsSig = sig;
         if (append) {
             const seen = new Set(currentNewsItems.map(x => x.id));
             for (const it of pageItems) {
@@ -124,9 +135,10 @@ export async function loadNewsFeed(append = false) {
         }
         renderNewsFeed(currentNewsItems);
     } catch (err) {
-        if (reqId !== newsRequestId) return;
+        if (isAbortError(err)) return;
+        if (!newsFeedGuard.isLatest(reqId)) return;
         console.warn("loadNewsFeed failed", err);
-        if (!append) listEl.innerHTML = `<div class="news-empty">网络异常，无法加载消息面。</div>`;
+        if (!append && !silent) listEl.innerHTML = `<div class="news-empty">网络异常，无法加载消息面。</div>`;
     } finally {
         if (append) {
             newsLoadingMore = false;
@@ -138,12 +150,15 @@ export async function loadNewsFeed(append = false) {
 export async function loadNewsDigest() {
     const el = document.getElementById("newsDigest");
     if (!el) return;
+    const { token, signal } = newsDigestGuard.next();
     try {
-        const res = await fetch(`/api/news/digest?hours=12&region=${encodeURIComponent(currentNewsRegion || "all")}`);
+        const res = await fetch(`/api/news/digest?hours=12&region=${encodeURIComponent(currentNewsRegion || "all")}`, signal ? { signal } : {});
         const json = await res.json();
+        if (!newsDigestGuard.isLatest(token)) return;
         if (!res.ok || json.status !== "success") return;
         el.innerHTML = renderNewsDigest(json);
     } catch (err) {
+        if (isAbortError(err)) return;
         console.warn("loadNewsDigest failed", err);
     }
 }
@@ -445,13 +460,20 @@ export function mount(rootEl) {
     rootEl.appendChild(mountedEl);
 
     bindNewsEvents();
-    registerWorkspace("news", () => loadNewsFeed(), 180000, "news:poll");
+    subscribeChannel("news", () => {
+        if (store.activeTab !== "news") return;
+        loadNewsFeed(false, { silent: true });
+    });
+    registerWorkspace("news", () => loadNewsFeed(false, { silent: true }), 180000, "news:poll");
     return mountedEl;
 }
 
 export function onEnter() {
-    loadNewsFeed();
+    loadNewsFeed(false, { silent: newsLoadedOnce });
 }
 
-export function onLeave() {}
+export function onLeave() {
+    newsFeedGuard.abort();
+    newsDigestGuard.abort();
+}
 

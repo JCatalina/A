@@ -2,6 +2,7 @@
  * 智能分域轮询器：仅在页面可见且工作区处于当前激活 Tab 时触发对应轮询任务
  */
 import { handleUnauthorized } from "./api.js";
+import { isRealtimeConnected, onRealtimeStatus } from "./realtime.js";
 
 const globalJobs = new Map();
 const workspaceJobs = new Map();
@@ -9,6 +10,16 @@ let started = false;
 let currentActiveTab = "index";
 let workspacePaused = false;
 let globalBound = false;
+let realtimeStatusBound = false;
+
+function effectiveIntervalMs(baseMs) {
+    const ms = Number(baseMs) || 60000;
+    if (isRealtimeConnected()) {
+        // SSE 在线时后端更新会毫秒级主动推送，定时器自动退居兜底频率以消除冗余请求
+        return Math.max(ms * 3, 90000);
+    }
+    return ms;
+}
 
 function isPageVisible() {
     if (typeof document === "undefined") return true;
@@ -54,7 +65,17 @@ function createTimerForJob(job, shouldRun) {
         if (shouldRun()) {
             runSafe(job);
         }
-    }, job.intervalMs);
+    }, effectiveIntervalMs(job.intervalMs));
+}
+
+function rescheduleAllTimers() {
+    if (!started) return;
+    for (const job of globalJobs.values()) {
+        createTimerForJob(job, () => true);
+    }
+    for (const job of workspaceJobs.values()) {
+        createTimerForJob(job, () => !workspacePaused && currentActiveTab === job.tabKey);
+    }
 }
 
 /**
@@ -145,6 +166,12 @@ export function startPoller() {
             if (isPageVisible() && started) {
                 tickPoller({ includeGlobal: true });
             }
+        });
+    }
+    if (!realtimeStatusBound) {
+        realtimeStatusBound = true;
+        onRealtimeStatus(() => {
+            rescheduleAllTimers();
         });
     }
 }

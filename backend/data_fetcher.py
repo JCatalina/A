@@ -8,14 +8,29 @@ import requests
 import pandas as pd
 from typing import Dict, List, Optional, Any
 from datetime import datetime
+from core.atomic_io import atomic_write_json
 from core.cn_calendar import is_cn_trading_day, latest_completed_cn_trade_date, now_cn
-from core.http_client import CircuitOpenError, ThreadLocalHttpClient, _normalize_timeout, throttled_request
+from core.http_client import CircuitOpenError, ThreadLocalHttpClient, _normalize_timeout, request_priority, throttled_request
 from core.market_rules import get_limit_pct, normalize_a_share_code
+from core.realtime_hub import realtime_hub
 
 logger = logging.getLogger(__name__)
 
 CACHE_DIR = os.path.join(os.path.dirname(__file__), "cache")
 os.makedirs(CACHE_DIR, exist_ok=True)
+STOCK_NAMES_CACHE_PATH = os.path.join(CACHE_DIR, "stock_names.json")
+_PLACEHOLDER_NAME_RE = re.compile(r"^(?:标的\s*)?\d{6}$|^(?:未知|暂无|加载中.*|--|—)$")
+
+
+def is_placeholder_stock_name(name: Any, code: str = "") -> bool:
+    """判断股票名称是否为空或占位符（如 '标的600584'、纯6位代码）。"""
+    s = str(name or "").strip()
+    if not s:
+        return True
+    norm_code = normalize_a_share_code(code) if code else ""
+    if norm_code and s in (norm_code, f"标的{norm_code}", f"标的 {norm_code}"):
+        return True
+    return bool(_PLACEHOLDER_NAME_RE.match(s))
 
 # 权威全A股核心股票字典（代码 -> (中文名称, 所属行业)），用于元数据补全与行情源整体失效时的回退
 STOCK_META_MAP = {
@@ -93,6 +108,14 @@ class DataFetcher:
         self._float_shares_cache: Dict[str, tuple] = {}  # 流通股本缓存 (code -> (ts, 股), TTL 24h)
         self._indices_cache: Optional[List[Dict[str, Any]]] = None
         self._indices_cache_time = 0.0
+        self._indices_refreshing = False
+        self._stock_list_refreshing = False
+        self._name_cache_lock = threading.RLock()
+        self._stock_name_cache: Dict[str, str] = {}
+        self._stock_name_miss_ts: Dict[str, float] = {}
+        self._name_cache_dirty = False
+        self._name_cache_last_save = 0.0
+        self._load_stock_name_cache()
 
     @property
     def session(self) -> requests.Session:
@@ -136,22 +159,146 @@ class DataFetcher:
         return get_limit_pct(code, name)
 
     # ------------------------------------------------------------
-    # 基础元数据
+    # 基础元数据（权威字典 -> 运行时学习缓存 -> 活跃列表 -> 本地 PIT -> 腾讯简版快照）
     # ------------------------------------------------------------
-    def get_stock_name(self, code: str, fallback: Optional[str] = None) -> str:
-        """获取股票标准中文名称；字典外标的优先使用实时列表回退名称"""
-        code = str(code).strip()
-        if code in STOCK_META_MAP:
-            return STOCK_META_MAP[code][0]
-        if fallback:
-            return fallback
-        return f"标的{code}"
+    def _load_stock_name_cache(self) -> None:
+        if not os.path.exists(STOCK_NAMES_CACHE_PATH):
+            return
+        try:
+            with open(STOCK_NAMES_CACHE_PATH, "r", encoding="utf-8") as fh:
+                raw = json.load(fh)
+            if isinstance(raw, dict):
+                cleaned: Dict[str, str] = {}
+                for k, v in raw.items():
+                    nc = normalize_a_share_code(k)
+                    nv = str(v or "").strip()
+                    if re.fullmatch(r"\d{6}", nc) and not is_placeholder_stock_name(nv, nc):
+                        cleaned[nc] = nv
+                with self._name_cache_lock:
+                    self._stock_name_cache.update(cleaned)
+        except Exception as e:
+            logger.debug("Load stock_names cache skipped: %s", e)
+
+    def _flush_stock_name_cache(self, force: bool = False) -> None:
+        now = time.time()
+        with self._name_cache_lock:
+            if not self._name_cache_dirty:
+                return
+            if not force and (now - self._name_cache_last_save) < 10.0:
+                return
+            snapshot = dict(self._stock_name_cache)
+            self._name_cache_dirty = False
+            self._name_cache_last_save = now
+        try:
+            atomic_write_json(STOCK_NAMES_CACHE_PATH, snapshot)
+        except Exception as e:
+            logger.debug("Flush stock_names cache failed: %s", e)
+
+    def remember_stock_name(self, code: str, name: Any, flush: bool = False) -> str:
+        """学习并持久化真实股票中文名称（严格拒收空串/纯代码/'标的xxxxxx' 占位符）。"""
+        norm = normalize_a_share_code(code)
+        nv = str(name or "").strip()
+        if not re.fullmatch(r"\d{6}", norm) or is_placeholder_stock_name(nv, norm):
+            return ""
+        changed = False
+        with self._name_cache_lock:
+            if self._stock_name_cache.get(norm) != nv:
+                self._stock_name_cache[norm] = nv
+                self._name_cache_dirty = True
+                changed = True
+            self._stock_name_miss_ts.pop(norm, None)
+        if changed:
+            self._flush_stock_name_cache(force=flush)
+        return nv
+
+    def _lookup_stock_name_from_pit(self, norm: str) -> str:
+        """从本地 PITStore SQLite 读取股票中文名（<2ms，零网络开销）。"""
+        try:
+            from core.pit_store import get_default_pit_store
+            ps = get_default_pit_store()
+            if not ps.exists():
+                return ""
+            conn = ps._connect()
+            try:
+                row = conn.execute(
+                    "SELECT name FROM security_master WHERE code = ? AND name != '' LIMIT 1",
+                    (norm,),
+                ).fetchone()
+                if row and not is_placeholder_stock_name(row[0], norm):
+                    return str(row[0]).strip()
+                row = conn.execute(
+                    "SELECT name FROM daily_universe_pit WHERE code = ? AND name != '' ORDER BY trade_date DESC LIMIT 1",
+                    (norm,),
+                ).fetchone()
+                if row and not is_placeholder_stock_name(row[0], norm):
+                    return str(row[0]).strip()
+            finally:
+                conn.close()
+        except Exception as e:
+            logger.debug("PIT stock name lookup skipped %s: %s", norm, e)
+        return ""
+
+    def _fetch_stock_name_remote(self, norm: str) -> str:
+        """通过腾讯极简行情接口（~50ms）反查任意 A 股官方中文简称。"""
+        with self._name_cache_lock:
+            last_miss = self._stock_name_miss_ts.get(norm, 0.0)
+            if last_miss and (time.time() - last_miss) < 300.0:
+                return ""
+        try:
+            sym = self._get_symbol_prefix(norm)
+            resp = self._http_get(f"https://qt.gtimg.cn/q=s_{sym}", timeout=3, retries=0)
+            resp.encoding = "gbk"
+            parts = resp.text.strip().split("~")
+            if len(parts) > 2:
+                live_name = str(parts[1] or "").strip()
+                if not is_placeholder_stock_name(live_name, norm):
+                    return self.remember_stock_name(norm, live_name)
+        except Exception as e:
+            logger.debug("Remote stock name lookup failed %s: %s", norm, e)
+        with self._name_cache_lock:
+            self._stock_name_miss_ts[norm] = time.time()
+        return ""
+
+    def get_stock_name(self, code: str, fallback: Optional[str] = None, allow_remote: bool = False) -> str:
+        """获取股票标准中文名称：静态权威字典 -> 有效回退名 -> 持久化缓存 -> 活跃列表 -> PIT库 -> 可选腾讯简版反查"""
+        norm = normalize_a_share_code(code)
+        if not norm:
+            return str(fallback or "").strip()
+        if norm in STOCK_META_MAP:
+            return STOCK_META_MAP[norm][0]
+        if fallback and not is_placeholder_stock_name(fallback, norm):
+            return self.remember_stock_name(norm, fallback)
+        with self._name_cache_lock:
+            cached = self._stock_name_cache.get(norm)
+        if cached and not is_placeholder_stock_name(cached, norm):
+            return cached
+        with self._cache_lock:
+            sl = self._stock_list_cache
+        if sl:
+            for item in sl:
+                if normalize_a_share_code(item.get("code", "")) == norm:
+                    nm = item.get("name", "")
+                    if not is_placeholder_stock_name(nm, norm):
+                        return self.remember_stock_name(norm, nm)
+        if re.fullmatch(r"\d{6}", norm):
+            pit_nm = self._lookup_stock_name_from_pit(norm)
+            if pit_nm:
+                return self.remember_stock_name(norm, pit_nm)
+            if allow_remote:
+                remote_nm = self._fetch_stock_name_remote(norm)
+                if remote_nm:
+                    return remote_nm
+        return f"标的{norm}"
+
+    def resolve_stock_name(self, code: str, fallback: Optional[str] = None) -> str:
+        """允许轻量远程反查的权威名称解析快捷方法。"""
+        return self.get_stock_name(code, fallback=fallback, allow_remote=True)
 
     def get_stock_industry(self, code: str) -> str:
         """获取股票所属行业"""
-        code = str(code).strip()
-        if code in STOCK_META_MAP:
-            return STOCK_META_MAP[code][1]
+        norm = normalize_a_share_code(code)
+        if norm in STOCK_META_MAP:
+            return STOCK_META_MAP[norm][1]
         return "主板"
 
     def _get_symbol_prefix(self, code: str) -> str:
@@ -169,12 +316,35 @@ class DataFetcher:
     # 股票列表
     # ------------------------------------------------------------
     def get_stock_list(self, force_refresh: bool = False) -> List[Dict[str, Any]]:
-        """获取股票池最新行情列表（全A股按成交额降序前240只；失败时回退内置字典）"""
+        """获取股票池最新行情列表（全A股按成交额降序前240只；SWR 非阻塞刷新 + 内置字典回退）"""
         now = time.time()
+        stale_list = None
+        need_bg = False
         with self._cache_lock:
-            if not force_refresh and self._stock_list_cache and (now - self._stock_list_cache_time < 600):
-                return self._stock_list_cache
+            if not force_refresh and self._stock_list_cache:
+                if (now - self._stock_list_cache_time) < 600:
+                    return self._stock_list_cache
+                stale_list = self._stock_list_cache
+                if not self._stock_list_refreshing:
+                    self._stock_list_refreshing = True
+                    need_bg = True
 
+        if stale_list is not None:
+            if need_bg:
+                def _bg_stock_list() -> None:
+                    try:
+                        with request_priority("background"):
+                            self._refresh_stock_list_sync()
+                    finally:
+                        with self._cache_lock:
+                            self._stock_list_refreshing = False
+                threading.Thread(target=_bg_stock_list, daemon=True, name="stock-list-swr").start()
+            return stale_list
+
+        return self._refresh_stock_list_sync()
+
+    def _refresh_stock_list_sync(self) -> List[Dict[str, Any]]:
+        now = time.time()
         stocks = self._fetch_full_a_list()
         if not stocks:
             stocks = self._fetch_core_list_with_quotes()
@@ -204,9 +374,12 @@ class DataFetcher:
                         price = float(item.get("trade") or 0)
                         if not code or price <= 0:
                             continue
+                        nm = str(item.get("name", "") or "").strip()
+                        if nm and not is_placeholder_stock_name(nm, code):
+                            self.remember_stock_name(code, nm)
                         stocks.append({
                             "code": code,
-                            "name": item.get("name", ""),
+                            "name": nm,
                             "price": price,
                             "change_pct": float(item.get("changepercent") or 0),
                             "volume": float(item.get("volume") or 0),          # 股
@@ -219,6 +392,7 @@ class DataFetcher:
         except Exception as e:
             logger.warning(f"Fetch full A-share list error: {e}")
             return []
+        self._flush_stock_name_cache()
         return stocks
 
     def _fetch_core_list_with_quotes(self) -> List[Dict[str, Any]]:
@@ -357,13 +531,17 @@ class DataFetcher:
                     turnover_provenance = {"status": "estimated", "basis": "current_float_shares"}
 
                 # 涨跌停检测 (主板10%, 创业板/科创板20%, 北交所30%, ST/*ST 5%)
-                live_name = (parts[1].strip() if len(parts) > 1 and parts[1] else "") or self.get_stock_name(code, fallback="")
+                raw_live_name = parts[1].strip() if len(parts) > 1 and parts[1] else ""
+                if raw_live_name and not is_placeholder_stock_name(raw_live_name, code):
+                    self.remember_stock_name(code, raw_live_name)
+                live_name = raw_live_name or self.get_stock_name(code, fallback="")
                 limit_pct = self._limit_pct_for_code(code, live_name)
                 change_pct_val = float(parts[32]) if parts[32] else 0.0
                 is_limit_up = change_pct_val >= (limit_pct - 0.5) and price >= prev_close * (1 + limit_pct / 100 - 0.001)
                 is_limit_down = change_pct_val <= -(limit_pct - 0.5) and price <= prev_close * (1 - limit_pct / 100 + 0.001)
 
                 return {
+                    "name": live_name if not is_placeholder_stock_name(live_name, code) else "",
                     "date": formatted_date,
                     "open": open_p,
                     "close": price,
@@ -737,13 +915,36 @@ class DataFetcher:
     # ------------------------------------------------------------
     # 大盘指数
     # ------------------------------------------------------------
-    def get_market_indices(self) -> List[Dict[str, Any]]:
-        """获取大盘核心指数（上证指数、深证成指、创业板指、科创50）; 15s 快照缓存"""
+    def get_market_indices(self, force: bool = False) -> List[Dict[str, Any]]:
+        """获取大盘核心指数（上证指数、深证成指、创业板指、科创50）; 15s SWR 非阻塞快照缓存"""
         now = time.time()
+        stale_indices = None
+        need_bg = False
         with self._cache_lock:
-            if self._indices_cache and (now - self._indices_cache_time) < self.INDICES_SNAPSHOT_TTL:
-                return self._indices_cache
+            if not force and self._indices_cache:
+                if (now - self._indices_cache_time) < self.INDICES_SNAPSHOT_TTL:
+                    return self._indices_cache
+                stale_indices = self._indices_cache
+                if not self._indices_refreshing:
+                    self._indices_refreshing = True
+                    need_bg = True
 
+        if stale_indices is not None:
+            if need_bg:
+                def _bg_indices() -> None:
+                    try:
+                        with request_priority("background"):
+                            self._fetch_market_indices_sync()
+                    finally:
+                        with self._cache_lock:
+                            self._indices_refreshing = False
+                threading.Thread(target=_bg_indices, daemon=True, name="indices-swr").start()
+            return stale_indices
+
+        return self._fetch_market_indices_sync()
+
+    def _fetch_market_indices_sync(self) -> List[Dict[str, Any]]:
+        now = time.time()
         url = "https://qt.gtimg.cn/q=s_sh000001,s_sz399001,s_sz399006,s_sh000688"
         try:
             resp = self._http_get(url, timeout=5)
@@ -775,6 +976,7 @@ class DataFetcher:
                 with self._cache_lock:
                     self._indices_cache = indices
                     self._indices_cache_time = now
+                realtime_hub.publish("indices")
                 return indices
         except Exception as e:
             logger.warning(f"Fetch indices error: {e}")

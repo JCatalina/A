@@ -3,12 +3,16 @@
  * 指数转折共振 × 主攻板块 × 中大盘 1-1/2-2 攻击图谱 × BBI/SKDJ/DMI/OBV/MFI 联合过滤
  */
 import { escapeHtml } from "../../core/format.js";
+import { createAbortableGuard, isAbortError } from "../../core/api.js";
 import { getOrInitChart, disposeChart } from "../../core/charts.js";
 import { registerWorkspace } from "../../core/poller.js";
+import { subscribeChannel } from "../../core/realtime.js";
 import { store, navigateToStock, openStockQuickView } from "../../core/store.js";
+import { rememberStockList, resolveStockName } from "../../core/stock_meta.js";
 import { toggleWatchlistStock, isInWatchlist, onWatchlistChange } from "../../core/watchlist.js";
 import { atlasTemplate } from "./template.js";
 
+const atlasGuard = createAbortableGuard();
 let currentPattern = "ALL";
 let currentMinFloat = 50;
 let currentMinAmount = 5;
@@ -21,7 +25,7 @@ let onlyBuyable = false;
 let latestPayload = null;
 let latestFetchedAt = 0;
 let latestFetchedDate = "__init__";
-let atlasRequestId = 0;
+let lastAtlasSig = "";
 let staleRefreshTimer = null;
 let mountedEl = null;
 
@@ -332,7 +336,7 @@ function renderTopologyChart(graph) {
             currentSectorFilter = currentSectorFilter === d.board_name ? "" : d.board_name;
             if (latestPayload) renderAtlasPage(latestPayload, { skipGraph: true });
         } else if (d.node_type === "stock" && d.code) {
-            openStockQuickView(d.code);
+            openStockQuickView(d.code, { name: d.stock_name || d.name || resolveStockName(d.code) });
         }
     });
 }
@@ -441,6 +445,8 @@ function renderBacktest(bt) {
 export function renderAtlasPage(data, opts = {}) {
     if (!data) return;
     latestPayload = data;
+    rememberStockList(data.candidates);
+    rememberStockList(data.watchlist?.items);
     const mkt = data.market_context || {};
 
     const timeEl = document.getElementById("atlasUpdateTime");
@@ -669,8 +675,9 @@ export function renderWatchlist(wl, mode = "live") {
         </div>`;
 }
 
-export async function loadAtlasPicks(force = false) {
-    const reqId = ++atlasRequestId;
+export async function loadAtlasPicks(force = false, opts = {}) {
+    const silent = !!opts.silent;
+    const { token: reqId, signal } = atlasGuard.next();
     const params = new URLSearchParams({
         min_float_yi: String(currentMinFloat),
         min_amount_yi: String(currentMinAmount),
@@ -679,23 +686,27 @@ export async function loadAtlasPicks(force = false) {
     if (store.selectedDate) {
         params.set("date", store.selectedDate);
         const metaEl = document.getElementById("atlasUpdateMeta");
-        if (metaEl) metaEl.textContent = `正在切换至 ${store.selectedDate} 历史截面...`;
+        if (metaEl && !silent) metaEl.textContent = `正在切换至 ${store.selectedDate} 历史截面...`;
     }
     if (force) params.set("force", "true");
 
     try {
-        const res = await fetch(`/api/atlas/picks?${params.toString()}`);
+        const res = await fetch(`/api/atlas/picks?${params.toString()}`, signal ? { signal } : {});
         const json = await res.json();
-        if (reqId !== atlasRequestId) return;
+        if (!atlasGuard.isLatest(reqId)) return;
         if (!res.ok || json.status !== "success" || !json.data) {
             const cardsEl = document.getElementById("atlasCardsGrid");
-            if (cardsEl) cardsEl.innerHTML = `<div class="atlas-empty-box">暂未能获取共振图谱数据，请稍后重试。</div>`;
+            if (cardsEl && !silent) cardsEl.innerHTML = `<div class="atlas-empty-box">暂未能获取共振图谱数据，请稍后重试。</div>`;
             return;
         }
         latestFetchedAt = Date.now();
         latestFetchedDate = store.selectedDate || null;
         store.atlasData = json.data;
-        renderAtlasPage(json.data);
+        const sig = `${params.toString()}|${json.data.target_date || ""}|${json.data.updated_at || ""}|${json.data.summary?.total ?? 0}|${json.data.watchlist?.total ?? 0}`;
+        if (!silent || sig !== lastAtlasSig) {
+            lastAtlasSig = sig;
+            renderAtlasPage(json.data);
+        }
         if (staleRefreshTimer) {
             clearTimeout(staleRefreshTimer);
             staleRefreshTimer = null;
@@ -704,12 +715,13 @@ export async function loadAtlasPicks(force = false) {
             staleRefreshTimer = setTimeout(() => {
                 staleRefreshTimer = null;
                 if (store.activeTab === "atlas" && !store.selectedDate) {
-                    loadAtlasPicks(false);
+                    loadAtlasPicks(false, { silent: true });
                 }
             }, 6000);
         }
     } catch (err) {
-        if (reqId !== atlasRequestId) return;
+        if (isAbortError(err)) return;
+        if (!atlasGuard.isLatest(reqId)) return;
         console.warn("loadAtlasPicks failed:", err);
     }
 }
@@ -775,12 +787,18 @@ function bindAtlasEvents() {
         }
         const peekBtn = e.target.closest("[data-peek-code]");
         if (peekBtn?.dataset.peekCode) {
-            openStockQuickView(peekBtn.dataset.peekCode);
+            const c = peekBtn.dataset.peekCode;
+            const ref = (latestPayload?.candidates || []).find(x => x.code === c)
+                || (latestPayload?.watchlist?.items || []).find(x => x.code === c);
+            openStockQuickView(c, { name: ref?.name || resolveStockName(c), industry: ref?.board_name || "" });
             return;
         }
         const jumpBtn = e.target.closest("[data-jump-code]");
         if (jumpBtn?.dataset.jumpCode) {
-            navigateToStock(jumpBtn.dataset.jumpCode);
+            const c = jumpBtn.dataset.jumpCode;
+            const ref = (latestPayload?.candidates || []).find(x => x.code === c)
+                || (latestPayload?.watchlist?.items || []).find(x => x.code === c);
+            navigateToStock(c, { name: ref?.name || resolveStockName(c), industry: ref?.board_name || "" });
         }
     });
 
@@ -844,12 +862,18 @@ function bindAtlasEvents() {
         }
         const peek = e.target.closest("[data-peek-code]");
         if (peek?.dataset.peekCode) {
-            openStockQuickView(peek.dataset.peekCode);
+            const c = peek.dataset.peekCode;
+            const ref = (latestPayload?.candidates || []).find(x => x.code === c)
+                || (latestPayload?.watchlist?.items || []).find(x => x.code === c);
+            openStockQuickView(c, { name: ref?.name || resolveStockName(c), industry: ref?.board_name || "" });
             return;
         }
         const jump = e.target.closest("[data-jump-code]");
         if (jump?.dataset.jumpCode) {
-            navigateToStock(jump.dataset.jumpCode);
+            const c = jump.dataset.jumpCode;
+            const ref = (latestPayload?.candidates || []).find(x => x.code === c)
+                || (latestPayload?.watchlist?.items || []).find(x => x.code === c);
+            navigateToStock(c, { name: ref?.name || resolveStockName(c), industry: ref?.board_name || "" });
         }
     });
     document.getElementById("atlasWatchZoneTabs")?.addEventListener("click", (e) => {
@@ -877,12 +901,16 @@ function bindAtlasEvents() {
         }
         const peek = e.target.closest("[data-peek-code]");
         if (peek?.dataset.peekCode) {
-            openStockQuickView(peek.dataset.peekCode);
+            const c = peek.dataset.peekCode;
+            const ref = (latestPayload?.watchlist?.items || []).find(x => x.code === c);
+            openStockQuickView(c, { name: ref?.name || resolveStockName(c), industry: ref?.board_name || "" });
             return;
         }
         const jump = e.target.closest("[data-jump-code]");
         if (jump?.dataset.jumpCode) {
-            navigateToStock(jump.dataset.jumpCode);
+            const c = jump.dataset.jumpCode;
+            const ref = (latestPayload?.watchlist?.items || []).find(x => x.code === c);
+            navigateToStock(c, { name: ref?.name || resolveStockName(c), industry: ref?.board_name || "" });
         }
     });
     document.getElementById("atlasBtToggleBtn")?.addEventListener("click", () => {
@@ -916,23 +944,46 @@ export function mount(rootEl) {
     rootEl.appendChild(mountedEl);
 
     bindAtlasEvents();
-    registerWorkspace("atlas", () => loadAtlasPicks(false), 90000, "atlas:poll");
+    subscribeChannel("atlas", () => {
+        if (store.activeTab !== "atlas" || store.selectedDate) return;
+        if (staleRefreshTimer) {
+            clearTimeout(staleRefreshTimer);
+            staleRefreshTimer = null;
+        }
+        loadAtlasPicks(false, { silent: true });
+    });
+    registerWorkspace("atlas", () => loadAtlasPicks(false, { silent: true }), 90000, "atlas:poll");
     return mountedEl;
 }
 
-export function onEnter() {
+export function onEnter(opts = {}) {
     const curDate = store.selectedDate || null;
-    if (latestPayload && latestFetchedDate === curDate && (Date.now() - latestFetchedAt) < 30000) {
+    if (latestPayload && latestFetchedDate === curDate && (opts.returningFromStock || (Date.now() - latestFetchedAt) < 30000)) {
+        // 从个股页返回时优先保持原 DOM 与滚动位置，若数据已偏旧则仅在后台静默校验
+        if (opts.returningFromStock && (Date.now() - latestFetchedAt) >= 45000) {
+            setTimeout(() => {
+                if (store.activeTab === "atlas" && (store.selectedDate || null) === curDate) {
+                    loadAtlasPicks(false, { silent: true });
+                }
+            }, 350);
+        }
         return;
     }
-    loadAtlasPicks(false);
+    loadAtlasPicks(false, { silent: Boolean(latestPayload && latestFetchedDate === curDate) });
 }
 
 export function onDateChange() {
     currentSectorFilter = "";
     latestFetchedAt = 0;
+    lastAtlasSig = "";
     loadAtlasPicks(false);
 }
 
-export function onLeave() {}
+export function onLeave() {
+    atlasGuard.abort();
+    if (staleRefreshTimer) {
+        clearTimeout(staleRefreshTimer);
+        staleRefreshTimer = null;
+    }
+}
 

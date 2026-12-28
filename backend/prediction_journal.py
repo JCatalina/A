@@ -24,6 +24,8 @@ import time
 from datetime import datetime, time as dtime, timedelta
 from core.atomic_io import atomic_write_json
 from core.cn_calendar import now_cn
+from core.http_client import request_priority
+from core.realtime_hub import realtime_hub
 from typing import Any, Dict, List, Optional, Tuple
 
 logger = logging.getLogger(__name__)
@@ -622,8 +624,44 @@ class PredictionJournalEngine:
             return target
 
     def sync_and_verify_all(self, now: Optional[datetime] = None) -> Dict[str, Any]:
-        """自动验证所有已到收盘时刻的历史待核对预判, 并确保当期预判存在"""
-        now = now or now_cn()
+        """自动验证所有已到收盘时刻的历史待核对预判, 并确保当期预判存在（前台访问 60s SWR 秒返）"""
+        if now is None:
+            now_ts = time.time()
+            cached = getattr(self, "_sync_cache", None)
+            if cached and (now_ts - cached[0]) < 60.0:
+                return cached[1]
+            # 若磁盘已有台账记录，先毫秒返磁盘台账，后台单飞执行验证与补生成
+            if os.path.isdir(self.journal_dir) and any(
+                f.startswith("journal_") and f.endswith(".json") for f in os.listdir(self.journal_dir)
+            ):
+                if not getattr(self, "_sync_bg_running", False):
+                    self._sync_bg_running = True
+
+                    def _bg_sync() -> None:
+                        try:
+                            with request_priority("background"):
+                                res_bg = self._sync_and_verify_all_sync(now_cn())
+                            self._sync_cache = (time.time(), res_bg)
+                            realtime_hub.publish("journal")
+                        except Exception as exc:
+                            logger.warning("journal bg sync failed: %s", exc)
+                        finally:
+                            self._sync_bg_running = False
+
+                    threading.Thread(target=_bg_sync, daemon=True, name="journal-swr").start()
+                if cached:
+                    return cached[1]
+                snap = self.get_journal()
+                self._sync_cache = (now_ts - 55.0, snap)
+                return snap
+
+        res = self._sync_and_verify_all_sync(now or now_cn())
+        if now is None:
+            self._sync_cache = (time.time(), res)
+            realtime_hub.publish("journal")
+        return res
+
+    def _sync_and_verify_all_sync(self, now: datetime) -> Dict[str, Any]:
         if os.path.isdir(self.journal_dir):
             for fname in sorted(os.listdir(self.journal_dir)):
                 if fname.startswith("journal_") and fname.endswith(".json"):

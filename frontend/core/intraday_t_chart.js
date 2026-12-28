@@ -3,6 +3,8 @@
  * 供个股量化看板与右侧宽幅速览抽屉共用
  */
 import { escapeHtml } from "./format.js";
+import { handleUnauthorized } from "./api.js";
+import { normalizeStockCode, resolveStockName, rememberStockName, isPlaceholderStockName } from "./stock_meta.js";
 
 const T_CACHE_TTL_MS = 20000;
 const intradayTCache = new Map();
@@ -21,8 +23,17 @@ export function isCnTradingHoursNow(nowDate = new Date()) {
     }
 }
 
+export function peekIntradayTCache(code, dateStr = null, opts = {}) {
+    const cleanCode = normalizeStockCode(code);
+    if (!cleanCode) return null;
+    const hit = intradayTCache.get(`${cleanCode}|${dateStr || "live"}`);
+    if (!hit) return null;
+    if (!opts.allowStale && (Date.now() - hit.ts) >= T_CACHE_TTL_MS) return null;
+    return hit.data;
+}
+
 export async function fetchIntradayT(code, dateStr = null, opts = {}) {
-    const cleanCode = String(code || "").trim();
+    const cleanCode = normalizeStockCode(code);
     if (!cleanCode) return null;
     const key = `${cleanCode}|${dateStr || "live"}`;
     const now = Date.now();
@@ -35,13 +46,29 @@ export async function fetchIntradayT(code, dateStr = null, opts = {}) {
     const qs = new URLSearchParams({ code: cleanCode });
     if (dateStr) qs.set("date", dateStr);
     if (opts.force) qs.set("force", "true");
-    const res = await fetch(`/api/stock/intraday-t?${qs.toString()}`);
-    const json = await res.json();
-    if (json?.status === "success" && json.data) {
-        intradayTCache.set(key, { ts: now, data: json.data });
-        return json.data;
+    const fetchOpts = opts.signal ? { signal: opts.signal } : {};
+    const res = await fetch(`/api/stock/intraday-t?${qs.toString()}`, fetchOpts);
+    if (res.status === 401) {
+        handleUnauthorized();
+        const err = new Error("登录状态已失效，请重新登录");
+        err.status = 401;
+        throw err;
     }
-    throw new Error(json?.message || "分时做T数据获取失败");
+    let json = null;
+    try {
+        json = await res.json();
+    } catch (_) {
+        throw new Error(`分时做T接口返回异常（HTTP ${res.status}）`);
+    }
+    if (res.ok && json?.status === "success" && json.data) {
+        const d = json.data;
+        const bestName = resolveStockName(cleanCode, d.name);
+        if (bestName && isPlaceholderStockName(d.name, cleanCode)) d.name = bestName;
+        else if (d.name && !isPlaceholderStockName(d.name, cleanCode)) rememberStockName(cleanCode, d.name);
+        intradayTCache.set(key, { ts: now, data: d });
+        return d;
+    }
+    throw new Error(json?.message || `分时做T数据获取失败（HTTP ${res.status}）`);
 }
 
 export function clearIntradayTCache() {
@@ -123,7 +150,26 @@ export function renderIntradayTSignalsHtml(payload) {
 export function renderIntradayTChart(chartInst, payload, opts = {}) {
     if (!chartInst) return;
     if (!payload || !payload.available || !payload.series?.times?.length) {
-        chartInst.clear();
+        const msg = payload?.message || "暂无可用分时数据，可切换「日K线」查看完整结构";
+        chartInst.setOption({
+            backgroundColor: "transparent",
+            animation: false,
+            xAxis: { show: false },
+            yAxis: { show: false },
+            series: [],
+            graphic: [{
+                type: "text",
+                left: "center",
+                top: "middle",
+                style: {
+                    text: msg,
+                    fill: "#64748b",
+                    fontSize: 13,
+                    fontWeight: 600,
+                    align: "center",
+                },
+            }],
+        }, true);
         return;
     }
 

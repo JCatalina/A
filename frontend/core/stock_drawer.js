@@ -4,16 +4,18 @@
  */
 import { escapeHtml, formatCodeBadge } from "./format.js";
 import { getOrInitChart, disposeChart } from "./charts.js";
-import { createRequestGuard } from "./api.js";
-import { fetchStockAnalysisCached, buildStockKlineMarkings } from "./stock_analysis_cache.js";
+import { createAbortableGuard, isAbortError } from "./api.js";
+import { normalizeStockCode, resolveStockName, resolveStockIndustry, rememberStockName } from "./stock_meta.js";
+import { fetchStockAnalysisCached, peekStockAnalysisCache, buildStockKlineMarkings } from "./stock_analysis_cache.js";
 import { buildWaveChartOverlays, renderWaveBannerHtml } from "./wave_chart.js";
 import { isCnTradingHoursNow, fetchIntradayT, renderIntradayTChart } from "./intraday_t_chart.js";
 import { store, on, navigateToStock } from "./store.js";
 import { toggleWatchlistStock, isInWatchlist, onWatchlistChange, toggleWatchlistDrawer } from "./watchlist.js";
 
-const drawerGuard = createRequestGuard();
+const drawerGuard = createAbortableGuard();
 let drawerOpen = false;
 let drawerCode = "";
+let drawerMeta = {};
 let drawerPeriod = "daily";
 let drawerWave = false;
 let drawerData = null;
@@ -180,10 +182,14 @@ function renderQuickChart(data) {
 }
 
 function renderQuickBody(data) {
+    if (!data || typeof data !== "object") return;
     const setText = (id, v) => { const el = document.getElementById(id); if (el) el.textContent = v; };
-    setText("sqdTitle", data.name || drawerCode);
-    setText("sqdCodeBadge", formatCodeBadge(data.code || drawerCode));
-    const indBase = data.industry || "主板";
+    const code = normalizeStockCode(data.code || drawerCode);
+    const resolvedName = resolveStockName(code, data.name || drawerMeta?.name || "");
+    if (resolvedName) rememberStockName(code, resolvedName, data.industry || drawerMeta?.industry || "");
+    setText("sqdTitle", resolvedName || `代码 ${code}`);
+    setText("sqdCodeBadge", formatCodeBadge(code));
+    const indBase = resolveStockIndustry(code, data.industry || drawerMeta?.industry || "") || "主板";
     setText("sqdIndustryBadge", data.is_replay && data.asof_date ? `⏪ 回放 ${data.asof_date} · ${indBase}` : indBase);
 
     const price = Number(data.price);
@@ -317,31 +323,64 @@ function renderQuickIntradayT(tData, dailyData) {
     }
 }
 
+function resetQuickDrawerForTransition(cleanCode, meta = {}) {
+    const setText = (id, v) => { const el = document.getElementById(id); if (el) el.textContent = v; };
+    const knownName = resolveStockName(cleanCode, meta?.name || "");
+    const knownInd = resolveStockIndustry(cleanCode, meta?.industry || "");
+    setText("sqdTitle", knownName || `代码 ${cleanCode}`);
+    setText("sqdCodeBadge", formatCodeBadge(cleanCode));
+    setText("sqdIndustryBadge", knownInd || (knownName ? "同步中…" : "名称同步中…"));
+    const priceEl = document.getElementById("sqdPrice");
+    if (priceEl) { priceEl.textContent = "--"; priceEl.style.color = "#64748b"; }
+    const chgEl = document.getElementById("sqdChg");
+    if (chgEl) { chgEl.textContent = "--%"; chgEl.className = "sqd-chg"; }
+    setText("sqdScorePill", "规则评分 --");
+    setText("sqdDateNote", "");
+    const atlasBadge = document.getElementById("sqdAtlasBadge");
+    if (atlasBadge) atlasBadge.style.display = "none";
+    const waveBanner = document.getElementById("sqdWaveBanner");
+    if (waveBanner) waveBanner.style.display = "none";
+    const sumGrid = document.getElementById("sqdSummaryGrid");
+    if (sumGrid) sumGrid.innerHTML = "";
+    const planBox = document.getElementById("sqdPlanBox");
+    if (planBox) planBox.innerHTML = `<div class="sqd-plan-title">同步中...</div><p class="sqd-plan-desc">正在拉取 ${escapeHtml(knownName || cleanCode)} 行情与结构位...</p>`;
+    const chartEl = document.getElementById("sqdKlineChart");
+    if (chartEl) {
+        const inst = getOrInitChart(chartEl);
+        inst?.clear?.();
+    }
+}
+
 async function loadQuickDrawerData() {
     if (!drawerCode) return;
-    const reqId = drawerGuard.next();
+    const { token: reqId, signal } = drawerGuard.next();
     const dateStr = store.selectedDate;
     const loadingEl = document.getElementById("sqdLoading");
     if (loadingEl) loadingEl.style.display = "flex";
     try {
         if (drawerPeriod === "intraday_t") {
             const [tData, dailyData] = await Promise.all([
-                fetchIntradayT(drawerCode, dateStr).catch(e => ({ available: false, message: e?.message || "分时加载失败" })),
-                (drawerData && drawerData.code === drawerCode && (drawerData.asof_date || null) === (dateStr || null))
+                fetchIntradayT(drawerCode, dateStr, { signal }).catch(e => {
+                    if (isAbortError(e)) throw e;
+                    return { available: false, message: e?.message || "分时加载失败" };
+                }),
+                (drawerData && normalizeStockCode(drawerData.code) === drawerCode && ((drawerData.is_replay ? drawerData.asof_date : null) || null) === (dateStr || null))
                     ? Promise.resolve(drawerData)
-                    : fetchStockAnalysisCached(drawerCode, "daily", dateStr).catch(() => null),
+                    : fetchStockAnalysisCached(drawerCode, "daily", dateStr, { signal }).catch(() => null),
             ]);
             if (!drawerGuard.isLatest(reqId) || !drawerOpen) return;
-            if (dailyData) drawerData = dailyData;
+            if (dailyData && normalizeStockCode(dailyData.code) === drawerCode) drawerData = dailyData;
             renderQuickIntradayT(tData, dailyData);
             return;
         }
-        const data = await fetchStockAnalysisCached(drawerCode, drawerPeriod, dateStr);
+        const cached = peekStockAnalysisCache(drawerCode, drawerPeriod, dateStr);
+        const data = cached || await fetchStockAnalysisCached(drawerCode, drawerPeriod, dateStr, { signal });
         if (!drawerGuard.isLatest(reqId) || !drawerOpen) return;
         drawerData = data;
         renderQuickBody(data);
     } catch (err) {
-        if (!drawerGuard.isLatest(reqId)) return;
+        if (isAbortError(err)) return;
+        if (!drawerGuard.isLatest(reqId) || !drawerOpen) return;
         const planBox = document.getElementById("sqdPlanBox");
         if (planBox) {
             planBox.innerHTML = `<div class="sqd-plan-title">暂未能加载个股数据</div><p class="sqd-plan-desc">${escapeHtml(err?.message || "请检查股票代码或点击「进入完整看板 →」重试。")}</p>`;
@@ -354,12 +393,17 @@ async function loadQuickDrawerData() {
 }
 
 export function openStockQuickDrawer(code, opts = {}) {
-    const cleanCode = String(code || "").trim();
+    const cleanCode = normalizeStockCode(code);
     if (!cleanCode) return;
     ensureQuickDrawerDom();
     toggleWatchlistDrawer(false);
 
+    if (opts?.name || opts?.industry) {
+        rememberStockName(cleanCode, opts.name || "", opts.industry || "");
+    }
+    const prevSame = drawerData && normalizeStockCode(drawerData.code) === cleanCode;
     drawerCode = cleanCode;
+    drawerMeta = { name: opts?.name || "", industry: opts?.industry || "" };
     drawerPeriod = opts.period || ((!store.selectedDate && isCnTradingHoursNow()) ? "intraday_t" : "daily");
     drawerOpen = true;
     store.stockQuickCode = cleanCode;
@@ -378,8 +422,10 @@ export function openStockQuickDrawer(code, opts = {}) {
     if (mask) mask.style.display = "block";
     if (drawer) drawer.style.display = "flex";
 
-    const titleEl = document.getElementById("sqdTitle");
-    if (titleEl && drawerData?.code !== cleanCode) titleEl.textContent = "加载中...";
+    if (!prevSame) {
+        drawerData = null;
+        resetQuickDrawerForTransition(cleanCode, drawerMeta);
+    }
     syncQuickWatchlistBtn();
     loadQuickDrawerData();
 }
@@ -387,6 +433,7 @@ export function openStockQuickDrawer(code, opts = {}) {
 export function closeStockQuickDrawer() {
     if (!drawerOpen) return;
     drawerOpen = false;
+    drawerGuard.abort();
     store.stockQuickCode = null;
     const mask = document.getElementById("stockQuickMask");
     const drawer = document.getElementById("stockQuickDrawer");
@@ -417,8 +464,12 @@ export function initStockQuickDrawer() {
         document.getElementById("sqdCloseBtn")?.addEventListener("click", () => closeStockQuickDrawer());
         document.getElementById("sqdGotoFullBtn")?.addEventListener("click", () => {
             const target = drawerCode;
+            const meta = {
+                name: resolveStockName(target, drawerData?.name || drawerMeta?.name || ""),
+                industry: resolveStockIndustry(target, drawerData?.industry || drawerMeta?.industry || ""),
+            };
             closeStockQuickDrawer();
-            if (target) navigateToStock(target);
+            if (target) navigateToStock(target, meta);
         });
         document.getElementById("sqdPeriodGroup")?.addEventListener("click", (e) => {
             const waveBtn = e.target.closest?.("#sqdWaveToggleBtn");

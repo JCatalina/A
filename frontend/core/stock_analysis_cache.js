@@ -1,41 +1,90 @@
 /**
- * 个股分析接口客户端短缓存 + 主图/速览抽屉共享的 K 线结构标注构建器
+ * 个股分析接口客户端短缓存 + 请求取消/鉴权保护 + 主图/速览抽屉共享的 K 线结构标注构建器
  */
+import { handleUnauthorized } from "./api.js";
+import { normalizeStockCode, resolveStockName, rememberStockName, isPlaceholderStockName } from "./stock_meta.js";
 
 const CACHE_TTL_MS = 30000;
+const MAX_CACHE_SIZE = 40;
 const analysisCache = new Map();
 
 function makeKey(code, period, dateStr) {
-    return `${String(code || "").trim()}|${period || "daily"}|${dateStr || "live"}`;
+    return `${normalizeStockCode(code)}|${period || "daily"}|${dateStr || "live"}`;
+}
+
+function enrichStockPayload(data, code) {
+    if (!data || typeof data !== "object") return data;
+    const targetCode = normalizeStockCode(data.code || code);
+    const bestName = resolveStockName(targetCode, data.name);
+    if (bestName && isPlaceholderStockName(data.name, targetCode)) {
+        data.name = bestName;
+    } else if (data.name && !isPlaceholderStockName(data.name, targetCode)) {
+        rememberStockName(targetCode, data.name, data.industry || "");
+    }
+    return data;
 }
 
 /**
- * 复用 /api/stock/analysis 的客户端短缓存请求（30秒 TTL，历史回放自动按 date 隔离）
+ * 同步读取仍有效（或允许过期快照）的个股分析缓存，供 0ms 瞬切渲染使用
+ */
+export function peekStockAnalysisCache(code, period = "daily", dateStr = null, opts = {}) {
+    const cleanCode = normalizeStockCode(code);
+    if (!cleanCode) return null;
+    const hit = analysisCache.get(makeKey(cleanCode, period, dateStr));
+    if (!hit) return null;
+    const age = Date.now() - hit.ts;
+    if (!opts.allowStale && age >= CACHE_TTL_MS) return null;
+    return enrichStockPayload(hit.data, cleanCode);
+}
+
+/**
+ * 复用 /api/stock/analysis 的客户端短缓存请求（30秒 TTL，历史回放自动按 date 隔离，支持 AbortSignal 与 401 处理）
  * @param {string} code
  * @param {string} [period="daily"]
  * @param {string|null} [dateStr=null]
- * @param {{force?: boolean}} [opts={}]
+ * @param {{force?: boolean, signal?: AbortSignal}} [opts={}]
  */
 export async function fetchStockAnalysisCached(code, period = "daily", dateStr = null, opts = {}) {
-    const cleanCode = String(code || "").trim();
+    const cleanCode = normalizeStockCode(code);
     if (!cleanCode) return null;
     const key = makeKey(cleanCode, period, dateStr);
     const now = Date.now();
     if (!opts.force) {
         const hit = analysisCache.get(key);
         if (hit && (now - hit.ts) < CACHE_TTL_MS) {
-            return hit.data;
+            return enrichStockPayload(hit.data, cleanCode);
         }
     }
     const qs = new URLSearchParams({ code: cleanCode, period: period || "daily" });
     if (dateStr) qs.set("date", dateStr);
-    const res = await fetch(`/api/stock/analysis?${qs.toString()}`);
-    const json = await res.json();
-    if (json?.status === "success" && json.data) {
-        analysisCache.set(key, { ts: now, data: json.data });
-        return json.data;
+    const fetchOpts = opts.signal ? { signal: opts.signal } : {};
+    const res = await fetch(`/api/stock/analysis?${qs.toString()}`, fetchOpts);
+    if (res.status === 401) {
+        handleUnauthorized();
+        const err = new Error("登录状态已失效，请重新登录");
+        err.status = 401;
+        throw err;
     }
-    const err = new Error(json?.message || "未能获取股票数据");
+    let json = null;
+    try {
+        json = await res.json();
+    } catch (_) {
+        const err = new Error(`接口返回异常（HTTP ${res.status}）`);
+        err.status = res.status;
+        throw err;
+    }
+    if (res.ok && json?.status === "success" && json.data) {
+        const enriched = enrichStockPayload(json.data, cleanCode);
+        analysisCache.delete(key);
+        analysisCache.set(key, { ts: now, data: enriched });
+        while (analysisCache.size > MAX_CACHE_SIZE) {
+            const oldestKey = analysisCache.keys().next().value;
+            analysisCache.delete(oldestKey);
+        }
+        return enriched;
+    }
+    const err = new Error(json?.message || `未能获取 ${cleanCode} 行情数据（HTTP ${res.status}）`);
+    err.status = res.status;
     err.payload = json;
     throw err;
 }
@@ -110,12 +159,15 @@ export function buildStockKlineMarkings(data, period = "daily", layers = { suppo
     const levels = data?.clustered_levels || {};
     if (layers.support && levels.supports) {
         levels.supports.forEach((s) => {
+            const cp = Number(s?.center_price);
+            if (!Number.isFinite(cp)) return;
+            const stars = Math.max(0, Number(s?.stars) || 0);
             markLines.push({
-                yAxis: s.center_price,
-                lineStyle: { color: "#059669", type: "dashed", width: s.stars >= 4 ? 2 : 1 },
+                yAxis: cp,
+                lineStyle: { color: "#059669", type: "dashed", width: stars >= 4 ? 2 : 1 },
                 label: {
                     show: true,
-                    formatter: `${s.label || "S"} 强支撑 ${s.center_price.toFixed(2)} (⭐${s.stars})`,
+                    formatter: `${s.label || "S"} 强支撑 ${cp.toFixed(2)} (⭐${stars})`,
                     position: "insideEndBottom",
                     color: "#059669",
                     fontSize: 11,
@@ -124,7 +176,7 @@ export function buildStockKlineMarkings(data, period = "daily", layers = { suppo
                     borderRadius: 3,
                 },
             });
-            if (s.price_range && s.price_range.length === 2) {
+            if (Array.isArray(s.price_range) && s.price_range.length === 2) {
                 markAreas.push([
                     { yAxis: s.price_range[0], itemStyle: { color: "rgba(5, 150, 105, 0.08)" } },
                     { yAxis: s.price_range[1] },
@@ -135,12 +187,15 @@ export function buildStockKlineMarkings(data, period = "daily", layers = { suppo
 
     if (layers.resistance && levels.resistances) {
         levels.resistances.forEach((r) => {
+            const cp = Number(r?.center_price);
+            if (!Number.isFinite(cp)) return;
+            const stars = Math.max(0, Number(r?.stars) || 0);
             markLines.push({
-                yAxis: r.center_price,
-                lineStyle: { color: "#dc2626", type: "dashed", width: r.stars >= 4 ? 2 : 1 },
+                yAxis: cp,
+                lineStyle: { color: "#dc2626", type: "dashed", width: stars >= 4 ? 2 : 1 },
                 label: {
                     show: true,
-                    formatter: `${r.label || "R"} 强压力 ${r.center_price.toFixed(2)} (⭐${r.stars})`,
+                    formatter: `${r.label || "R"} 强压力 ${cp.toFixed(2)} (⭐${stars})`,
                     position: "insideEndTop",
                     color: "#dc2626",
                     fontSize: 11,
@@ -149,7 +204,7 @@ export function buildStockKlineMarkings(data, period = "daily", layers = { suppo
                     borderRadius: 3,
                 },
             });
-            if (r.price_range && r.price_range.length === 2) {
+            if (Array.isArray(r.price_range) && r.price_range.length === 2) {
                 markAreas.push([
                     { yAxis: r.price_range[0], itemStyle: { color: "rgba(220, 38, 38, 0.08)" } },
                     { yAxis: r.price_range[1] },
@@ -160,4 +215,3 @@ export function buildStockKlineMarkings(data, period = "daily", layers = { suppo
 
     return { markLines, markAreas, markPoints };
 }
-

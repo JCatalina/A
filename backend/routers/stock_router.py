@@ -9,6 +9,7 @@ from fastapi import APIRouter, BackgroundTasks, Query
 from fastapi.responses import JSONResponse
 
 from core.runtime import EVAL_DIR, services
+from data_fetcher import is_placeholder_stock_name
 
 router = APIRouter(tags=["stock"])
 
@@ -40,6 +41,13 @@ def get_stock_analysis(
     result = services.scanner_engine.analyze_single_stock(code, period=period, asof_date=date)
     if not result:
         return JSONResponse(status_code=404, content={"status": "error", "message": f"未找到股票 {code} 的行情数据或K线数据不足"})
+    if is_placeholder_stock_name(result.get("name"), code):
+        try:
+            resolved = services.data_fetcher.resolve_stock_name(code)
+            if resolved and not is_placeholder_stock_name(resolved, code):
+                result["name"] = resolved
+        except Exception:
+            pass
     try:
         result["atlas_context"] = services.atlas_picker_engine.lookup_stock_atlas_context(code, target_date=date)
     except Exception:
@@ -55,6 +63,13 @@ def get_stock_intraday_t(
 ):
     """获取指定股票的分时做T(T+0)买卖点、VWAP乖离通道与大盘联动诊断"""
     data = services.intraday_t_engine.analyze(code, target_date=date, force=force)
+    if isinstance(data, dict) and is_placeholder_stock_name(data.get("name"), code):
+        try:
+            resolved = services.data_fetcher.resolve_stock_name(code)
+            if resolved and not is_placeholder_stock_name(resolved, code):
+                data["name"] = resolved
+        except Exception:
+            pass
     return {"status": "success", "data": data}
 
 

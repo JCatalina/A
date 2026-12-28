@@ -13,7 +13,8 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
 
-from core.http_client import ThreadLocalHttpClient
+from core.http_client import ThreadLocalHttpClient, get_request_priority, request_priority
+from core.realtime_hub import realtime_hub
 
 logger = logging.getLogger(__name__)
 
@@ -178,6 +179,7 @@ class GlobalStyleEngine:
         self._cache: Optional[Dict[str, Any]] = None
         self._cache_ts: float = 0.0
         self._stale_cache: Optional[Dict[str, Any]] = None
+        self._refreshing: bool = False
 
     def _fetch_qq_batch(self) -> Dict[str, Dict[str, Any]]:
         codes = [x["symbol"] for x in QQ_GROWTH_SPECS] + [x["symbol"] for x in QQ_DEFENSE_SPECS] + [QQ_NASDAQ_CODE]
@@ -197,13 +199,45 @@ class GlobalStyleEngine:
 
     def get_snapshot(self, force: bool = False) -> Dict[str, Any]:
         now_ts = time.time()
+        stale_snap: Optional[Dict[str, Any]] = None
+        need_bg = False
         with self._lock:
-            if not force and self._cache is not None and (now_ts - self._cache_ts) < self.CACHE_TTL:
-                return self._cache
+            if not force and self._cache is not None:
+                if (now_ts - self._cache_ts) < self.CACHE_TTL:
+                    return self._cache
+                stale_snap = self._cache
+                if not self._refreshing:
+                    self._refreshing = True
+                    need_bg = True
+
+        if stale_snap is not None:
+            if need_bg:
+                def _bg() -> None:
+                    try:
+                        with request_priority("background"):
+                            self._compute_snapshot()
+                    finally:
+                        with self._lock:
+                            self._refreshing = False
+                threading.Thread(target=_bg, daemon=True, name="global-style-swr").start()
+            return stale_snap
+
+        return self._compute_snapshot()
+
+    def _compute_snapshot(self) -> Dict[str, Any]:
+        prio = get_request_priority()
+
+        def _qq():
+            with request_priority(prio):
+                return self._fetch_qq_batch()
+
+        def _sina():
+            with request_priority(prio):
+                return self._fetch_sina_global_batch()
 
         with ThreadPoolExecutor(max_workers=2) as ex:
-            f_qq = ex.submit(self._fetch_qq_batch)
-            f_sina = ex.submit(self._fetch_sina_global_batch)
+            f_qq = ex.submit(_qq)
+            f_sina = ex.submit(_sina)
             qq_map = f_qq.result()
             sina_map = f_sina.result()
 
@@ -271,4 +305,6 @@ class GlobalStyleEngine:
                 self._cache = payload
                 self._cache_ts = time.time()
                 self._stale_cache = payload
+        if global_indices or defense_indices:
+            realtime_hub.publish("global_style", updated_at=payload.get("updated_at"))
         return payload

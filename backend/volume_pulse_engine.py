@@ -29,6 +29,7 @@ import numpy as np
 import requests
 from requests.adapters import HTTPAdapter
 
+from core.http_client import _normalize_timeout, get_request_priority, request_priority, throttled_request
 from core.swr_cache import DiskSWRCache
 
 logger = logging.getLogger(__name__)
@@ -785,15 +786,19 @@ class VolumePulseEngine:
         return 1800.0
 
     def fetch_5m_kline(self, symbol: str, datalen: int = 360) -> Tuple[List[Dict[str, Any]], str]:
-        """拉取单指数近 datalen 根 5m K 线：腾讯 ifzq mkline 主源 + 新浪 5m 回退"""
+        """拉取单指数近 datalen 根 5m K 线：腾讯 ifzq mkline 主源 + 新浪 5m 回退（带限流与超时分离）"""
         sess = self._get_session()
+        eff_timeout = _normalize_timeout(self.timeout)
         qq_url = f"https://proxy.finance.qq.com/ifzqgtimg/appstock/app/kline/mkline?param={symbol},m5,,{int(datalen)}"
         try:
-            resp = sess.get(qq_url, headers=HEADERS_QQ, timeout=self.timeout)
-            if resp.status_code == 200:
-                bars = parse_qq_mkline_bars(resp.json(), symbol)
-                if bars:
-                    return bars, "qq_mkline"
+            with throttled_request(qq_url) as probe:
+                resp = sess.get(qq_url, headers=HEADERS_QQ, timeout=eff_timeout)
+                if resp.status_code == 200:
+                    bars = parse_qq_mkline_bars(resp.json(), symbol)
+                    if bars:
+                        return bars, "qq_mkline"
+                elif resp.status_code == 429 or resp.status_code >= 500:
+                    probe.mark_error(f"HTTP {resp.status_code}")
         except Exception as e:
             logger.warning(f"QQ mkline fetch failed for {symbol}: {e}")
 
@@ -802,11 +807,14 @@ class VolumePulseEngine:
             f"CN_MarketData.getKLineData?symbol={symbol}&scale=5&ma=no&datalen={int(datalen)}"
         )
         try:
-            resp = sess.get(sina_url, headers=HEADERS_SINA, timeout=self.timeout)
-            if resp.status_code == 200:
-                bars = parse_sina_5m_bars(resp.json())
-                if bars:
-                    return bars, "sina_5m"
+            with throttled_request(sina_url) as probe:
+                resp = sess.get(sina_url, headers=HEADERS_SINA, timeout=eff_timeout)
+                if resp.status_code == 200:
+                    bars = parse_sina_5m_bars(resp.json())
+                    if bars:
+                        return bars, "sina_5m"
+                elif resp.status_code == 429 or resp.status_code >= 500:
+                    probe.mark_error(f"HTTP {resp.status_code}")
         except Exception as e:
             logger.warning(f"Sina 5m fetch failed for {symbol}: {e}")
 
@@ -835,12 +843,14 @@ class VolumePulseEngine:
 
     def _compute_live(self, now_dt: datetime) -> Dict[str, Any]:
         t0 = time.time()
+        prio = get_request_priority()
         indices_map: Dict[str, Dict[str, Any]] = {}
 
         def _worker(sym: str) -> Tuple[str, Dict[str, Any]]:
-            bars, src = self.fetch_5m_kline(sym)
-            pulse = compute_volume_pulse(bars, sym, now_sh=now_dt, source_name=src)
-            return sym, pulse
+            with request_priority(prio):
+                bars, src = self.fetch_5m_kline(sym)
+                pulse = compute_volume_pulse(bars, sym, now_sh=now_dt, source_name=src)
+                return sym, pulse
 
         with ThreadPoolExecutor(max_workers=5) as ex:
             futs = [ex.submit(_worker, meta["symbol"]) for meta in PULSE_INDICES]

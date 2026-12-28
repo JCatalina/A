@@ -32,8 +32,10 @@ from typing import Any, Dict, List, Optional, Tuple
 import numpy as np
 import requests
 
+from core.atomic_io import atomic_write_json
 from core.cn_calendar import is_cn_trading_day, latest_completed_cn_trade_date, now_cn
-from core.http_client import ThreadLocalHttpClient, throttled_request
+from core.http_client import ThreadLocalHttpClient, get_request_priority, request_priority, throttled_request
+from core.realtime_hub import realtime_hub
 
 logger = logging.getLogger(__name__)
 
@@ -1277,6 +1279,57 @@ class SmartMoneyEngine:
         self._rt_map_cache: Tuple[float, str, Dict[str, Dict[str, Any]]] = (0.0, "", {})
         self._ths_cache: Tuple[float, Dict[str, Any]] = (0.0, {})
         self._em_sync_fail_ts: float = 0.0
+        self._swr_lock = threading.Lock()
+        self._swr_inflight: set = set()
+        self._live_dir = os.path.join(cache_root, "live")
+        self._core_flow_snapshot_path = os.path.join(self._live_dir, "smart_money_core_flow.json")
+        self._lhb_snapshot_path = os.path.join(self._live_dir, "smart_money_org_lhb.json")
+        self._hydrate_live_snapshots()
+
+    def _hydrate_live_snapshots(self) -> None:
+        now_ts = time.time()
+        for path, cache_dict, key in (
+            (self._core_flow_snapshot_path, self._core_flow_cache, "live:240"),
+            (self._lhb_snapshot_path, self._lhb_board_cache, "live"),
+        ):
+            if not os.path.exists(path):
+                continue
+            try:
+                if (now_ts - os.path.getmtime(path)) > 7 * 86400:
+                    continue
+                with open(path, "r", encoding="utf-8") as fh:
+                    obj = json.load(fh)
+                if isinstance(obj, dict) and obj.get("available"):
+                    # ts=0.0 标记冷启动磁盘快照：首次请求秒返并触发后台刷新
+                    cache_dict[key] = (0.0, obj)
+            except Exception:
+                pass
+
+    def _save_live_snapshot(self, path: str, obj: Dict[str, Any]) -> None:
+        if not isinstance(obj, dict) or not obj.get("available") or obj.get("is_replay"):
+            return
+        try:
+            atomic_write_json(path, obj, ensure_ascii=False)
+        except Exception as e:
+            logger.debug("smart_money live snapshot save failed %s: %s", path, e)
+
+    def _run_bg_singleflight(self, key: str, fn) -> None:
+        with self._swr_lock:
+            if key in self._swr_inflight:
+                return
+            self._swr_inflight.add(key)
+
+        def _worker() -> None:
+            try:
+                with request_priority("background"):
+                    fn()
+            except Exception as e:
+                logger.debug("smart_money bg refresh failed %s: %s", key, e)
+            finally:
+                with self._swr_lock:
+                    self._swr_inflight.discard(key)
+
+        threading.Thread(target=_worker, daemon=True, name=f"sm-swr-{key[:24]}").start()
 
     def _get_json(self, url: str, timeout: float = 7.0, headers: Optional[Dict[str, str]] = None) -> Optional[Any]:
         try:
@@ -1730,26 +1783,41 @@ class SmartMoneyEngine:
         if not force:
             with self._cache_lock:
                 hit = self._stock_cache.get(ck)
-                if hit and (now_ts - hit[0]) < ttl:
+            if hit:
+                if (now_ts - hit[0]) < ttl:
+                    return hit[1]
+                # 过期 SWR：有历史缓存先秒返旧值，后台单飞刷新并通知前端
+                if asof is None and kline_rows is None:
+                    self._run_bg_singleflight(
+                        f"stock:{ck}",
+                        lambda: self.analyze_stock(norm, asof_date=None, force=True),
+                    )
                     return hit[1]
 
+        prio = get_request_priority()
+
         def _fetch_kl() -> List[Dict[str, Any]]:
-            if kline_rows is not None:
-                return kline_rows
-            if self.data_fetcher is None:
-                return []
-            try:
-                df = self.data_fetcher.get_kline(norm, period="daily", count=300 if asof else 150)
-                if df is None or df.empty:
+            with request_priority(prio):
+                if kline_rows is not None:
+                    return kline_rows
+                if self.data_fetcher is None:
                     return []
-                return df[["date", "open", "close", "high", "low", "volume"]].to_dict("records")
-            except Exception:
-                return []
+                try:
+                    df = self.data_fetcher.get_kline(norm, period="daily", count=300 if asof else 150)
+                    if df is None or df.empty:
+                        return []
+                    return df[["date", "open", "close", "high", "low", "volume"]].to_dict("records")
+                except Exception:
+                    return []
+
+        def _wrap(fn, *args):
+            with request_priority(prio):
+                return fn(*args)
 
         with ThreadPoolExecutor(max_workers=4) as ex:
-            f_flow = ex.submit(self.fetch_stock_money_flow, norm, 60 if asof else 35, asof)
-            f_lhb = ex.submit(self.fetch_stock_lhb_org, norm, asof)
-            f_blk = ex.submit(self.fetch_stock_block_trades, norm, asof)
+            f_flow = ex.submit(_wrap, self.fetch_stock_money_flow, norm, 60 if asof else 35, asof)
+            f_lhb = ex.submit(_wrap, self.fetch_stock_lhb_org, norm, asof)
+            f_blk = ex.submit(_wrap, self.fetch_stock_block_trades, norm, asof)
             f_kl = ex.submit(_fetch_kl)
             flow_rows = f_flow.result()
             lhb_rows = f_lhb.result()
@@ -1770,22 +1838,12 @@ class SmartMoneyEngine:
                 if len(self._stock_cache) > 300:
                     oldest = min(self._stock_cache, key=lambda k: self._stock_cache[k][0])
                     self._stock_cache.pop(oldest, None)
+            if asof is None:
+                realtime_hub.publish(f"stock:{norm}")
         return res
 
-    def get_watchlist_badge(self, code: str) -> Optional[Dict[str, Any]]:
-        """供自选盯盘池并发调用的轻量级机构行为徽章（复用 300s 缓存）"""
-        norm = _norm_code(code)
-        if not norm:
-            return None
-        ck = f"{norm}:live"
-        with self._cache_lock:
-            hit = self._stock_cache.get(ck)
-            if hit and (time.time() - hit[0]) < 300.0:
-                res = hit[1]
-            else:
-                res = None
-        if res is None:
-            res = self.analyze_stock(norm, force=False)
+    @staticmethod
+    def _format_watchlist_badge(res: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
         if not res or not res.get("available"):
             return None
         m = res.get("metrics") or {}
@@ -1800,8 +1858,29 @@ class SmartMoneyEngine:
             "lhb_org_net_30d_wan": m.get("lhb_org_net_30d_wan"),
         }
 
+    def get_watchlist_badge(self, code: str, non_blocking: bool = False) -> Optional[Dict[str, Any]]:
+        """供自选盯盘池调用的轻量级机构行为徽章（复用 300s 缓存；non_blocking=True 时绝不阻塞请求）"""
+        norm = _norm_code(code)
+        if not norm:
+            return None
+        ck = f"{norm}:live"
+        now_ts = time.time()
+        with self._cache_lock:
+            hit = self._stock_cache.get(ck)
+        if hit and (now_ts - hit[0]) < 300.0:
+            return self._format_watchlist_badge(hit[1])
+        if non_blocking:
+            def _bg_badge() -> None:
+                res_bg = self.analyze_stock(norm, force=True)
+                if res_bg and res_bg.get("available"):
+                    realtime_hub.publish("watchlist")
+            self._run_bg_singleflight(f"wl_badge:{norm}", _bg_badge)
+            return self._format_watchlist_badge(hit[1]) if hit else None
+        res = self.analyze_stock(norm, force=False)
+        return self._format_watchlist_badge(res)
+
     def get_market_org_leaderboard(self, target_date: Optional[str] = None, force: bool = False) -> Dict[str, Any]:
-        """全市场每日龙虎榜「机构专用」席位净买 TOP10 vs 净卖 TOP10"""
+        """全市场每日龙虎榜「机构专用」席位净买 TOP10 vs 净卖 TOP10（实时模式 SWR 秒返）"""
         asof = str(target_date).strip()[:10] if target_date else None
         ck = asof or "live"
         ttl = 1800.0 if asof else 180.0
@@ -1809,8 +1888,17 @@ class SmartMoneyEngine:
         if not force:
             with self._cache_lock:
                 hit = self._lhb_board_cache.get(ck)
-                if hit and (now_ts - hit[0]) < ttl:
+            if hit:
+                if hit[0] > 0.0 and (now_ts - hit[0]) < ttl:
                     return hit[1]
+                if asof is None:
+                    self._run_bg_singleflight(
+                        "org_leaderboard",
+                        lambda: self.get_market_org_leaderboard(target_date=None, force=True),
+                    )
+                    out = dict(hit[1])
+                    out["stale_refreshing"] = True
+                    return out
 
         filter_q = f"&filter=(TRADE_DATE%3C%3D'{asof}')" if asof else ""
         url = (
@@ -1826,6 +1914,13 @@ class SmartMoneyEngine:
         if res.get("available"):
             with self._cache_lock:
                 self._lhb_board_cache[ck] = (time.time(), res)
+            if asof is None:
+                self._save_live_snapshot(self._lhb_snapshot_path, res)
+                realtime_hub.publish("org_leaderboard", updated_at=res.get("generated_at"))
+        elif asof is None:
+            # 盘中尚未披露龙虎榜时短时负缓存 45s，避免每次切 Tab 重复撞东财接口
+            with self._cache_lock:
+                self._lhb_board_cache[ck] = (time.time() - (ttl - 45.0), res)
         return res
 
     def _fetch_index_30m_bars(self, symbol: str = "sh000001", count: int = 80) -> List[Dict[str, Any]]:
@@ -1983,8 +2078,17 @@ class SmartMoneyEngine:
         if not force:
             with self._cache_lock:
                 hit = self._core_flow_cache.get(ck)
-                if hit and (now_ts - hit[0]) < ttl:
+            if hit:
+                if hit[0] > 0.0 and (now_ts - hit[0]) < ttl:
                     return hit[1]
+                if asof is None:
+                    self._run_bg_singleflight(
+                        f"core_flow:{int(limit)}",
+                        lambda: self.get_market_core_flow(target_date=None, limit=limit, force=True),
+                    )
+                    out = dict(hit[1])
+                    out["stale_refreshing"] = True
+                    return out
 
         # 1) 优先复用 30 分钟历史基底缓存（盘中轮询零耗时重抓历史 240 只）
         base_key = f"{asof or f'live:{today_str}'}:{int(limit)}"
@@ -2017,30 +2121,65 @@ class SmartMoneyEngine:
             if not items and not is_rt_day:
                 return {"available": False, "trade_date": asof, "is_replay": bool(asof), "reason": "暂无全市场活跃股池"}
 
-            def _fetch_item(it: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-                code = _norm_code(it.get("code"))
-                if not code:
-                    return None
-                flows = self._fetch_stock_history_flow_only(code, days=60 if asof else 20, asof_date=asof)
-                if not flows:
-                    return None
-                return {"code": code, "name": str(it.get("name") or code), "flows": flows}
+            # 盘中交互式首开时：绝不同步阻塞拉 240 只个股历史资金流（会占满新浪桶 45s 引发全站级联雪崩）！
+            # 先用实时主战场榜单 + 同花顺全A + 历史存档毫秒级出首屏，后台低优先级静默补齐 240 股历史序列并 SSE 推送。
+            if asof is None and is_rt_day and get_request_priority() == "interactive" and not force:
+                hist_flows = []
 
-            with ThreadPoolExecutor(max_workers=10) as ex:
-                hist_flows = [x for x in ex.map(_fetch_item, items) if x] if items else []
-            if hist_flows:
-                with self._cache_lock:
-                    self._hist_pool_cache[base_key] = (time.time(), hist_flows)
-                    if len(self._hist_pool_cache) > 20:
-                        oldest = min(self._hist_pool_cache, key=lambda k: self._hist_pool_cache[k][0])
-                        self._hist_pool_cache.pop(oldest, None)
+                def _warm_hist_pool_bg(pool_items: List[Dict[str, Any]] = list(items), b_key: str = base_key) -> None:
+                    def _fetch_bg_item(it: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+                        with request_priority("background"):
+                            code = _norm_code(it.get("code"))
+                            if not code:
+                                return None
+                            flows = self._fetch_stock_history_flow_only(code, days=20, asof_date=None)
+                            if not flows:
+                                return None
+                            return {"code": code, "name": str(it.get("name") or code), "flows": flows}
+
+                    with ThreadPoolExecutor(max_workers=4) as ex_bg:
+                        fetched = [x for x in ex_bg.map(_fetch_bg_item, pool_items) if x] if pool_items else []
+                    if fetched:
+                        with self._cache_lock:
+                            self._hist_pool_cache[b_key] = (time.time(), fetched)
+                        self.get_market_core_flow(target_date=None, limit=limit, force=True)
+
+                self._run_bg_singleflight(f"hist_pool:{base_key}", _warm_hist_pool_bg)
+            else:
+                cur_prio = get_request_priority()
+                workers = 4 if cur_prio == "background" else 8
+
+                def _fetch_item(it: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+                    with request_priority(cur_prio):
+                        code = _norm_code(it.get("code"))
+                        if not code:
+                            return None
+                        flows = self._fetch_stock_history_flow_only(code, days=60 if asof else 20, asof_date=asof)
+                        if not flows:
+                            return None
+                        return {"code": code, "name": str(it.get("name") or code), "flows": flows}
+
+                with ThreadPoolExecutor(max_workers=workers) as ex:
+                    hist_flows = [x for x in ex.map(_fetch_item, items) if x] if items else []
+                if hist_flows:
+                    with self._cache_lock:
+                        self._hist_pool_cache[base_key] = (time.time(), hist_flows)
+                        if len(self._hist_pool_cache) > 20:
+                            oldest = min(self._hist_pool_cache, key=lambda k: self._hist_pool_cache[k][0])
+                            self._hist_pool_cache.pop(oldest, None)
 
         # 2) 盘中/当日交易时段：并发抓取同花顺全A 90行业资金流 + 新浪前limit实时流 + 30m 指数 K 线
+        cur_prio2 = get_request_priority()
+
+        def _pcall(fn, *args):
+            with request_priority(cur_prio2):
+                return fn(*args)
+
         with ThreadPoolExecutor(max_workers=4) as ex:
-            f_idx1 = ex.submit(self._fetch_index_30m_bars, "sh000001", 240)
-            f_idx2 = ex.submit(self._fetch_index_30m_bars, "sz399006", 240)
-            f_ths = ex.submit(self.fetch_ths_full_market_flow, force) if asof is None else None
-            f_rt = ex.submit(self._fetch_realtime_market_map, max(int(limit), 240), force) if is_rt_day else None
+            f_idx1 = ex.submit(_pcall, self._fetch_index_30m_bars, "sh000001", 240)
+            f_idx2 = ex.submit(_pcall, self._fetch_index_30m_bars, "sz399006", 240)
+            f_ths = ex.submit(_pcall, self.fetch_ths_full_market_flow, force) if asof is None else None
+            f_rt = ex.submit(_pcall, self._fetch_realtime_market_map, max(int(limit), 240), force) if is_rt_day else None
             idx_bars = {
                 "sh000001": f_idx1.result() or [],
                 "sz399006": f_idx2.result() or [],
@@ -2093,5 +2232,8 @@ class SmartMoneyEngine:
                 if len(self._core_flow_cache) > 40:
                     oldest = min(self._core_flow_cache, key=lambda k: self._core_flow_cache[k][0])
                     self._core_flow_cache.pop(oldest, None)
+            if asof is None:
+                self._save_live_snapshot(self._core_flow_snapshot_path, res)
+                realtime_hub.publish("core_flow", updated_at=res.get("generated_at"))
         return res
 

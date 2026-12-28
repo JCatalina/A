@@ -28,7 +28,8 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import requests
 
-from core.http_client import ThreadLocalHttpClient, throttled_request
+from core.http_client import ThreadLocalHttpClient, request_priority, throttled_request
+from core.realtime_hub import realtime_hub
 
 logger = logging.getLogger(__name__)
 
@@ -139,6 +140,7 @@ class WatchlistEngine:
             },
         )
         self._quote_cache: "OrderedDict[str, Tuple[float, Dict[str, Any]]]" = OrderedDict()
+        self._quote_refreshing = False
 
     def _read_store(self) -> Dict[str, Any]:
         with self._lock:
@@ -160,26 +162,56 @@ class WatchlistEngine:
         with self._lock:
             atomic_write_json(self.store_path, data, indent=2)
 
-    def _fetch_quotes_batch(self, codes: List[str]) -> Dict[str, Dict[str, Any]]:
+    def _fetch_quotes_batch(self, codes: List[str], allow_swr: bool = True) -> Dict[str, Dict[str, Any]]:
         normed = [_norm_code(c) for c in codes if _norm_code(c)]
         if not normed:
             return {}
         now = time.time()
         out: Dict[str, Dict[str, Any]] = {}
         missing: List[str] = []
+        stale_codes: List[str] = []
         with self._cache_lock:
             for c in normed:
                 cached = self._quote_cache.get(c)
                 if cached and (now - cached[0]) < 15.0:
                     self._quote_cache.move_to_end(c)
                     out[c] = cached[1]
+                elif cached and allow_swr:
+                    self._quote_cache.move_to_end(c)
+                    out[c] = cached[1]
+                    stale_codes.append(c)
                 else:
                     if cached is not None:
                         self._quote_cache.pop(c, None)
                     missing.append(c)
+            need_bg = bool(stale_codes) and not self._quote_refreshing
+            if need_bg:
+                self._quote_refreshing = True
 
-        for i in range(0, len(missing), 40):
-            chunk = missing[i:i + 40]
+        if need_bg:
+            bg_targets = list(stale_codes)
+
+            def _bg_quotes() -> None:
+                try:
+                    with request_priority("background"):
+                        updated = self._fetch_quotes_live(bg_targets)
+                    if updated:
+                        realtime_hub.publish("watchlist")
+                finally:
+                    with self._cache_lock:
+                        self._quote_refreshing = False
+
+            threading.Thread(target=_bg_quotes, daemon=True, name="watchlist-quotes-swr").start()
+
+        if missing:
+            out.update(self._fetch_quotes_live(missing))
+        return out
+
+    def _fetch_quotes_live(self, codes: List[str]) -> Dict[str, Dict[str, Any]]:
+        now = time.time()
+        out: Dict[str, Dict[str, Any]] = {}
+        for i in range(0, len(codes), 40):
+            chunk = codes[i:i + 40]
             syms = [_symbol_prefix(c) for c in chunk if _symbol_prefix(c)]
             if not syms:
                 continue
@@ -224,9 +256,6 @@ class WatchlistEngine:
                         for ck, qv in parsed_chunk.items():
                             self._quote_cache[ck] = (now, qv)
                             self._quote_cache.move_to_end(ck)
-                        expired_keys = [k for k, (ts, _) in self._quote_cache.items() if (now - ts) >= 15.0]
-                        for ek in expired_keys:
-                            self._quote_cache.pop(ek, None)
                         while len(self._quote_cache) > self.MAX_QUOTE_CACHE:
                             self._quote_cache.popitem(last=False)
             except Exception as e:
@@ -324,15 +353,14 @@ class WatchlistEngine:
         sm_map: Dict[str, Optional[Dict[str, Any]]] = {}
         if with_quotes and raw_items and self.smart_money_engine is not None:
             codes_sm = [_norm_code(it.get("code")) for it in raw_items if _norm_code(it.get("code"))]
-            if codes_sm:
-                def _fetch_sm(c: str) -> Tuple[str, Optional[Dict[str, Any]]]:
+            for c in codes_sm:
+                try:
                     try:
-                        return c, self.smart_money_engine.get_watchlist_badge(c)
-                    except Exception:
-                        return c, None
-                with ThreadPoolExecutor(max_workers=min(4, len(codes_sm))) as ex:
-                    for c, badge in ex.map(_fetch_sm, codes_sm):
-                        sm_map[c] = badge
+                        sm_map[c] = self.smart_money_engine.get_watchlist_badge(c, non_blocking=True)
+                    except TypeError:
+                        sm_map[c] = self.smart_money_engine.get_watchlist_badge(c)
+                except Exception:
+                    sm_map[c] = None
 
         enriched: List[Dict[str, Any]] = []
         broken = in_dip = hit_target = near_defense = 0

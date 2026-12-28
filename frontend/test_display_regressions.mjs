@@ -193,8 +193,8 @@ async function main() {
     assert.ok(allCss.includes("@media (max-width: 768px)"));
 
     const shellHtml = fs.readFileSync(path.join(__dirname, "index.html"), "utf8");
-    assert.ok(shellHtml.includes('/static/styles/main.css?v=4.10.0'));
-    assert.ok(shellHtml.includes('type="module" src="/static/main.js?v=4.10.0"'));
+    assert.ok(shellHtml.includes('/static/styles/main.css?v=4.10.1'));
+    assert.ok(shellHtml.includes('type="module" src="/static/main.js?v=4.10.1"'));
     assert.ok(shellHtml.includes('id="tabAtlasView"'));
     assert.ok(shellHtml.includes('id="tabVolumeSurgeView"'));
     assert.ok(shellHtml.includes('id="globalDateBar"'));
@@ -1324,7 +1324,160 @@ async function main() {
     assert.match(element("vsBtContent").innerHTML, /起涨点阶段/);
     assert.doesNotMatch(element("vsBtContent").innerHTML, /undefined|NaN|高胜率|多头期望/);
 
-    console.log("PASS: ESM architecture, hash router, active-tab poller, modular CSS, score/ICE/factor/screener/news/intraday/journal/guide/resonance/rebound-picks/volume-pulse/atlas display regressions");
+    // -----------------------------------------------------------------------
+    // 14. 盘中极致秒切、请求取消、SSE 安全降级、MRDI 零延迟复用与复盘惰性渲染回归
+    // -----------------------------------------------------------------------
+    const apiMod = await import("./core/api.js");
+    const realtimeMod = await import("./core/realtime.js");
+
+    // 14.1 createAbortableGuard 自动中止旧请求与 isAbortError 识别
+    const guard = apiMod.createAbortableGuard();
+    const r1 = guard.next();
+    assert.equal(guard.isLatest(r1.token), true);
+    const r2 = guard.next();
+    assert.equal(guard.isLatest(r1.token), false);
+    assert.equal(guard.isLatest(r2.token), true);
+    if (r1.signal) assert.equal(r1.signal.aborted, true, "新请求必须自动中止旧请求 signal");
+    guard.abort();
+    if (r2.signal) assert.equal(r2.signal.aborted, true, "onLeave abort() 必须中止当前在途请求");
+    assert.equal(apiMod.isAbortError({ name: "AbortError" }), true);
+    assert.equal(apiMod.isAbortError(new Error("normal")), false);
+
+    // 14.2 SSE realtime 模块在无 EventSource 环境安全降级，且订阅路由支持精确+通配
+    realtimeMod.connectRealtime();
+    assert.equal(realtimeMod.isRealtimeConnected(), false);
+    const rtHits = [];
+    const unsub1 = realtimeMod.subscribeChannel("macro:*", (ev) => rtHits.push(`wild:${ev.channel}`), { debounceMs: 5 });
+    const unsub2 = realtimeMod.subscribeChannel("intraday", (ev) => rtHits.push(`exact:${ev.channel}`), { debounceMs: 5 });
+    realtimeMod.__emitRealtimeForTest({ channel: "macro:sh000001" });
+    realtimeMod.__emitRealtimeForTest({ channel: "intraday" });
+    realtimeMod.__emitRealtimeForTest({ channel: "atlas" });
+    await new Promise((r) => setTimeout(r, 30));
+    unsub1();
+    unsub2();
+    assert.deepEqual(rtHits.sort(), ["exact:intraday", "wild:macro:sh000001"]);
+
+    // 14.3 MRDI 切入时 0ms 直接复用 store.currentMacroData（无需等待网络请求）
+    storeMod.store.selectedDate = null;
+    storeMod.store.currentMacroSymbol = "sh000001";
+    storeMod.store.currentMrdiSymbol = "sh000001";
+    storeMod.store.currentMacroData = {
+        symbol: "sh000001",
+        update_time: "2026-12-18 10:30:05",
+        current_price: 3350.0,
+        asof_date: "2026-12-18",
+        is_replay: false,
+        daily_kline_full: Array.from({ length: 40 }, (_, i) => ({
+            date: `2026-11-${String((i % 28) + 1).padStart(2, "0")}`,
+            open: 3300 + i, close: 3310 + i, high: 3320 + i, low: 3290 + i, volume: 100000,
+        })),
+        clustered_levels: { supports: [], resistances: [] },
+        timeframes: { "30": { score: 0.2, label: "偏强" }, "60": { score: 0.3, label: "偏强" }, "240": { score: 0.4, label: "偏多" } },
+    };
+    await mrdiPageMod.loadMrdiAnalysis("sh000001");
+    assert.equal(element("mrdiUpdateTime").textContent, "2026-12-18 10:30:05", "MRDI 必须 0ms 复用同指数大盘缓存");
+
+    // 14.4 复盘日报惰性维度渲染：默认只渲染 overview，不提前构建隐藏维度的卡片与图表
+    element("reviewOverviewCards").innerHTML = "";
+    element("reviewSentimentCards").innerHTML = "";
+    reportReviewMod.renderReviewReport({
+        date: "2026-12-18", weekday: "周五", generated_at: "2026-12-18 15:35:00",
+        state: { tone: "up", label: "温和放量" }, headline: ["测试摘要"],
+        indices: [{ symbol: "sh000001", name: "上证指数", close: 3350, pct: 0.8, pct5: 1.5, amount_yi: 4500 }],
+        turnover: { amount_yi: 12000, label: "放量", change_pct: 8.2, prev_yi: 11000, series: [] },
+        breadth: { available: true, up: 3500, down: 1500, up_ratio: 70.0 },
+        limits: { limit_up: 66, limit_down: 3, broken: 8, seal_rate: 89.2, max_board: 5, continuous: 12, promotion_rate: 30.0 },
+        limit_history: [],
+    });
+    assert.match(element("reviewOverviewCards").innerHTML, /上证指数/, "当前可见 overview 维度应立即渲染");
+    assert.equal(element("reviewSentimentCards").innerHTML, "", "隐藏的 sentiment 维度不应在首屏同步渲染");
+    reportReviewMod.switchReviewDim("sentiment");
+    assert.match(element("reviewSentimentCards").innerHTML, /66/, "切换到 sentiment 维度后应按需惰性渲染");
+
+    // -----------------------------------------------------------------------
+    // 15. 个股详情跳转/名称兜底/防异常/返回原处 专项回归
+    // -----------------------------------------------------------------------
+    const stockMetaMod = await import("./core/stock_meta.js");
+    // 15.1 个股模板初始态严禁硬编码“贵州茅台”，避免跳任意股票时错闪茅台标题
+    assert.ok(!stockTemplate.includes("贵州茅台"), "stockTemplate 初始态不应硬编码贵州茅台");
+    assert.ok(stockTemplate.includes('id="stockStatusBanner"'), "缺少内联错误/重试提示条 stockStatusBanner");
+    assert.ok(stockTemplate.includes('id="stockChartLoadingMask"'), "缺少 K 线加载遮罩 stockChartLoadingMask");
+
+    // 15.2 股票名称注册中心拒收占位名并跨页共享真实中文名
+    assert.equal(stockMetaMod.isPlaceholderStockName("标的600584", "600584"), true);
+    assert.equal(stockMetaMod.isPlaceholderStockName("600584", "600584"), true);
+    assert.equal(stockMetaMod.isPlaceholderStockName("长电科技", "600584"), false);
+    assert.equal(stockMetaMod.rememberStockName("688999", "标的688999"), "");
+    stockMetaMod.rememberStockName("688999", "测试芯片", "半导体");
+    assert.equal(stockMetaMod.resolveStockName("688999", "标的688999"), "测试芯片");
+    assert.equal(stockMetaMod.resolveStockIndustry("688999"), "半导体");
+
+    // 15.3 renderStockSummary 遇到占位名与缺失 price/change_pct 时不崩溃且优先显示已知中文名
+    stockMod.renderStockSummary({
+        code: "688999", name: "标的688999", industry: "", price: null, change_pct: undefined,
+        turnover: null, chips: {}, prediction: {},
+    });
+    assert.equal(element("stockTitle").innerText, "测试芯片");
+    assert.equal(element("stockIndustryBadge").innerText, "半导体");
+    assert.equal(element("currentPrice").innerText, "--");
+    assert.equal(element("changePct").innerText, "--%");
+
+    // 15.4 renderLevelsMatrix 遇到缺字段条目时不崩溃
+    stockMod.renderLevelsMatrix({
+        supports: [{ label: "S1", center_price: null, price_range: null, stars: null, sources: null }],
+        resistances: [{ label: "R1", center_price: 25.5, price_range: [25.0, 26.0], stars: 3, sources: ["前高"] }],
+    });
+    assert.match(element("levelsGrid").innerHTML, /25\.50元/);
+    assert.doesNotMatch(element("levelsGrid").innerHTML, /NaN|undefined/);
+
+    // 15.5 来源工作区快照记录 sourceCode / historyDepth，连续跳两只股不覆盖来源页且返回用 replace 不鬼打墙
+    const historyOps = [];
+    const origPush = globalThis.window.history.pushState;
+    const origReplace = globalThis.window.history.replaceState;
+    globalThis.window.scrollY = 920;
+    globalThis.window.history.pushState = (st, _t, url) => {
+        historyOps.push(["push", url, st]);
+        globalThis.window.location.hash = url;
+        globalThis.window.history.state = st;
+    };
+    globalThis.window.history.replaceState = (st, _t, url) => {
+        historyOps.push(["replace", url, st]);
+        globalThis.window.location.hash = url;
+        globalThis.window.history.state = st;
+    };
+    try {
+        mainMod.switchWorkspace("volume_surge", { fromHash: true });
+        globalThis.window.scrollY = 920;
+        mainMod.switchWorkspace("stock", { code: "688999", historyMode: "push" });
+        assert.equal(storeMod.store.lastNonStockOrigin?.tabKey, "volume_surge");
+        assert.equal(storeMod.store.lastNonStockOrigin?.sourceCode, "688999");
+        assert.equal(storeMod.store.lastNonStockOrigin?.scrollY, 920);
+        assert.equal(storeMod.store.lastNonStockOrigin?.historyDepth, 1);
+
+        // 个股页内再切第二只股票：来源仍为 volume_surge，historyDepth 增为 2
+        mainMod.switchWorkspace("stock", { code: "300308", historyMode: "push" });
+        assert.equal(storeMod.store.lastNonStockOrigin?.tabKey, "volume_surge");
+        assert.equal(storeMod.store.lastNonStockOrigin?.sourceCode, "688999");
+        assert.equal(storeMod.store.lastNonStockOrigin?.historyDepth, 2);
+
+        // 点击返回来源页：应使用 replaceState 切回 volume_surge，避免 pushState 造成后退鬼打墙
+        historyOps.length = 0;
+        storeMod.returnToOriginWorkspace();
+        assert.equal(storeMod.store.activeTab, "volume_surge");
+        assert.equal(historyOps.some(op => op[0] === "push"), false, "多级跳转返回不应再 pushState 制造历史循环");
+        assert.equal(historyOps.some(op => op[0] === "replace" && op[1] === "#/volume-surge"), true);
+    } finally {
+        globalThis.window.history.pushState = origPush;
+        globalThis.window.history.replaceState = origReplace;
+        globalThis.window.scrollY = 0;
+    }
+
+    // 15.6 intraday_t 无分时数据时渲染清晰提示而非空白 clear()
+    let lastOption = null;
+    tChartMod.renderIntradayTChart({ setOption: (opt) => { lastOption = opt; }, clear: () => { throw new Error("不应只调用 clear() 留白屏"); } }, { available: false, message: "暂未获取到分时数据" });
+    assert.ok(lastOption?.graphic?.length >= 1, "分时无数据时应渲染 graphic 空态文案");
+
+    console.log("PASS: ESM architecture, hash router, active-tab poller, modular CSS, score/ICE/factor/screener/news/intraday/journal/guide/resonance/rebound-picks/volume-pulse/atlas/realtime-perf/stock-nav display regressions");
     process.exit(0);
 }
 

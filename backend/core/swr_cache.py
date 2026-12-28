@@ -16,12 +16,14 @@ import time
 from typing import Any, Callable, Dict, Optional, Tuple
 
 from core.atomic_io import atomic_write_json
+from core.http_client import request_priority
+from core.realtime_hub import realtime_hub
 
 logger = logging.getLogger(__name__)
 
 
 class DiskSWRCache:
-    """线程安全的单键内存 + 磁盘 SWR 缓存（含并发单飞合并）。"""
+    """线程安全的单键内存 + 磁盘 SWR 缓存（含并发单飞合并 + 实时版本广播）。"""
 
     def __init__(
         self,
@@ -32,6 +34,8 @@ class DiskSWRCache:
         validator_fn: Optional[Callable[[Any], bool]] = None,
         max_disk_age_sec: float = 7 * 86400.0,
         singleflight_timeout: float = 90.0,
+        channel: Optional[str] = None,
+        on_update: Optional[Callable[[Dict[str, Any]], None]] = None,
     ) -> None:
         self.name = str(name)
         self.snapshot_path = snapshot_path
@@ -40,6 +44,8 @@ class DiskSWRCache:
         self._validator_fn = validator_fn or (lambda x: isinstance(x, dict) and bool(x))
         self._max_disk_age_sec = max(60.0, float(max_disk_age_sec))
         self._singleflight_timeout = max(5.0, float(singleflight_timeout))
+        self._channel = channel or self.name
+        self._on_update = on_update
 
         self._lock = threading.Lock()
         self._cache: Optional[Tuple[float, Dict[str, Any]]] = None
@@ -70,6 +76,19 @@ class DiskSWRCache:
         except Exception as exc:
             logger.warning("DiskSWRCache[%s] disk save failed: %s", self.name, exc)
 
+    def _notify_updated(self, res: Dict[str, Any]) -> None:
+        updated_at = res.get("generated_at") or res.get("updated_at") or res.get("update_time")
+        try:
+            if self._channel:
+                realtime_hub.publish(self._channel, updated_at=str(updated_at) if updated_at else None)
+        except Exception:
+            pass
+        if self._on_update is not None:
+            try:
+                self._on_update(res)
+            except Exception:
+                pass
+
     def _trigger_bg_refresh(self) -> None:
         my_ev: Optional[threading.Event] = None
         with self._lock:
@@ -81,11 +100,13 @@ class DiskSWRCache:
 
         def _worker() -> None:
             try:
-                res = self._compute_fn()
+                with request_priority("background"):
+                    res = self._compute_fn()
                 if self._validator_fn(res):
                     with self._lock:
                         self._cache = (time.time(), res)
                     self._save_to_disk(res)
+                    self._notify_updated(res)
             except Exception as exc:
                 logger.warning("DiskSWRCache[%s] background refresh failed: %s", self.name, exc)
             finally:
@@ -101,6 +122,11 @@ class DiskSWRCache:
             daemon=True,
             name=f"swr-refresh-{self.name}",
         ).start()
+
+    def get_if_cached(self) -> Optional[Dict[str, Any]]:
+        """非阻塞只读获取当前内存/冷启动快照，无缓存返回 None。"""
+        with self._lock:
+            return self._cache[1] if self._cache is not None else None
 
     def get(self, force: bool = False, allow_swr: bool = True) -> Dict[str, Any]:
         ttl = max(0.0, float(self._ttl_fn()))
@@ -150,6 +176,7 @@ class DiskSWRCache:
                 with self._lock:
                     self._cache = (time.time(), res)
                 self._save_to_disk(res)
+                self._notify_updated(res)
             return res
 
         try:
@@ -158,6 +185,7 @@ class DiskSWRCache:
                 with self._lock:
                     self._cache = (time.time(), res)
                 self._save_to_disk(res)
+                self._notify_updated(res)
             return res
         finally:
             with self._lock:
@@ -175,6 +203,7 @@ class DiskSWRCache:
             self._cache = (time.time(), payload)
         if save_disk:
             self._save_to_disk(payload)
+        self._notify_updated(payload)
 
     def invalidate(self) -> None:
         with self._lock:

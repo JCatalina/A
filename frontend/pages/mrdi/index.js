@@ -2,10 +2,11 @@
  * MRDI 动量共振与多周期决策模型工作区
  */
 import { escapeHtml } from "../../core/format.js";
-import { createRequestGuard } from "../../core/api.js";
+import { createAbortableGuard, isAbortError } from "../../core/api.js";
 import { getOrInitChart, resizeCharts } from "../../core/charts.js";
 import { calcMA, calcMACD } from "../../core/indicators.js";
 import { store } from "../../core/store.js";
+import { subscribeChannel } from "../../core/realtime.js";
 import { mrdiTemplate } from "./template.js";
 import {
     calculateMRDI,
@@ -13,17 +14,75 @@ import {
     generateDecisionCockpit,
 } from "./engine.js";
 
-const mrdiGuard = createRequestGuard();
+const mrdiGuard = createAbortableGuard();
 let currentMrdiScale = "240";
+let lastMrdiRenderSig = "";
 let mountedEl = null;
 
+function _renderMrdiData(data, symbol, dateStr) {
+    if (!data) return;
+    const sig = `${symbol}|${dateStr || ""}|${currentMrdiScale}|${data.update_time || ""}|${data.current_price ?? ""}`;
+    if (sig === lastMrdiRenderSig) return;
+    lastMrdiRenderSig = sig;
+    store.currentMrdiData = data;
+
+    const updateEl = document.getElementById("mrdiUpdateTime");
+    if (updateEl) updateEl.textContent = data.update_time || new Date().toLocaleString("zh-CN");
+
+    const kData = data.daily_kline_full?.length >= 30
+        ? data.daily_kline_full
+        : (data.all_kline_data?.["240"] || data.kline_data || []);
+    const mrdiResult = calculateMRDI(kData);
+    const dirResult = calculateMultiTimeframeDirection(data);
+    const cockpit = generateDecisionCockpit(mrdiResult, dirResult);
+
+    const renders = [
+        ["cockpit", () => renderMrdiCockpit(cockpit, mrdiResult, dirResult)],
+        ["signal", () => renderMrdiSignalCard(mrdiResult)],
+        ["scoreGrid", () => renderMrdiScoreGrid(mrdiResult)],
+        ["operation", () => renderMrdiOperationCard(dirResult, cockpit)],
+        ["direction", () => renderMrdiDirectionCard(dirResult)],
+        ["levels", () => renderMrdiLevels(data.clustered_levels, kData)],
+        ["confirm", () => renderMrdiConfirmCard(mrdiResult, dirResult)],
+        ["maturity", () => renderMrdiMaturityGrid(mrdiResult, dirResult)],
+        ["ladder", () => renderMrdiLadder(mrdiResult, dirResult)],
+        ["env", () => renderMrdiEnvCard(mrdiResult, kData)],
+        ["techChart", () => {
+            const chartKData = data.all_kline_data?.[currentMrdiScale] || data.all_kline_data?.["240"] || kData;
+            renderMrdiTechChart(chartKData, data.clustered_levels);
+        }],
+    ];
+    for (const [name, fn] of renders) {
+        try { fn(); } catch (err) { console.warn("MRDI render failed:", name, err); }
+    }
+
+    const stateEl = document.getElementById("mrdiDataState");
+    if (stateEl) stateEl.innerHTML = `<i class="fa-solid fa-circle-check" style="color:var(--neon-green)"></i> ${kData.length} 根K线已分析`;
+}
+
 export async function loadMrdiAnalysis(symbol = store.currentMrdiSymbol, opts = {}) {
-    const requestId = mrdiGuard.next();
     const dateStr = opts.date !== undefined ? opts.date : store.selectedDate;
+    const silent = !!opts.silent;
+    if (silent && dateStr) return;
+
+    // 零网络延迟瞬出：若大盘工作区已经拉取了同指数同日期的完整数据，立即复用渲染后再静默同步最新
+    const reusableMacro = store.currentMacroData;
+    const macroDate = reusableMacro?.is_replay ? (reusableMacro.asof_date || null) : null;
+    if (
+        !silent
+        && reusableMacro
+        && (reusableMacro.symbol || store.currentMacroSymbol) === symbol
+        && macroDate === (dateStr || null)
+        && (reusableMacro.daily_kline_full?.length >= 30 || reusableMacro.all_kline_data?.["240"]?.length >= 30)
+    ) {
+        _renderMrdiData(reusableMacro, symbol, dateStr);
+    }
+
+    const { token: requestId, signal } = mrdiGuard.next();
     try {
         const qs = new URLSearchParams({ symbol, scale: "240" });
         if (dateStr) qs.set("date", dateStr);
-        const res = await fetch(`/api/index/analysis?${qs.toString()}`);
+        const res = await fetch(`/api/index/analysis?${qs.toString()}`, signal ? { signal } : {});
         const json = await res.json();
         if (!mrdiGuard.isLatest(requestId)) return;
         if ((store.selectedDate || null) !== (dateStr || null)) return;
@@ -31,41 +90,9 @@ export async function loadMrdiAnalysis(symbol = store.currentMrdiSymbol, opts = 
             console.warn("MRDI: 未能获取指数数据");
             return;
         }
-        store.currentMrdiData = json.data;
-
-        const updateEl = document.getElementById("mrdiUpdateTime");
-        if (updateEl) updateEl.textContent = json.data.update_time || new Date().toLocaleString("zh-CN");
-
-        const kData = json.data.daily_kline_full?.length >= 30
-            ? json.data.daily_kline_full
-            : (json.data.all_kline_data?.["240"] || json.data.kline_data || []);
-        const mrdiResult = calculateMRDI(kData);
-        const dirResult = calculateMultiTimeframeDirection(json.data);
-        const cockpit = generateDecisionCockpit(mrdiResult, dirResult);
-
-        const renders = [
-            ["cockpit", () => renderMrdiCockpit(cockpit, mrdiResult, dirResult)],
-            ["signal", () => renderMrdiSignalCard(mrdiResult)],
-            ["scoreGrid", () => renderMrdiScoreGrid(mrdiResult)],
-            ["operation", () => renderMrdiOperationCard(dirResult, cockpit)],
-            ["direction", () => renderMrdiDirectionCard(dirResult)],
-            ["levels", () => renderMrdiLevels(json.data.clustered_levels, kData)],
-            ["confirm", () => renderMrdiConfirmCard(mrdiResult, dirResult)],
-            ["maturity", () => renderMrdiMaturityGrid(mrdiResult, dirResult)],
-            ["ladder", () => renderMrdiLadder(mrdiResult, dirResult)],
-            ["env", () => renderMrdiEnvCard(mrdiResult, kData)],
-            ["techChart", () => {
-                const chartKData = json.data.all_kline_data?.["240"] || kData;
-                renderMrdiTechChart(chartKData, json.data.clustered_levels);
-            }],
-        ];
-        for (const [name, fn] of renders) {
-            try { fn(); } catch (err) { console.warn("MRDI render failed:", name, err); }
-        }
-
-        const stateEl = document.getElementById("mrdiDataState");
-        if (stateEl) stateEl.innerHTML = `<i class="fa-solid fa-circle-check" style="color:var(--neon-green)"></i> ${kData.length} 根K线已分析`;
+        _renderMrdiData(json.data, symbol, dateStr);
     } catch (err) {
+        if (isAbortError(err)) return;
         console.error("MRDI load error", err);
     }
 }
@@ -452,12 +479,12 @@ function bindMrdiEvents() {
             if (store.currentMrdiData?.all_kline_data?.[currentMrdiScale]?.length > 0) {
                 renderMrdiTechChart(store.currentMrdiData.all_kline_data[currentMrdiScale], store.currentMrdiData.clustered_levels);
             } else {
-                const requestId = mrdiGuard.next();
+                const { token: requestId, signal } = mrdiGuard.next();
                 const dateStr = store.selectedDate;
                 try {
                     const qs = new URLSearchParams({ symbol: store.currentMrdiSymbol, scale: currentMrdiScale });
                     if (dateStr) qs.set("date", dateStr);
-                    const res = await fetch(`/api/index/analysis?${qs.toString()}`);
+                    const res = await fetch(`/api/index/analysis?${qs.toString()}`, signal ? { signal } : {});
                     const json = await res.json();
                     if (!mrdiGuard.isLatest(requestId)) return;
                     if ((store.selectedDate || null) !== (dateStr || null)) return;
@@ -467,6 +494,7 @@ function bindMrdiEvents() {
                         renderMrdiTechChart(kData, json.data.clustered_levels);
                     }
                 } catch (err) {
+                    if (isAbortError(err)) return;
                     console.error("MRDI scale change error", err);
                 }
             }
@@ -498,6 +526,13 @@ export function mount(rootEl) {
 
     getOrInitChart("mrdiTechChart");
     bindMrdiEvents();
+    subscribeChannel("macro:*", (ev) => {
+        if (store.activeTab !== "mrdi" || store.selectedDate) return;
+        const ch = String(ev?.channel || "");
+        if (ch === `macro:${store.currentMrdiSymbol}` || ch === "macro") {
+            loadMrdiAnalysis(store.currentMrdiSymbol, { silent: true });
+        }
+    });
     return mountedEl;
 }
 
@@ -511,5 +546,7 @@ export function onDateChange(date) {
     loadMrdiAnalysis(store.currentMrdiSymbol, { date });
 }
 
-export function onLeave() { }
+export function onLeave() {
+    mrdiGuard.abort();
+}
 

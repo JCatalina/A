@@ -2,17 +2,22 @@
  * 美股大盘三周期研判工作区
  */
 import { escapeHtml } from "../../core/format.js";
+import { createAbortableGuard, isAbortError } from "../../core/api.js";
 import { getChart, resizeCharts } from "../../core/charts.js";
 import { store } from "../../core/store.js";
 import { registerWorkspace } from "../../core/poller.js";
+import { subscribeChannel } from "../../core/realtime.js";
 import {
     loadMacroIndexAnalysis,
+    abortMacroPanelRequest,
     bindMacroCapsules,
     bindMacroScaleButtons,
 } from "../../core/macro_panel.js";
 import { usMacroTemplate } from "./template.js";
 
 const usMacroCache = {};
+const usTickerGuard = createAbortableGuard();
+let lastUsTickerSig = "";
 let usMacroPollPending = false;
 let usMacroRenderedUpdateTime = "";
 let mountedEl = null;
@@ -62,14 +67,19 @@ export function selectUsIndex(symbol) {
 export async function loadUsMarketIndices() {
     const el = document.getElementById("usMarketTicker");
     if (!el) return;
+    const { token, signal } = usTickerGuard.next();
     try {
-        const res = await fetch("/api/us/market/indices");
+        const res = await fetch("/api/us/market/indices", signal ? { signal } : {});
         const json = await res.json();
+        if (!usTickerGuard.isLatest(token)) return;
         const list = json.data || [];
         if (list.length === 0) {
             el.innerHTML = '<div class="ticker-loading">暂未获取到美股指数行情</div>';
             return;
         }
+        const sig = JSON.stringify([store.currentUsSymbol, list.map(x => [x.code, x.price, x.change_pct, x.quote_time])]);
+        if (sig === lastUsTickerSig) return;
+        lastUsTickerSig = sig;
         const items = list.map(idx => {
             const isUp = Number(idx.change_pct) >= 0;
             const active = idx.code === store.currentUsSymbol ? " active" : "";
@@ -82,6 +92,7 @@ export async function loadUsMarketIndices() {
         }).join("");
         el.innerHTML = `${items}<div class="us-ticker-time">行情源报价 ${escapeHtml(list[0].quote_time || "--")}</div>`;
     } catch (e) {
+        if (isAbortError(e)) return;
         console.error("Error loading US indices", e);
         el.innerHTML = '<div class="ticker-loading">美股指数行情获取失败</div>';
     }
@@ -108,6 +119,15 @@ export function mount(rootEl) {
         loadMacroIndexAnalysis(store.currentUsSymbol, { panel: US_MACRO_PANEL, silent: true });
     }, 60000, "us:poll");
 
+    subscribeChannel("us_macro:*", (ev) => {
+        if (store.activeTab !== "us") return;
+        const ch = String(ev?.channel || "");
+        if (ch === `us_macro:${store.currentUsSymbol}` || ch === "us_macro") {
+            loadMacroIndexAnalysis(store.currentUsSymbol, { panel: US_MACRO_PANEL, silent: true });
+        }
+        loadUsMarketIndices();
+    });
+
     return mountedEl;
 }
 
@@ -121,5 +141,8 @@ export function onEnter(opts = {}) {
     setTimeout(() => resizeCharts(["usMacroKlineChart"]), 120);
 }
 
-export function onLeave() {}
+export function onLeave() {
+    abortMacroPanelRequest(US_MACRO_PANEL);
+    usTickerGuard.abort();
+}
 

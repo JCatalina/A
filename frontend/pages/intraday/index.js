@@ -2,11 +2,13 @@
  * A股盘中数据分析与情绪监控工作区
  */
 import { escapeHtml, rptPct, rptNum, rptTone, rptCard, fmtSigned, chartTheme } from "../../core/format.js";
-import { createRequestGuard } from "../../core/api.js";
+import { createAbortableGuard, isAbortError } from "../../core/api.js";
 import { getOrInitChart, resizeCharts } from "../../core/charts.js";
 import { renderRichThemeCard } from "../../core/theme_card.js";
 import { store, navigateToStock, navigateToMacroSubView, openStockQuickView } from "../../core/store.js";
+import { rememberStockList, resolveStockName } from "../../core/stock_meta.js";
 import { registerWorkspace } from "../../core/poller.js";
+import { subscribeChannel } from "../../core/realtime.js";
 import { intradayTemplate } from "./template.js";
 
 const INTRADAY_CHART_IDS = [
@@ -16,8 +18,13 @@ const INTRADAY_CHART_IDS = [
     "intradayDistChart",
 ];
 
-const intradayGuard = createRequestGuard();
+const intradayGuard = createAbortableGuard();
+const coreFlowGuard = createAbortableGuard();
+const orgLbGuard = createAbortableGuard();
 const intradayCacheByDate = new Map();
+let lastIntradaySig = "";
+let lastCoreFlowSig = "";
+let lastOrgLbSig = "";
 let intradayThemeTab = "concept_inflow";
 let intradayLadderViewMode = "today";
 const expandedRichThemeKeys = new Set();
@@ -30,18 +37,27 @@ function resizeIntradayCharts() {
 export async function loadIntradaySentiment(opts = {}) {
     const force = !!opts.force;
     const silent = !!opts.silent;
+    const skipSub = !!opts.skipSub;
     const dateStr = opts.date !== undefined ? opts.date : store.selectedDate;
     if (silent && dateStr) return;
 
-    const reqId = intradayGuard.next();
+    const { token: reqId, signal } = intradayGuard.next();
     const timeEl = document.getElementById("intradayUpdateTime");
     if (!force && dateStr && intradayCacheByDate.has(dateStr)) {
         store.intradayData = intradayCacheByDate.get(dateStr);
         renderIntradaySentiment(store.intradayData);
-        loadIntradayCoreFlow(dateStr, reqId, force);
-        loadIntradayOrgLeaderboard(dateStr, reqId, force);
+        if (!skipSub) {
+            loadIntradayCoreFlow(dateStr, null, force, { silent });
+            loadIntradayOrgLeaderboard(dateStr, null, force, { silent });
+        }
         if (timeEl) timeEl.textContent = `历史回放 ${store.intradayData.date || dateStr}`;
         return;
+    }
+
+    // 三路并发拉取：不等 sentiment 返回就同时并发拉取全A资金雷达与龙虎榜，大幅压缩首开时间
+    if (!skipSub) {
+        loadIntradayCoreFlow(dateStr, null, force, { silent });
+        loadIntradayOrgLeaderboard(dateStr, null, force, { silent });
     }
 
     if (!silent && timeEl) timeEl.textContent = dateStr ? `回放 ${dateStr} 盘中情绪…` : "同步盘中数据…";
@@ -50,22 +66,25 @@ export async function loadIntradaySentiment(opts = {}) {
         if (force) qs.set("force", "true");
         if (dateStr) qs.set("date", dateStr);
         const qStr = qs.toString();
-        const res = await fetch(`/api/intraday/sentiment${qStr ? `?${qStr}` : ""}`);
+        const res = await fetch(`/api/intraday/sentiment${qStr ? `?${qStr}` : ""}`, signal ? { signal } : {});
         const js = await res.json();
         if (!intradayGuard.isLatest(reqId)) return;
         if ((store.selectedDate || null) !== (dateStr || null)) return;
         if (js.status !== "success" || !js.data) throw new Error(js.message || "盘中数据拉取失败");
         if (dateStr) intradayCacheByDate.set(dateStr, js.data);
         store.intradayData = js.data;
-        renderIntradaySentiment(store.intradayData);
-        loadIntradayCoreFlow(dateStr, reqId, force);
-        loadIntradayOrgLeaderboard(dateStr, reqId, force);
+        const nextSig = `${js.data.date || ""}|${js.data.generated_at || ""}|${js.data.sentiment?.score ?? ""}|${js.data.turnover?.today_cum_yi ?? ""}|${js.data.limits?.today?.limit_up ?? ""}`;
+        if (!silent || nextSig !== lastIntradaySig) {
+            lastIntradaySig = nextSig;
+            renderIntradaySentiment(store.intradayData);
+        }
         if (timeEl) {
             timeEl.textContent = js.data.is_replay || js.data.phase === "replay"
                 ? `历史回放 ${store.intradayData.date || dateStr}`
                 : `更新 ${store.intradayData.generated_at || "—"} · 耗时 ${store.intradayData.elapsed_sec ?? "—"}s`;
         }
     } catch (e) {
+        if (isAbortError(e)) return;
         if (!intradayGuard.isLatest(reqId)) return;
         if (timeEl) timeEl.textContent = "拉取失败: " + (e.message || e);
         if (!store.intradayData) {
@@ -472,6 +491,11 @@ export function renderIntradayThemes(d) {
 
     const grid = document.getElementById("intradayMainAttackGrid");
     const attacks = th.main_attack || [];
+    attacks.forEach(a => {
+        rememberStockList(a.role_cards);
+        rememberStockList(a.more_cards);
+        rememberStockList(a.candidates);
+    });
     if (grid) {
         grid.innerHTML = attacks.length
             ? attacks.map((a, i) => renderRichThemeCard(a, i, { prefix: "intraday_th", expandedSet: expandedRichThemeKeys })).join("")
@@ -653,15 +677,25 @@ function bindIntradayEvents() {
             if (store.intradayData) renderIntradayEcology(store.intradayData);
             return;
         }
+        const findIntradayStockName = (btn, code) => {
+            const fromData = btn?.dataset?.stockName || "";
+            if (fromData) return fromData;
+            const cardName = btn?.closest?.(".rc-stock-mini")?.querySelector?.(".rc-st-name")?.textContent?.trim();
+            if (cardName) return cardName;
+            const btnText = btn?.textContent?.trim();
+            if (btnText && btnText !== "👁" && btnText !== code && !/^\d{6}$/.test(btnText)) return btnText;
+            return resolveStockName(code);
+        };
         const peekBtn = e.target.closest("[data-peek-stock]");
         if (peekBtn?.dataset.peekStock) {
-            openStockQuickView(peekBtn.dataset.peekStock);
+            const c = peekBtn.dataset.peekStock;
+            openStockQuickView(c, { name: findIntradayStockName(peekBtn, c) });
             return;
         }
         const stBtn = e.target.closest("[data-jump-stock]");
         if (stBtn) {
             const code = stBtn.dataset.jumpStock;
-            if (code) navigateToStock(code);
+            if (code) navigateToStock(code, { name: findIntradayStockName(stBtn, code) });
             return;
         }
         const moreBtn = e.target.closest("[data-toggle-more-theme]");
@@ -732,6 +766,24 @@ export function mount(rootEl) {
         loadIntradaySentiment({ silent: true });
     }, 45000, "intraday:poll");
 
+    // SSE 实时推送接力：分频道独立静默秒更，互不牵连
+    const autoEnabled = () => {
+        const auto = document.getElementById("intradayAutoRefreshToggle");
+        return !auto || auto.checked;
+    };
+    subscribeChannel("intraday", () => {
+        if (store.activeTab !== "intraday" || store.selectedDate || !autoEnabled()) return;
+        loadIntradaySentiment({ silent: true, skipSub: true });
+    });
+    subscribeChannel("core_flow", () => {
+        if (store.activeTab !== "intraday" || store.selectedDate || !autoEnabled()) return;
+        loadIntradayCoreFlow(null, null, false, { silent: true });
+    });
+    subscribeChannel("org_leaderboard", () => {
+        if (store.activeTab !== "intraday" || store.selectedDate || !autoEnabled()) return;
+        loadIntradayOrgLeaderboard(null, null, false, { silent: true });
+    });
+
     return mountedEl;
 }
 
@@ -740,7 +792,7 @@ export function onEnter(opts = {}) {
     if (targetDate) {
         loadIntradaySentiment({ date: targetDate });
     } else if (store.intradayData && !store.intradayData.is_replay && store.intradayData.phase !== "replay") {
-        renderIntradaySentiment(store.intradayData);
+        // 已有实时快照直接保持瞬出，静默刷新三路接口（仅在数据变化时重绘）
         loadIntradaySentiment({ silent: true });
     } else {
         loadIntradaySentiment({ date: null });
@@ -752,22 +804,33 @@ export function onDateChange(date) {
     loadIntradaySentiment({ date });
 }
 
-export function onLeave() {}
+export function onLeave() {
+    intradayGuard.abort();
+    coreFlowGuard.abort();
+    orgLbGuard.abort();
+}
 
-export async function loadIntradayCoreFlow(dateStr = null, reqId = null, force = false) {
+export async function loadIntradayCoreFlow(dateStr = null, _reqId = null, force = false, opts = {}) {
+    const silent = !!opts.silent;
+    const { token, signal } = coreFlowGuard.next();
     try {
         const qs = new URLSearchParams();
         if (dateStr) qs.set("date", dateStr);
         if (force) qs.set("force", "true");
         const q = qs.toString();
-        const res = await fetch(`/api/market/core-flow${q ? `?${q}` : ""}`);
+        const res = await fetch(`/api/market/core-flow${q ? `?${q}` : ""}`, signal ? { signal } : {});
         const js = await res.json();
-        if (reqId !== null && !intradayGuard.isLatest(reqId)) return;
+        if (!coreFlowGuard.isLatest(token)) return;
         if ((store.selectedDate || null) !== (dateStr || null)) return;
         if (js?.status === "success" && js.data) {
-            renderIntradayCoreFlow(js.data);
+            const sig = `${js.data.trade_date || ""}|${js.data.realtime_time || ""}|${js.data.ths_flow?.total_net_yi ?? js.data.main_net_yi ?? ""}|${js.data.sample_count ?? ""}`;
+            if (!silent || sig !== lastCoreFlowSig) {
+                lastCoreFlowSig = sig;
+                renderIntradayCoreFlow(js.data);
+            }
         }
     } catch (err) {
+        if (isAbortError(err)) return;
         console.warn("Core market flow load failed:", err);
     }
 }
@@ -1018,24 +1081,33 @@ export function renderIntradayCoreFlow(cf) {
 
     const indInHtml = ths ? renderIndTable(ths.top_inflow_industries, true) : "";
     const indOutHtml = ths ? renderIndTable(ths.top_outflow_industries, false) : "";
+    rememberStockList(cf.top_inflow);
+    rememberStockList(cf.top_outflow);
     inEl.innerHTML = indInHtml + renderCoreTable(cf.top_inflow, true);
     outEl.innerHTML = indOutHtml + renderCoreTable(cf.top_outflow, false);
 }
 
-export async function loadIntradayOrgLeaderboard(dateStr = null, reqId = null, force = false) {
+export async function loadIntradayOrgLeaderboard(dateStr = null, _reqId = null, force = false, opts = {}) {
+    const silent = !!opts.silent;
+    const { token, signal } = orgLbGuard.next();
     try {
         const qs = new URLSearchParams();
         if (dateStr) qs.set("date", dateStr);
         if (force) qs.set("force", "true");
         const q = qs.toString();
-        const res = await fetch(`/api/market/org-leaderboard${q ? `?${q}` : ""}`);
+        const res = await fetch(`/api/market/org-leaderboard${q ? `?${q}` : ""}`, signal ? { signal } : {});
         const js = await res.json();
-        if (reqId !== null && !intradayGuard.isLatest(reqId)) return;
+        if (!orgLbGuard.isLatest(token)) return;
         if ((store.selectedDate || null) !== (dateStr || null)) return;
         if (js?.status === "success" && js.data) {
-            renderIntradayOrgLeaderboard(js.data);
+            const sig = `${js.data.trade_date || ""}|${js.data.total_org_net_yi ?? ""}|${js.data.buy_count ?? ""}|${js.data.sell_count ?? ""}`;
+            if (!silent || sig !== lastOrgLbSig) {
+                lastOrgLbSig = sig;
+                renderIntradayOrgLeaderboard(js.data);
+            }
         }
     } catch (err) {
+        if (isAbortError(err)) return;
         console.warn("Org leaderboard load failed:", err);
     }
 }
@@ -1099,6 +1171,8 @@ export function renderIntradayOrgLeaderboard(lb) {
         `;
     };
 
+    rememberStockList(lb.org_buy_top);
+    rememberStockList(lb.org_sell_top);
     buyEl.innerHTML = renderList(lb.org_buy_top, true);
     sellEl.innerHTML = renderList(lb.org_sell_top, false);
 }

@@ -11,9 +11,9 @@ export const stockTemplate = `
                 <!-- 个股主状态卡片 -->
                 <div class="stock-summary-bar" id="stockSummaryBar">
                     <div class="stock-name-tag">
-                        <h1 class="stock-title" id="stockTitle">贵州茅台</h1>
-                        <span class="stock-code-badge" id="stockCodeBadge">600519.SH</span>
-                        <span class="stock-industry-badge" id="stockIndustryBadge">白酒</span>
+                        <h1 class="stock-title" id="stockTitle">--</h1>
+                        <span class="stock-code-badge" id="stockCodeBadge">--</span>
+                        <span class="stock-industry-badge" id="stockIndustryBadge">--</span>
                         <span class="stock-atlas-badge" id="stockAtlasBadge" style="display: none;"></span>
                         <button type="button" class="wl-star-btn" id="stockWatchlistBtn" title="加入或移出个人自选盯盘">⭐ 加自选</button>
                     </div>
@@ -77,11 +77,15 @@ export const stockTemplate = `
                     </div>
                 </div>
 
+                <!-- 内联加载/异常提示条（替代阻塞弹窗 alert） -->
+                <div class="stock-status-banner" id="stockStatusBanner" style="display: none;"></div>
+
                 <!-- 分时做T环境诊断条（仅 ⚡ 分时做T 模式显示） -->
                 <div class="intraday-t-env-bar" id="intradayTEnvBar" style="display: none;"></div>
 
                 <!-- K线与筹码分布图表容器 -->
-                <div class="charts-master-container">
+                <div class="charts-master-container" style="position: relative;">
+                    <div class="stock-chart-loading" id="stockChartLoadingMask" style="display: none;">正在同步个股 K 线与多维结构位...</div>
                     <div class="kline-viewport" id="klineChart"></div>
                     <!-- 筹码分布横向侧挂图 -->
                     <div class="chips-viewport" id="chipsChart"></div>

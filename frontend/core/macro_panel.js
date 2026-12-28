@@ -2,6 +2,7 @@
  * A股 / 美股共用大盘多周期研判渲染与交互基座
  */
 import { escapeHtml } from "./format.js";
+import { isAbortError } from "./api.js";
 import { store } from "./store.js";
 import { getOrInitChart } from "./charts.js";
 import { buildWaveChartOverlays, renderWaveBannerHtml } from "./wave_chart.js";
@@ -10,6 +11,16 @@ import { buildWaveChartOverlays, renderWaveBannerHtml } from "./wave_chart.js";
  * 载入大盘指数多周期深度研判数据
  */
 const _inFlightMacro = new Map();
+const _panelAbortCtrls = new Map();
+
+export function abortMacroPanelRequest(panel) {
+    if (!panel?.key) return;
+    const ctrl = _panelAbortCtrls.get(panel.key);
+    if (ctrl) {
+        try { ctrl.abort(); } catch (_) {}
+        _panelAbortCtrls.delete(panel.key);
+    }
+}
 
 export async function loadMacroIndexAnalysis(symbol, opts = {}) {
     const panel = opts.panel;
@@ -24,13 +35,29 @@ export async function loadMacroIndexAnalysis(symbol, opts = {}) {
     const reqKey = `${panel.key}:${cacheKey}:${panel.scale}`;
     if (_inFlightMacro.has(reqKey)) return _inFlightMacro.get(reqKey);
     if (silent) panel.pollPending = true;
+
+    let ctrl = null;
+    if (!silent && typeof AbortController === "function") {
+        abortMacroPanelRequest(panel);
+        ctrl = new AbortController();
+        _panelAbortCtrls.set(panel.key, ctrl);
+    }
+
     const task = (async () => {
     try {
-        if (!silent && panel.cache[cacheKey]) renderMacroAnalysis(panel.cache[cacheKey], panel);
+        if (!silent && panel.cache[cacheKey]) {
+            const cached = panel.cache[cacheKey];
+            const cachedSig = `${symbol}|${dateStr || ""}|${panel.scale}|${cached.update_time || ""}|${cached.current_price ?? ""}`;
+            if (panel._lastRenderSig !== cachedSig) {
+                renderMacroAnalysis(cached, panel);
+                panel._lastRenderSig = cachedSig;
+            }
+        }
 
         const qs = new URLSearchParams({ symbol, scale: panel.scale });
         if (dateStr) qs.set("date", dateStr);
-        const res = await fetch(`${panel.api}?${qs.toString()}`);
+        const fetchOpts = ctrl ? { signal: ctrl.signal } : {};
+        const res = await fetch(`${panel.api}?${qs.toString()}`, fetchOpts);
         const json = await res.json();
         if (json.status !== "success" || !json.data) {
             if (!silent && !panel.cache[cacheKey]) console.warn("未能获取指数研判数据", panel.key, symbol);
@@ -39,14 +66,22 @@ export async function loadMacroIndexAnalysis(symbol, opts = {}) {
         panel.cache[cacheKey] = json.data;
         const activeDate = panel.supportsReplay ? (store.selectedDate || null) : null;
         if (activeDate !== (dateStr || null)) return;
-        if (symbol === panel.symbol && (!silent || json.data.update_time !== panel.renderedUpdateTime)) {
-            renderMacroAnalysis(json.data, panel);
+        const nextSig = `${symbol}|${dateStr || ""}|${panel.scale}|${json.data.update_time || ""}|${json.data.current_price ?? ""}`;
+        if (symbol === panel.symbol && (!silent || nextSig !== panel._lastRenderSig)) {
+            if (nextSig !== panel._lastRenderSig) {
+                renderMacroAnalysis(json.data, panel);
+                panel._lastRenderSig = nextSig;
+            }
             panel.renderedUpdateTime = json.data.update_time || "";
         }
     } catch (e) {
+        if (isAbortError(e)) return;
         console.error("Error loading macro index analysis", panel.key, e);
     } finally {
         if (silent) panel.pollPending = false;
+        if (ctrl && _panelAbortCtrls.get(panel.key) === ctrl) {
+            _panelAbortCtrls.delete(panel.key);
+        }
         _inFlightMacro.delete(reqKey);
     }
     })();
@@ -219,8 +254,6 @@ export function renderMacroKlineChart(klineData, levels, panel) {
         chartInst.clear();
         return;
     }
-
-    chartInst.clear();
 
     const activeLayers = panel.layers || { levels: true, boll: true, bbi: true, wave: false };
     if (!panel.layers) panel.layers = activeLayers;

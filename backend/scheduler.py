@@ -7,11 +7,14 @@ import logging
 import os
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, time as dtime
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from core.cache_maintenance import prune_expired_snapshots
 from core.cn_calendar import CN_HOLIDAYS, is_cn_trading_day, now_cn, to_cn_naive
+from core.http_client import request_priority
+from core.realtime_hub import realtime_hub
 
 logger = logging.getLogger(__name__)
 
@@ -20,8 +23,10 @@ INDEX_WARM_COUNTS = {"30": 100, "60": 130, "240": 250, "1200": 260}
 
 TRADING_SESSIONS = ((dtime(9, 25), dtime(11, 35)), (dtime(12, 55), dtime(15, 5)))
 POST_CLOSE_TIME = dtime(15, 5)
-TICK_INTERVAL = 30
+TICK_INTERVAL = 15
+INTRADAY_FAST_QUOTE_INTERVAL = 20
 INTRADAY_WARM_INTERVAL = 60
+INTRADAY_IDLE_SLOW_INTERVAL = 240
 OFFHOURS_WARM_INTERVAL = 600
 AUTO_SCAN_LIMIT = 240
 POSTCLOSE_CALIB_RETRY_BACKOFF = 600
@@ -41,7 +46,8 @@ class RefreshScheduler(threading.Thread):
                  prediction_journal=None, resonance_engine=None, rebound_picks_engine=None,
                  volume_pulse_engine=None, atlas_picker_engine=None, startup_grace_seconds: float = 90.0,
                  bottom_signal_engine=None, smart_money_engine=None,
-                 signal_journal=None, cache_root: Optional[str] = None):
+                 signal_journal=None, cache_root: Optional[str] = None,
+                 global_style_engine=None, volume_surge_engine=None):
         super().__init__(daemon=True, name="refresh-scheduler")
         self.fetcher = data_fetcher
         self.scanner = scanner_engine
@@ -59,9 +65,12 @@ class RefreshScheduler(threading.Thread):
         self.bottom_signal = bottom_signal_engine
         self.smart_money = smart_money_engine
         self.signal_journal = signal_journal
+        self.global_style = global_style_engine
+        self.volume_surge = volume_surge_engine
         self.cache_root = cache_root or os.path.join(os.path.dirname(os.path.abspath(__file__)), "cache")
         self.startup_grace_seconds = max(0.0, float(startup_grace_seconds))
         self._started_at = time.monotonic()
+        self._last_fast_quote_ts = 0.0
         self._last_intraday_ts = 0.0
         self._last_offhours_ts = 0.0
         self._last_news_ts = 0.0
@@ -81,31 +90,32 @@ class RefreshScheduler(threading.Thread):
         self._offhours_jobs: List[JobEntry] = []
         self._slow_intraday_lock = threading.Lock()
         self._slow_intraday_running = False
+        self._lane_lock = threading.Lock()
+        self._running_lanes: set = set()
+        self._job_last_run: Dict[str, float] = {}
+        self._secondary_idx_cursor: int = 0
         self._register_default_jobs()
 
     def _register_default_jobs(self) -> None:
-        if self.intraday is not None:
-            self.register_intraday_job("intraday_build", lambda: self.intraday.build_intraday())
-            self.register_offhours_job("intraday_build", lambda: self.intraday.build_intraday())
+        # 盘中高频核心：仅保留单次 intraday_sample（避免旧版 intraday_build + intraday_sample 连续双算）
         if self.intraday is not None:
             self.register_intraday_job("intraday_sample", lambda: self.intraday.sample_intraday())
-            self.register_offhours_job("intraday_sample", lambda: self.intraday.sample_intraday())
+            self.register_offhours_job("intraday_build", lambda: self.intraday.build_intraday())
         if self.volume_pulse is not None:
-            self.register_intraday_job("volume_pulse_build", lambda: self.volume_pulse.build())
+            self.register_slow_intraday_job("volume_pulse_build", lambda: self.volume_pulse.build())
             self.register_offhours_job("volume_pulse_build", lambda: self.volume_pulse.build())
         if self.resonance is not None:
-            self.register_intraday_job("resonance_build", lambda: self.resonance.build())
+            self.register_slow_intraday_job("resonance_build", lambda: self.resonance.build())
             self.register_offhours_job("resonance_build", lambda: self.resonance.build())
-        # 重 IO 慢通道任务：独立后台非重叠线程执行，绝不阻塞高频盘中分钟采样
+        # 复盘日报与预判台账在盘中只读上一交易日收盘数据，无需盘中每分钟重算，仅在非交易时段与盘后/盘前更新
         if self.report is not None:
             def _warm_report() -> None:
                 self.report.build_review()
                 self.report.build_focus()
-            self.register_slow_intraday_job("report_build", _warm_report)
             self.register_offhours_job("report_build", _warm_report)
         if self.journal is not None:
-            self.register_slow_intraday_job("journal_sync", lambda: self.journal.sync_and_verify_all())
             self.register_offhours_job("journal_sync", lambda: self.journal.sync_and_verify_all())
+        # 慢车道重 IO 任务：按活跃 Tab 感知驱动，绝不阻塞高频采样与前台切 Tab
         if self.rebound_picks is not None:
             self.register_slow_intraday_job("rebound_picks_build", lambda: self.rebound_picks.build())
             self.register_offhours_job("rebound_picks_build", lambda: self.rebound_picks.build())
@@ -113,7 +123,23 @@ class RefreshScheduler(threading.Thread):
             self.register_slow_intraday_job("bottom_signal_build", lambda: self.bottom_signal.build())
             self.register_offhours_job("bottom_signal_build", lambda: self.bottom_signal.build())
         if self.smart_money is not None:
-            self.register_slow_intraday_job("smart_money_core_flow", lambda: self.smart_money.get_market_core_flow(force=True))
+            # 严禁在盘中定时任务使用 force=True 暴力穿透 240 股新浪资金流，改为遵循 SWR 缓存
+            self.register_slow_intraday_job("smart_money_core_flow", lambda: self.smart_money.get_market_core_flow(force=False))
+        if self.atlas_picker is not None:
+            self.register_slow_intraday_job("atlas_build", lambda: self.atlas_picker.build(force=False))
+        if self.volume_surge is not None:
+            self.register_slow_intraday_job("volume_surge_scan", lambda: self.volume_surge.scan())
+
+    # 慢车道任务 -> 对应实时频道映射（活跃时每 60s 刷新，未浏览时降频至 240s）
+    _SLOW_JOB_CHANNELS: Dict[str, str] = {
+        "volume_pulse_build": "volume_pulse",
+        "resonance_build": "resonance",
+        "rebound_picks_build": "rebound_picks",
+        "bottom_signal_build": "bottom_signal",
+        "smart_money_core_flow": "core_flow",
+        "atlas_build": "atlas",
+        "volume_surge_scan": "volume_surge",
+    }
 
     def register_intraday_job(self, name: str, fn: Callable[[], None]) -> None:
         self._intraday_jobs.append((name, fn))
@@ -188,21 +214,27 @@ class RefreshScheduler(threading.Thread):
 
         session = self._session(now)
         if session:
-            if time.time() - self._last_intraday_ts >= INTRADAY_WARM_INTERVAL:
-                self._last_intraday_ts = time.time()
+            now_epoch = time.time()
+            if now_epoch - self._last_fast_quote_ts >= INTRADAY_FAST_QUOTE_INTERVAL:
+                self._last_fast_quote_ts = now_epoch
+                self._dispatch_lane("fast-quotes", self._warm_fast_quotes)
+            if now_epoch - self._last_intraday_ts >= INTRADAY_WARM_INTERVAL:
+                self._last_intraday_ts = now_epoch
                 self.warm_intraday()
         elif time.time() - self._last_offhours_ts >= OFFHOURS_WARM_INTERVAL:
             self._last_offhours_ts = time.time()
-            self.warm_offhours()
+            self._dispatch_lane("offhours-warm", self.warm_offhours)
             if self.report is not None and now.time() < dtime(9, 30):
                 try:
-                    self.report.build_focus()
+                    with request_priority("background"):
+                        self.report.build_focus()
                 except Exception as e:
                     logger.warning(f"Scheduler focus rebuild failed: {e}")
             if (self.journal is not None and dtime(5, 30) <= now.time() < dtime(9, 25)
                     and self._preopen_journal_date != today):
                 try:
-                    self.journal.refresh_preopen_prediction(now=now)
+                    with request_priority("background"):
+                        self.journal.refresh_preopen_prediction(now=now)
                     self._preopen_journal_date = today
                     logger.info("Pre-open prediction refreshed with overnight US market")
                 except Exception as e:
@@ -225,21 +257,95 @@ class RefreshScheduler(threading.Thread):
                 return "morning" if i == 0 else "afternoon"
         return None
 
-    def warm_intraday(self) -> None:
-        self._warm_headline()
-        for sym in INDEX_SYMBOLS:
-            for scale, count in INDEX_WARM_COUNTS.items():
-                try:
-                    self.index.fetch_index_kline(sym, scale=scale, count=count)
-                except Exception as e:
-                    logger.warning(f"Scheduler warm kline failed {sym}:{scale}: {e}")
-            try:
-                self.index.fetch_index_realtime(sym)
-            except Exception as e:
-                logger.warning(f"Scheduler warm realtime failed {sym}: {e}")
+    def _dispatch_lane(self, lane_name: str, fn: Callable[[], None]) -> bool:
+        """单飞异步车道派发：若同车道仍在执行则静默跳过，彻底杜绝定时任务堆积阻塞。"""
+        with self._lane_lock:
+            if lane_name in self._running_lanes:
+                return False
+            self._running_lanes.add(lane_name)
 
-        self._warm_analysis_results()
-        self._run_jobs(self._intraday_jobs, "intraday")
+        def _worker() -> None:
+            try:
+                with request_priority("background"):
+                    fn()
+            except Exception as exc:
+                logger.warning("Scheduler lane '%s' failed: %s", lane_name, exc)
+            finally:
+                with self._lane_lock:
+                    self._running_lanes.discard(lane_name)
+
+        threading.Thread(target=_worker, name=f"sched-{lane_name}", daemon=True).start()
+        return True
+
+    def _warm_fast_quotes(self) -> None:
+        """极速轻量报价车道（每 20s）：仅刷新指数条与外围风格，低 QPS 并即时推送 SSE。"""
+        with request_priority("background"):
+            try:
+                self.fetcher.get_market_indices(force=True)
+            except TypeError:
+                try:
+                    self.fetcher.get_market_indices()
+                except Exception as e:
+                    logger.warning(f"Scheduler warm indices failed: {e}")
+            except Exception as e:
+                logger.warning(f"Scheduler warm indices failed: {e}")
+
+            if self.global_style is not None:
+                try:
+                    self.global_style.get_snapshot(force=True)
+                except Exception as e:
+                    logger.warning(f"Scheduler warm global style failed: {e}")
+
+    def _warm_intraday_macro_lane(self) -> None:
+        """
+        盘中大盘多周期并发保活车道：
+        - 优先并发刷新主指数 sh000001 + 轮换 1 个次要指数（每 3 分钟全覆盖 4 指数，削减 50%+ 上游 K 线 QPS）
+        - 全程标记 background 优先级，绝不抢占前台用户切换 Tab 的 VIP 通道。
+        """
+        with request_priority("background"):
+            secondary = [s for s in INDEX_SYMBOLS if s != "sh000001"]
+            picked = ["sh000001"]
+            if secondary:
+                picked.append(secondary[self._secondary_idx_cursor % len(secondary)])
+                self._secondary_idx_cursor = (self._secondary_idx_cursor + 1) % len(secondary)
+            for s in secondary:
+                if s not in picked and realtime_hub.is_channel_active(f"macro:{s}", window_sec=180.0):
+                    picked.append(s)
+
+            def _warm_sym(sym: str) -> None:
+                with request_priority("background"):
+                    try:
+                        self.index.analyze_index_macro(sym, scale="240")
+                    except Exception as e:
+                        logger.warning(f"Scheduler warm macro failed {sym}: {e}")
+                    if self.ice is not None:
+                        try:
+                            self.ice.predict(sym)
+                        except Exception as e:
+                            logger.warning(f"Scheduler warm ice failed {sym}: {e}")
+
+            with ThreadPoolExecutor(max_workers=min(3, len(picked))) as ex:
+                list(ex.map(_warm_sym, picked))
+
+    def warm_intraday(self) -> None:
+        """
+        盘中高频保活总入口（非阻塞错峰分车道，告别旧版 51 秒单线程瀑布）：
+        1) 轻量报价与大盘多周期研判异步派发至独立车道（均标 background 优先级）；
+        2) 核心盘中采样任务（如 intraday_sample 及外部注册任务）在独立非重叠线程执行；
+        3) 慢车道重 IO 任务按前台活跃 Tab 需求驱动（活跃 60s / 未浏览 240s 降频）。
+        """
+        self._dispatch_lane("fast-quotes", self._warm_fast_quotes)
+        self._dispatch_lane("intraday-macro", self._warm_intraday_macro_lane)
+
+        if self._intraday_jobs:
+            jobs_copy = list(self._intraday_jobs)
+            has_only_builtin = all(name in ("intraday_sample", "intraday_build") for name, _ in jobs_copy)
+            if has_only_builtin:
+                self._dispatch_lane("intraday-core", lambda: self._run_jobs(jobs_copy, "intraday"))
+            else:
+                with request_priority("background"):
+                    self._run_jobs(jobs_copy, "intraday")
+
         self._dispatch_slow_intraday_jobs()
 
     def _dispatch_slow_intraday_jobs(self) -> None:
@@ -248,12 +354,33 @@ class RefreshScheduler(threading.Thread):
         with self._slow_intraday_lock:
             if self._slow_intraday_running:
                 return
+            now_ts = time.time()
+            due_jobs: List[JobEntry] = []
+            for name, fn in self._intraday_slow_jobs:
+                ch = self._SLOW_JOB_CHANNELS.get(name)
+                is_active = (ch is None) or realtime_hub.is_channel_active(ch, window_sec=300.0)
+                min_interval = INTRADAY_WARM_INTERVAL if is_active else INTRADAY_IDLE_SLOW_INTERVAL
+                last_run = self._job_last_run.get(name, 0.0)
+                if (now_ts - last_run) >= min_interval:
+                    due_jobs.append((name, fn))
+            if not due_jobs:
+                return
             self._slow_intraday_running = True
-            jobs = list(self._intraday_slow_jobs)
 
         def _worker() -> None:
             try:
-                self._run_jobs(jobs, "intraday-slow")
+                with request_priority("background"):
+                    for idx, (name, fn) in enumerate(due_jobs):
+                        if self._stop.is_set():
+                            break
+                        if idx > 0:
+                            if self._stop.wait(0.5):
+                                break
+                        try:
+                            fn()
+                            self._job_last_run[name] = time.time()
+                        except Exception as e:
+                            logger.warning("Scheduler intraday-slow job '%s' failed: %s", name, e)
             finally:
                 with self._slow_intraday_lock:
                     self._slow_intraday_running = False
@@ -262,15 +389,16 @@ class RefreshScheduler(threading.Thread):
 
     def warm_offhours(self) -> None:
         """非交易时段低频保活: 日/周K + 快照 + 研判/冰点结果"""
-        self._warm_headline()
-        for sym in INDEX_SYMBOLS:
-            for scale, count in (("240", 250), ("1200", 260)):
-                try:
-                    self.index.fetch_index_kline(sym, scale=scale, count=count)
-                except Exception as e:
-                    logger.warning(f"Scheduler offhours kline failed {sym}:{scale}: {e}")
-        self._warm_analysis_results()
-        self._run_jobs(self._offhours_jobs, "offhours")
+        with request_priority("background"):
+            self._warm_headline()
+            for sym in INDEX_SYMBOLS:
+                for scale, count in (("240", 250), ("1200", 260)):
+                    try:
+                        self.index.fetch_index_kline(sym, scale=scale, count=count)
+                    except Exception as e:
+                        logger.warning(f"Scheduler offhours kline failed {sym}:{scale}: {e}")
+            self._warm_analysis_results()
+            self._run_jobs(self._offhours_jobs, "offhours")
 
     def _warm_headline(self) -> None:
         try:

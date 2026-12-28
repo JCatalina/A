@@ -2,10 +2,15 @@
  * 周期底部蛛丝马迹（政策底 -> 市场底前夜 T-1 -> 突发标志性点火 T+0）与阶梯建仓雷达视图
  */
 import { escapeHtml, rptPct, rptNum } from "../../core/format.js";
-import { createRequestGuard } from "../../core/api.js";
+import { createAbortableGuard, isAbortError } from "../../core/api.js";
 import { store, emit, setSelectedDate } from "../../core/store.js";
 
-const bottomGuard = createRequestGuard();
+const bottomGuard = createAbortableGuard();
+let lastBottomSig = "";
+
+export function abortBottomSignalRequest() {
+    bottomGuard.abort();
+}
 
 const STAGE_ORDER = [
     { key: "POLICY_BOTTOM", step: "① 政策底锚定", pos: "10%~20%" },
@@ -17,7 +22,7 @@ export async function loadBottomSignalData(opts = {}) {
     const force = !!opts.force;
     const silent = !!opts.silent;
     const dateStr = opts.date !== undefined ? opts.date : store.selectedDate;
-    const reqId = bottomGuard.next();
+    const { token: reqId, signal } = bottomGuard.next();
     const timeEl = document.getElementById("bottomUpdateTime");
     if (!silent && timeEl) timeEl.textContent = "正在扫描周期底部与点火信号…";
 
@@ -26,7 +31,7 @@ export async function loadBottomSignalData(opts = {}) {
         if (force) qs.set("force", "true");
         if (dateStr) qs.set("date", dateStr);
         const query = qs.toString();
-        const res = await fetch(`/api/index/bottom-signal${query ? `?${query}` : ""}`);
+        const res = await fetch(`/api/index/bottom-signal${query ? `?${query}` : ""}`, signal ? { signal } : {});
         const js = await res.json();
         if (!bottomGuard.isLatest(reqId)) return;
         if ((store.selectedDate || null) !== (dateStr || null)) return;
@@ -34,7 +39,11 @@ export async function loadBottomSignalData(opts = {}) {
             throw new Error(js.message || "底部信号拉取失败");
         }
         store.bottomSignalData = js.data;
-        renderBottomSignalPanel(js.data);
+        const sig = `${js.data.asof_date || ""}|${js.data.generated_at || ""}|${js.data.stage || ""}|${js.data.left_hit_count ?? ""}`;
+        if (!silent || sig !== lastBottomSig) {
+            lastBottomSig = sig;
+            renderBottomSignalPanel(js.data);
+        }
         emit("bottom-signal:updated", js.data);
         if (timeEl) {
             timeEl.textContent = js.data.is_replay
@@ -42,6 +51,7 @@ export async function loadBottomSignalData(opts = {}) {
                 : `更新 ${js.data.generated_at || "—"}`;
         }
     } catch (e) {
+        if (isAbortError(e)) return;
         if (!bottomGuard.isLatest(reqId)) return;
         if (timeEl) timeEl.textContent = "拉取失败: " + (e.message || e);
         const hero = document.getElementById("bottomHeroBox");

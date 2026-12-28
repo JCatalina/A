@@ -859,14 +859,17 @@ class IntradayTEngine:
             out: Dict[str, Any] = {"name": "", "atr_pct": None, "levels": None, "atlas": None}
             if self.data_fetcher is not None:
                 try:
-                    out["name"] = self.data_fetcher.get_stock_name(norm) or ""
+                    nm = self.data_fetcher.get_stock_name(norm, allow_remote=True) or ""
+                    out["name"] = "" if nm in (norm, f"标的{norm}") else nm
                 except Exception:
                     pass
             if self.scanner_engine is not None:
                 try:
                     daily_res = self.scanner_engine.analyze_single_stock(norm, period="daily", asof_date=ctx_asof_date)
                     if isinstance(daily_res, dict):
-                        out["name"] = daily_res.get("name") or out["name"]
+                        cand_nm = str(daily_res.get("name") or "").strip()
+                        if cand_nm and cand_nm not in (norm, f"标的{norm}"):
+                            out["name"] = cand_nm
                         out["levels"] = daily_res.get("clustered_levels")
                         kline = daily_res.get("kline_chart_data") or []
                         if len(kline) >= 10:

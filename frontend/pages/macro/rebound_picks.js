@@ -2,25 +2,37 @@
  * 反抽主攻题材、三大角色精选标的池 & 10年点时间回测
  */
 import { escapeHtml, rptPct, rptNum } from "../../core/format.js";
-import { createRequestGuard } from "../../core/api.js";
+import { createAbortableGuard, isAbortError } from "../../core/api.js";
 import { store, navigateToStock, openStockQuickView } from "../../core/store.js";
+import { rememberStockList, resolveStockName } from "../../core/stock_meta.js";
 import { renderRichThemeCard } from "../../core/theme_card.js";
 
-const reboundGuard = createRequestGuard();
+const reboundGuard = createAbortableGuard();
 let currentReboundPickRole = "all";
+let lastReboundSig = "";
 const expandedRichThemeKeys = new Set();
+
+export function abortReboundPicksRequest() {
+    reboundGuard.abort();
+}
 
 export async function loadReboundPicks(opts = {}) {
     const force = !!opts.force;
-    const reqId = reboundGuard.next();
+    const silent = !!opts.silent;
+    const { token: reqId, signal } = reboundGuard.next();
     try {
-        const res = await fetch(`/api/index/rebound-picks${force ? "?force=true" : ""}`);
+        const res = await fetch(`/api/index/rebound-picks${force ? "?force=true" : ""}`, signal ? { signal } : {});
         const js = await res.json();
         if (!reboundGuard.isLatest(reqId)) return;
         if (js.status !== "success" || !js.data) throw new Error(js.message || "主攻标的加载失败");
         store.reboundPicksData = js.data;
-        renderReboundPicks(store.reboundPicksData);
+        const sig = `${js.data.generated_at || ""}|${js.data.phase_label || ""}|${js.data.role_counts?.all ?? ""}`;
+        if (!silent || sig !== lastReboundSig) {
+            lastReboundSig = sig;
+            renderReboundPicks(store.reboundPicksData);
+        }
     } catch (e) {
+        if (isAbortError(e)) return;
         if (!reboundGuard.isLatest(reqId)) return;
         if (!store.reboundPicksData) {
             const el = document.getElementById("reboundThemesGrid");
@@ -69,6 +81,12 @@ function _renderReboundBtScenario(sc) {
 
 export function renderReboundPicks(d) {
     if (!d) return;
+    rememberStockList(d.top_picks?.all);
+    (d.themes || []).forEach(th => {
+        rememberStockList(th.role_cards);
+        rememberStockList(th.more_cards);
+        rememberStockList(th.candidates);
+    });
     const styleEl = document.getElementById("reboundStyleBanner");
     const sg = d.style_guidance || {};
     const it = d.index_timing || {};
@@ -221,15 +239,30 @@ export function bindReboundPicksEvents() {
             }
             return;
         }
+        const findPick = (code) => {
+            const list = store.reboundPicksData?.top_picks?.all || [];
+            const hit = list.find(x => x.code === code);
+            if (hit) return hit;
+            for (const th of (store.reboundPicksData?.themes || [])) {
+                const sub = [...(th.role_cards || []), ...(th.more_cards || []), ...(th.candidates || [])].find(x => x.code === code);
+                if (sub) return { ...sub, board_name: th.name || "" };
+            }
+            return null;
+        };
         const peekBtn = e.target.closest("[data-peek-stock]");
         if (peekBtn?.dataset.peekStock) {
-            openStockQuickView(peekBtn.dataset.peekStock);
+            const c = peekBtn.dataset.peekStock;
+            const ref = findPick(c);
+            openStockQuickView(c, { name: ref?.name || resolveStockName(c), industry: ref?.board_name || "" });
             return;
         }
         const stBtn = e.target.closest("[data-jump-stock]");
         if (!stBtn) return;
         const code = stBtn.dataset.jumpStock;
-        if (code) navigateToStock(code);
+        if (code) {
+            const ref = findPick(code);
+            navigateToStock(code, { name: ref?.name || resolveStockName(code), industry: ref?.board_name || "" });
+        }
     });
 }
 

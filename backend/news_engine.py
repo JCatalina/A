@@ -28,7 +28,8 @@ from email.utils import parsedate_to_datetime
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import requests
-from core.http_client import CircuitOpenError, _normalize_timeout, throttled_request
+from core.http_client import CircuitOpenError, _normalize_timeout, request_priority, throttled_request
+from core.realtime_hub import realtime_hub
 
 from news_interpret import RULES_VERSION, interpret
 
@@ -740,7 +741,10 @@ class NewsEngine:
 
     def refresh_async(self) -> None:
         if not self._refreshing:
-            threading.Thread(target=self.refresh, kwargs={"force": True}, daemon=True, name="news-refresh").start()
+            def _bg() -> None:
+                with request_priority("background"):
+                    self.refresh(force=True)
+            threading.Thread(target=_bg, daemon=True, name="news-refresh").start()
 
     def refresh(self, force: bool = False) -> Dict[str, Any]:
         with self._lock:
@@ -813,6 +817,7 @@ class NewsEngine:
                 self._source_status = status
             self._last_refresh_ts = time.time()
             self._save_disk()
+        realtime_hub.publish("news", updated_at=_fmt_ts(self._last_refresh_ts))
 
     # ---------- LLM ----------
     def _kick_llm(self) -> None:

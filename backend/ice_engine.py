@@ -23,9 +23,11 @@ import math
 import os
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 from core.cn_calendar import now_cn
-from core.http_client import throttled_request
+from core.http_client import get_request_priority, request_priority, throttled_request
+from core.realtime_hub import realtime_hub
 from typing import Dict, List, Optional, Any
 
 import numpy as np
@@ -62,7 +64,7 @@ CALIB_MEM_TTL = 24 * 3600    # 内存校准表有效期
 # 日K是每日一次的历史数据, 且 build_frame 在 15:10 前本就丢弃当日未完成K线, 分钟级重拉
 # 既无信息增量又会触发行情源限流(实测东财会直接断连), 因此缓存按半小时计。
 DAILY_KLINE_TTL = 1800
-PRED_TTL = 60                # v2.7: 冰点面板结果缓存 TTL (stale-while-revalidate)
+PRED_TTL = 180               # 盘中已完成日线不变，3分钟有效缓存 + 后台定时续期；过期仍严格同步核验不隐藏失败
 # 支持的指数 (各自独立校准: 特征与标签同指数, 严禁跨指数借表)
 KNOWN_ICE_SYMBOLS = ("sh000001", "sz399001", "sz399006", "sh000688")
 
@@ -78,8 +80,13 @@ class IceEngine:
         self._calib_ts: Dict[str, float] = {}            # symbol -> 加载时间
         self._live_ts = 0.0
         self._live_cache: Optional[Dict[str, Any]] = None
+        self._live_refreshing = False
+        self._live_lock = threading.Lock()
         self._daily_cache: Dict[tuple, tuple] = {}       # (symbol, count) -> (ts, df), 日K TTL 缓存
         self._daily_source: Dict[tuple, str] = {}        # (symbol, count) -> 实际命中的行情源
+        self._daily_inflight_lock = threading.Lock()
+        self._daily_inflight: Dict[tuple, threading.Event] = {}
+        self._frame_cache: Dict[tuple, pd.DataFrame] = {}  # 纯输入指纹缓存（避免重复跑 4000 行 FHS）
         self._pred_cache: Dict[str, tuple] = {}          # symbol -> (ts, result), 预测结果 TTL 缓存
         self._http_lock = threading.RLock()              # requests.Session 多线程并发保护
         self._calib_async_lock = threading.Lock()
@@ -158,39 +165,63 @@ class IceEngine:
                 self._daily_cache[key] = (c_ts, sliced)
                 return sliced.copy()
 
-        rows, source = self._fetch_daily_eastmoney(symbol, count), "eastmoney"
-        if len(rows) < min(count, 2500) * 0.6:
-            paged = self._fetch_daily_tencent(symbol, count)
-            if len(paged) > len(rows):
-                rows, source = paged, "tencent_paged"
-        if len(rows) < min(count, 2500) * 0.6:
-            sina = self._fetch_daily_sina(symbol, count)
-            if len(sina) > len(rows):
-                rows, source = sina, "sina_fallback"
+        # 单飞合并：避免后台预热与前台 predict 并发重复拉取 4000 根历史日K
+        wait_ev: Optional[threading.Event] = None
+        my_ev: Optional[threading.Event] = None
+        with self._daily_inflight_lock:
+            existing_ev = self._daily_inflight.get(key)
+            if existing_ev is not None:
+                wait_ev = existing_ev
+            else:
+                my_ev = threading.Event()
+                self._daily_inflight[key] = my_ev
 
-        disk_rows, disk_meta = self._load_daily_disk(symbol)
-        disk_tail = disk_rows[-count:] if disk_rows else []
-        online_last_d = str(rows[-1].get("date") or "")[:10] if rows else ""
-        disk_last_d = str(disk_tail[-1].get("date") or "")[:10] if disk_tail else ""
-        use_disk = False
-        if not rows and disk_tail:
-            use_disk = True
-        elif disk_tail and len(disk_tail) > len(rows) * 1.2 and disk_last_d >= online_last_d:
-            use_disk = True
+        if wait_ev is not None:
+            wait_ev.wait(timeout=20.0)
+            after_c = self._daily_cache.get(key)
+            if after_c is not None:
+                return after_c[1].copy()
 
-        if use_disk:
-            rows, source = disk_tail, f"disk_cache({disk_meta.get('source')}@{disk_meta.get('saved_at', '')[:10]})"
-        elif rows and (len(rows) >= len(disk_rows) or (online_last_d > disk_last_d and len(rows) >= count * 0.9)):
-            if len(rows) >= len(disk_rows):
-                self._save_daily_disk(symbol, rows, source)
+        try:
+            rows, source = self._fetch_daily_eastmoney(symbol, count), "eastmoney"
+            if len(rows) < min(count, 2500) * 0.6:
+                paged = self._fetch_daily_tencent(symbol, count)
+                if len(paged) > len(rows):
+                    rows, source = paged, "tencent_paged"
+            if len(rows) < min(count, 2500) * 0.6:
+                sina = self._fetch_daily_sina(symbol, count)
+                if len(sina) > len(rows):
+                    rows, source = sina, "sina_fallback"
 
-        df = pd.DataFrame(rows)
-        if not df.empty:
-            df.attrs["kline_source"] = source
-            df.attrs["amount_is_estimated"] = not (source == "eastmoney" or source.startswith("disk_cache(eastmoney"))
-            self._daily_source[key] = source
-            self._daily_cache[key] = (time.time(), df)
-        return df.copy()
+            disk_rows, disk_meta = self._load_daily_disk(symbol)
+            disk_tail = disk_rows[-count:] if disk_rows else []
+            online_last_d = str(rows[-1].get("date") or "")[:10] if rows else ""
+            disk_last_d = str(disk_tail[-1].get("date") or "")[:10] if disk_tail else ""
+            use_disk = False
+            if not rows and disk_tail:
+                use_disk = True
+            elif disk_tail and len(disk_tail) > len(rows) * 1.2 and disk_last_d >= online_last_d:
+                use_disk = True
+
+            if use_disk:
+                rows, source = disk_tail, f"disk_cache({disk_meta.get('source')}@{disk_meta.get('saved_at', '')[:10]})"
+            elif rows and (len(rows) >= len(disk_rows) or (online_last_d > disk_last_d and len(rows) >= count * 0.9)):
+                if len(rows) >= len(disk_rows):
+                    self._save_daily_disk(symbol, rows, source)
+
+            df = pd.DataFrame(rows)
+            if not df.empty:
+                df.attrs["kline_source"] = source
+                df.attrs["amount_is_estimated"] = not (source == "eastmoney" or source.startswith("disk_cache(eastmoney"))
+                self._daily_source[key] = source
+                self._daily_cache[key] = (time.time(), df)
+            return df.copy()
+        finally:
+            if my_ev is not None:
+                with self._daily_inflight_lock:
+                    if self._daily_inflight.get(key) is my_ev:
+                        self._daily_inflight.pop(key, None)
+                my_ev.set()
 
     def _load_daily_disk(self, symbol: str) -> tuple:
         path = self._daily_disk_path(symbol)
@@ -374,65 +405,98 @@ class IceEngine:
         return df
 
     def fetch_live_sentiment(self) -> Dict[str, Any]:
-        """实时情绪快照 (60s 缓存): 涨跌分布 + 涨停/跌停家数 (权威池口径优先, fenbu 回退)"""
-        if self._live_cache and time.time() - self._live_ts < 60:
-            return self._live_cache
+        """实时情绪快照 (60s SWR 缓存): 涨跌分布 + 涨停/跌停家数 (权威池口径优先, fenbu 回退)"""
+        now_ts = time.time()
+        stale = None
+        need_bg = False
+        with self._live_lock:
+            if self._live_cache is not None:
+                if (now_ts - self._live_ts) < 60.0:
+                    return self._live_cache
+                stale = self._live_cache
+                if not self._live_refreshing:
+                    self._live_refreshing = True
+                    need_bg = True
+
+        if stale is not None:
+            if need_bg:
+                def _bg_live() -> None:
+                    try:
+                        with request_priority("background"):
+                            self._fetch_live_sentiment_sync()
+                    finally:
+                        with self._live_lock:
+                            self._live_refreshing = False
+                threading.Thread(target=_bg_live, daemon=True, name="ice-live-sentiment-swr").start()
+            return stale
+
+        return self._fetch_live_sentiment_sync()
+
+    def _fetch_live_sentiment_sync(self) -> Dict[str, Any]:
         out = {"up_count": None, "down_count": None, "flat_count": None,
                "limit_up": None, "limit_down": None, "asof": None,
                "limit_source": "pool"}
-        try:
-            fenbu_url = "https://push2ex.eastmoney.com/getTopicZDFenBu?ut=7eea3edcaed734bea9cbfc24409ed989&dpt=wz.ztzt"
-            with throttled_request(fenbu_url):
-                with self._http_lock:
-                    js = self.session.get(fenbu_url, timeout=8).json()
-            data = (js.get("data") or {}).get("fenbu") or []
-            up = down = flat = lu = ld = 0
-            for item in data:
-                k, v = int(list(item.keys())[0]), int(list(item.values())[0])
-                if k > 0:
-                    up += v
-                    if k >= 10:
-                        lu += v
-                elif k < 0:
-                    down += v
-                    if k <= -10:
-                        ld += v
-                else:
-                    flat += v
-            out.update({"up_count": up, "down_count": down, "flat_count": flat,
-                        "limit_up": lu, "limit_down": ld, "limit_source": "fenbu_est",
-                        "asof": (js.get("data") or {}).get("qdate")})
-        except Exception as e:
-            logger.warning(f"Ice live sentiment fetch failed: {e}")
-        # 权威涨停/跌停家数: 涨跌分布的 10/11 桶会把 20cm 未涨停股计入(高估), 池口径更准
-        try:
-            ymd = now_cn().strftime("%Y%m%d")
-            zt_url = (
-                "https://push2ex.eastmoney.com/getTopicZTPool?ut=7eea3edcaed734bea9cbfc24409ed989"
-                f"&dpt=wz.ztzt&Pageindex=0&pagesize=1&sort=fbt%3Aasc&date={ymd}"
-            )
-            dt_url = (
-                "https://push2ex.eastmoney.com/getTopicDTPool?ut=7eea3edcaed734bea9cbfc24409ed989"
-                f"&dpt=wz.ztzt&Pageindex=0&pagesize=1&sort=fund%3Aasc&date={ymd}"
-            )
-            with throttled_request(zt_url):
-                with self._http_lock:
-                    zt = self.session.get(zt_url, timeout=8).json()
-            with throttled_request(dt_url):
-                with self._http_lock:
-                    dt = self.session.get(dt_url, timeout=8).json()
-            lu_pool = (zt.get("data") or {}).get("tc")
-            ld_pool = (dt.get("data") or {}).get("tc")
-            if isinstance(lu_pool, int):
-                out["limit_up"] = lu_pool
-            if isinstance(ld_pool, int):
-                out["limit_down"] = ld_pool
-            if isinstance(lu_pool, int) or isinstance(ld_pool, int):
-                out["limit_source"] = "pool"
-        except Exception as e:
-            logger.warning(f"Ice limit pool fetch failed: {e}")
-        self._live_cache = out
-        self._live_ts = time.time()
+        prio = get_request_priority()
+        ymd = now_cn().strftime("%Y%m%d")
+        fenbu_url = "https://push2ex.eastmoney.com/getTopicZDFenBu?ut=7eea3edcaed734bea9cbfc24409ed989&dpt=wz.ztzt"
+        zt_url = (
+            "https://push2ex.eastmoney.com/getTopicZTPool?ut=7eea3edcaed734bea9cbfc24409ed989"
+            f"&dpt=wz.ztzt&Pageindex=0&pagesize=1&sort=fbt%3Aasc&date={ymd}"
+        )
+        dt_url = (
+            "https://push2ex.eastmoney.com/getTopicDTPool?ut=7eea3edcaed734bea9cbfc24409ed989"
+            f"&dpt=wz.ztzt&Pageindex=0&pagesize=1&sort=fund%3Aasc&date={ymd}"
+        )
+
+        def _get_em(url: str):
+            with request_priority(prio):
+                with throttled_request(url):
+                    with self._http_lock:
+                        return self.session.get(url, timeout=8).json()
+
+        with ThreadPoolExecutor(max_workers=3) as ex:
+            f_fb = ex.submit(_get_em, fenbu_url)
+            f_zt = ex.submit(_get_em, zt_url)
+            f_dt = ex.submit(_get_em, dt_url)
+            try:
+                js = f_fb.result()
+                data = (js.get("data") or {}).get("fenbu") or []
+                up = down = flat = lu = ld = 0
+                for item in data:
+                    k, v = int(list(item.keys())[0]), int(list(item.values())[0])
+                    if k > 0:
+                        up += v
+                        if k >= 10:
+                            lu += v
+                    elif k < 0:
+                        down += v
+                        if k <= -10:
+                            ld += v
+                    else:
+                        flat += v
+                out.update({"up_count": up, "down_count": down, "flat_count": flat,
+                            "limit_up": lu, "limit_down": ld, "limit_source": "fenbu_est",
+                            "asof": (js.get("data") or {}).get("qdate")})
+            except Exception as e:
+                logger.warning(f"Ice live sentiment fetch failed: {e}")
+
+            try:
+                zt = f_zt.result()
+                dt = f_dt.result()
+                lu_pool = (zt.get("data") or {}).get("tc")
+                ld_pool = (dt.get("data") or {}).get("tc")
+                if isinstance(lu_pool, int):
+                    out["limit_up"] = lu_pool
+                if isinstance(ld_pool, int):
+                    out["limit_down"] = ld_pool
+                if isinstance(lu_pool, int) or isinstance(ld_pool, int):
+                    out["limit_source"] = "pool"
+            except Exception as e:
+                logger.warning(f"Ice limit pool fetch failed: {e}")
+
+        with self._live_lock:
+            self._live_cache = out
+            self._live_ts = time.time()
         return out
 
     # ------------------------------------------------------------------
@@ -445,8 +509,31 @@ class IceEngine:
         df = df.sort_values("date").drop_duplicates("date", keep="last").reset_index(drop=True)
         # Daily close calibration must not consume today's unfinished intraday candle.
         now = pd.Timestamp.now(tz="Asia/Shanghai")
-        if (now.hour, now.minute) < (15, 10):
+        before_cutoff = (now.hour, now.minute) < (15, 10)
+        if before_cutoff:
             df = df[df["date"] < now.strftime("%Y-%m-%d")].reset_index(drop=True)
+        if df.empty or len(df) < 260:
+            return pd.DataFrame()
+
+        # 两融: 融资余额及其 5 日变化(同步日对齐, 滞后1日用 T-1 可知值)
+        margin = self.fetch_margin_history()
+        m_sig = (
+            len(margin),
+            str(margin["date"].iloc[-1]) if not margin.empty else "",
+            float(margin["rzye"].iloc[-1]) if (not margin.empty and pd.notna(margin["rzye"].iloc[-1])) else -1.0,
+        )
+        f_sig = (
+            symbol,
+            int(lookback),
+            len(df),
+            str(df["date"].iloc[-1]),
+            float(df["close"].iloc[-1]),
+            m_sig,
+        )
+        cached_frame = self._frame_cache.get(f_sig)
+        if cached_frame is not None:
+            return cached_frame.copy()
+
         close = df["close"]
         df["ma200"] = close.rolling(200).mean()
         low60 = df["low"].rolling(60).min()
@@ -464,8 +551,6 @@ class IceEngine:
             consec[i] = consec[i - 1] + 1 if df["close"].iloc[i] < df["close"].iloc[i - 1] else 0
         df["consec_down"] = consec
 
-        # 两融: 融资余额及其 5 日变化(同步日对齐, 滞后1日用 T-1 可知值)
-        margin = self.fetch_margin_history()
         if not margin.empty:
             m = margin.sort_values("date").drop_duplicates("date", keep="last").reset_index(drop=True)
             m["rzye"] = m["rzye"].where(m["rzye"] > 0)
@@ -529,6 +614,9 @@ class IceEngine:
             logger.warning(f"Ice HAR challenger failed: {e}")
             df["sigma10_har_pct"] = np.nan
             df["sigma10_har_scaled_pct"] = np.nan
+        if len(self._frame_cache) >= 8:
+            self._frame_cache.clear()
+        self._frame_cache[f_sig] = df.copy()
         return df
 
     @staticmethod
@@ -840,10 +928,12 @@ class IceEngine:
 
         def _worker() -> None:
             try:
-                self.calibrate(symbol)
-                res = self._predict_sync(symbol)
+                with request_priority("background"):
+                    self.calibrate(symbol)
+                    res = self._predict_sync(symbol)
                 if res.get("status") == "success":
                     self._pred_cache[symbol] = (time.time(), res)
+                    realtime_hub.publish(f"ice:{symbol}", updated_at=res.get("update_time"))
             except Exception as exc:
                 logger.warning("Ice async calibrate failed %s: %s", symbol, exc)
             finally:
@@ -861,9 +951,11 @@ class IceEngine:
 
         def _worker() -> None:
             try:
-                res = self._predict_sync(symbol)
+                with request_priority("background"):
+                    res = self._predict_sync(symbol)
                 if res.get("status") == "success":
                     self._pred_cache[symbol] = (time.time(), res)
+                    realtime_hub.publish(f"ice:{symbol}", updated_at=res.get("update_time"))
             except Exception as exc:
                 logger.warning("Ice async predict refresh failed %s: %s", symbol, exc)
             finally:

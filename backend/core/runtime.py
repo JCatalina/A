@@ -10,6 +10,7 @@ from typing import Callable, List, Tuple
 
 from atlas_picker_engine import AtlasPickerEngine
 from bottom_signal_engine import BottomSignalEngine
+from core.http_client import request_priority
 from data_fetcher import DataFetcher
 from factor_engine import FactorEngine
 from global_style_engine import GlobalStyleEngine
@@ -95,7 +96,8 @@ services = ServiceContainer()
 
 def _safe_run(name: str, fn: Callable[[], None]) -> None:
     try:
-        fn()
+        with request_priority("background"):
+            fn()
         logger.info("%s prewarm finished", name)
     except Exception as e:
         logger.warning("%s prewarm failed: %s", name, e)

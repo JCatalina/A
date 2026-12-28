@@ -1,9 +1,19 @@
 /**
- * A-QUANT MASTER 前端模块化应用入口（按需挂载 Keep-Alive 工作区 + Hash 路由 + 智能轮询）
+ * A-QUANT MASTER 前端模块化应用入口（按需挂载 Keep-Alive 工作区 + Hash 路由 + 精确来源返回栈 + 智能轮询）
  */
-import { store, on, setSelectedDate, REPLAY_SUPPORTED_TABS, getWorkspaceLabel } from "./core/store.js";
+import {
+    store,
+    on,
+    setSelectedDate,
+    REPLAY_SUPPORTED_TABS,
+    getWorkspaceLabel,
+    persistOrigin,
+    loadPersistedOrigin,
+} from "./core/store.js";
+import { normalizeStockCode } from "./core/stock_meta.js";
 import { resizeAllCharts } from "./core/charts.js";
 import { notifyTabActivated, startPoller, setWorkspacePollingPaused } from "./core/poller.js";
+import { connectRealtime, reportActiveTab } from "./core/realtime.js";
 import { initStockQuickDrawer, closeStockQuickDrawer } from "./core/stock_drawer.js";
 import { mountHeader } from "./pages/header.js";
 import * as macroPage from "./pages/macro/index.js";
@@ -34,6 +44,126 @@ export const WORKSPACE_REGISTRY = {
 
 const mountedWorkspaces = new Map();
 let appStarted = false;
+let lastBrowserHash = "";
+let cancelScrollRestore = null;
+let pendingOriginRestore = null;
+let backFallbackTimer = null;
+
+function updateBrowserHash(nextHash, mode = "replace", stateObj = null) {
+    if (typeof window === "undefined" || !window.location) return;
+    if (window.location.hash !== nextHash) {
+        if (mode === "push" && typeof window.history?.pushState === "function") {
+            window.history.pushState(stateObj, "", nextHash);
+        } else if (typeof window.history?.replaceState === "function") {
+            window.history.replaceState(stateObj, "", nextHash);
+        } else {
+            window.location.hash = nextHash;
+        }
+    } else if (stateObj && typeof window.history?.replaceState === "function") {
+        window.history.replaceState(stateObj, "", nextHash);
+    }
+    lastBrowserHash = window.location.hash || nextHash;
+}
+
+function findOriginAnchorEl(targetKey, code) {
+    const clean = normalizeStockCode(code);
+    if (!clean || typeof document === "undefined") return null;
+    const reg = WORKSPACE_REGISTRY[targetKey];
+    const scope = (reg && document.getElementById(reg.wsId)) || document;
+    if (typeof scope.querySelector !== "function") return null;
+    const selectors = [
+        `.atlas-stock-card[data-code="${clean}"]`,
+        `tr[data-watch-code="${clean}"]`,
+        `tr:has([data-vs-open-stock="${clean}"])`,
+        `[data-vs-open-stock="${clean}"]`,
+        `[data-jump-code="${clean}"]`,
+        `[data-jump-stock="${clean}"]`,
+        `[data-fa-jump="${clean}"]`,
+    ];
+    for (const sel of selectors) {
+        try {
+            const el = scope.querySelector(sel);
+            if (el) return el;
+        } catch (_) {
+            // 兼容不支持 :has() 的环境
+        }
+    }
+    return null;
+}
+
+function flashAnchorElement(el) {
+    if (!el || !el.classList) return;
+    el.classList.remove("origin-return-flash");
+    void el.offsetWidth;
+    el.classList.add("origin-return-flash");
+    setTimeout(() => {
+        try { el.classList.remove("origin-return-flash"); } catch (_) {}
+    }, 1900);
+}
+
+function restoreWorkspaceScroll(origin) {
+    if (typeof window === "undefined" || typeof window.scrollTo !== "function") return;
+    if (cancelScrollRestore) {
+        cancelScrollRestore();
+        cancelScrollRestore = null;
+    }
+
+    const targetY = Math.max(0, Number(origin?.scrollY || 0));
+    const targetKey = origin?.tabKey || "";
+    const sourceCode = origin?.sourceCode || "";
+    let cancelled = false;
+    const timers = [];
+
+    const cleanup = () => {
+        cancelled = true;
+        timers.forEach((id) => clearTimeout(id));
+        if (typeof window.removeEventListener === "function") {
+            window.removeEventListener("wheel", onUserInteract);
+            window.removeEventListener("touchstart", onUserInteract);
+            window.removeEventListener("keydown", onUserKey);
+        }
+    };
+    const onUserInteract = () => cleanup();
+    const onUserKey = (e) => {
+        if (["ArrowUp", "ArrowDown", "PageUp", "PageDown", "Home", "End", " "].includes(e?.key)) {
+            cleanup();
+        }
+    };
+
+    if (typeof window.addEventListener === "function") {
+        window.addEventListener("wheel", onUserInteract, { passive: true, once: true });
+        window.addEventListener("touchstart", onUserInteract, { passive: true, once: true });
+        window.addEventListener("keydown", onUserKey, { passive: true });
+    }
+    cancelScrollRestore = cleanup;
+
+    const applyScroll = (isFinal = false) => {
+        if (cancelled) return;
+        try {
+            window.scrollTo({ top: targetY, behavior: "auto" });
+        } catch (_) {}
+        if (isFinal && sourceCode) {
+            const anchorEl = findOriginAnchorEl(targetKey, sourceCode);
+            if (anchorEl) {
+                flashAnchorElement(anchorEl);
+                try {
+                    const rect = anchorEl.getBoundingClientRect?.();
+                    const vh = window.innerHeight || 800;
+                    if (rect && (rect.bottom < 0 || rect.top > vh)) {
+                        anchorEl.scrollIntoView?.({ behavior: "auto", block: "center" });
+                    }
+                } catch (_) {}
+            }
+        }
+        if (isFinal) cleanup();
+    };
+
+    if (typeof requestAnimationFrame === "function") {
+        requestAnimationFrame(() => requestAnimationFrame(() => applyScroll(false)));
+    }
+    timers.push(setTimeout(() => applyScroll(false), 90));
+    timers.push(setTimeout(() => applyScroll(true), 240));
+}
 
 export function parseHashRoute(hashStr = "") {
     const cleaned = String(hashStr || "").replace(/^#\/?/, "").trim();
@@ -115,18 +245,46 @@ export function updateReplayNotice() {
 export function switchWorkspace(tabKey, opts = {}) {
     const rootEl = document.getElementById("workspaceRoot");
     if (!rootEl) return;
+    if (backFallbackTimer) {
+        clearTimeout(backFallbackTimer);
+        backFallbackTimer = null;
+    }
     const targetKey = WORKSPACE_REGISTRY[tabKey] ? tabKey : "index";
     const entry = WORKSPACE_REGISTRY[targetKey];
 
     const prevKey = store.activeTab;
+    const curScrollY = (typeof window !== "undefined" && Number.isFinite(window.scrollY)) ? window.scrollY : 0;
+
+    // 捕获来源工作区完整快照（含子视图、滚动位置、点击锚点代码与历史栈深度）
     if (prevKey && prevKey !== "stock" && targetKey === "stock") {
-        store.lastNonStockOrigin = {
+        const ori = {
             tabKey: prevKey,
             macroSubView: store.macroSubView || "single",
             label: getWorkspaceLabel(prevKey, store.macroSubView),
-            scrollY: (typeof window !== "undefined" && Number.isFinite(window.scrollY)) ? window.scrollY : 0,
+            scrollY: curScrollY,
+            sourceCode: opts.code ? normalizeStockCode(opts.code) : (opts.meta?.sourceCode || null),
+            historyDepth: opts.historyMode === "push" ? 1 : 0,
+            ts: Date.now(),
         };
+        store.lastNonStockOrigin = ori;
+        persistOrigin(ori);
+    } else if (prevKey === "stock" && targetKey === "stock" && store.lastNonStockOrigin) {
+        // 在个股看板内连续切换其他股票：保留最初的非个股来源页与滚动位置，只累计 historyDepth
+        if (opts.historyMode === "push") {
+            const nextDepth = Math.min(50, Number(store.lastNonStockOrigin.historyDepth || 0) + 1);
+            store.lastNonStockOrigin = { ...store.lastNonStockOrigin, historyDepth: nextDepth };
+            persistOrigin(store.lastNonStockOrigin);
+        }
     }
+
+    const restoreCandidate = pendingOriginRestore || (
+        (opts.restoreScroll || (opts.fromHash && prevKey === "stock"))
+        && targetKey !== "stock"
+        && store.lastNonStockOrigin?.tabKey === targetKey
+            ? { ...store.lastNonStockOrigin }
+            : null
+    );
+    pendingOriginRestore = null;
 
     if (prevKey && prevKey !== targetKey && mountedWorkspaces.has(prevKey)) {
         try {
@@ -151,41 +309,53 @@ export function switchWorkspace(tabKey, opts = {}) {
 
     store.activeTab = targetKey;
     notifyTabActivated(targetKey);
+    reportActiveTab(targetKey);
     updateReplayNotice();
 
+    const shouldRestoreOrigin = Boolean(
+        restoreCandidate
+        && restoreCandidate.tabKey === targetKey
+        && targetKey !== "stock"
+    );
+
+    // 若返回的是大盘子视图，确保恢复到原 subView（防止 hash 与 store 不一致）
+    const enterOpts = { ...opts, date: store.selectedDate };
+    if (shouldRestoreOrigin && targetKey === "index" && restoreCandidate.macroSubView && !enterOpts.subView) {
+        enterOpts.subView = restoreCandidate.macroSubView;
+    }
+    if (shouldRestoreOrigin) {
+        enterOpts.returningFromStock = true;
+    }
+
     try {
-        entry.mod.onEnter?.({ ...opts, date: store.selectedDate });
+        entry.mod.onEnter?.(enterOpts);
     } catch (err) {
         console.warn("[main] onEnter error:", targetKey, err);
     }
 
-    const canRestoreScroll = (opts.restoreScroll || (opts.fromHash && prevKey === "stock"))
-        && targetKey !== "stock"
-        && store.lastNonStockOrigin?.tabKey === targetKey;
-    if (canRestoreScroll && typeof window !== "undefined" && typeof window.scrollTo === "function") {
-        const restoreY = Number(store.lastNonStockOrigin.scrollY || 0);
-        setTimeout(() => {
-            try { window.scrollTo({ top: restoreY, behavior: "auto" }); } catch (_) {}
-        }, 50);
+    if (shouldRestoreOrigin) {
+        restoreWorkspaceScroll(restoreCandidate);
+    } else if (prevKey !== "stock" && targetKey === "stock" && typeof window !== "undefined" && typeof window.scrollTo === "function") {
+        // 从任意长列表深处进入个股看板时，立即滚回顶部以便 0ms 看到个股标题卡片（来源 scrollY 已提前保存）
+        try { window.scrollTo({ top: 0, behavior: "auto" }); } catch (_) {}
     }
 
     if (!opts.fromHash && typeof window !== "undefined" && window.location) {
-        const nextHash = buildHashRoute(targetKey, opts);
-        if (window.location.hash !== nextHash) {
-            if (opts.historyMode === "push" && typeof window.history?.pushState === "function") {
-                window.history.pushState(null, "", nextHash);
-            } else if (typeof window.history?.replaceState === "function") {
-                window.history.replaceState(null, "", nextHash);
-            } else {
-                window.location.hash = nextHash;
-            }
-        }
+        const nextHash = buildHashRoute(targetKey, enterOpts);
+        const stateObj = targetKey === "stock" && store.lastNonStockOrigin
+            ? { aqmFromTab: store.lastNonStockOrigin.tabKey, aqmOrigin: store.lastNonStockOrigin }
+            : { aqmTab: targetKey };
+        updateBrowserHash(nextHash, opts.historyMode === "push" ? "push" : "replace", stateObj);
     }
 }
 
 export function bootstrapApp() {
     if (appStarted) return;
     appStarted = true;
+
+    if (typeof window !== "undefined" && window.location) {
+        lastBrowserHash = window.location.hash || "";
+    }
 
     mountHeader();
     initStockQuickDrawer();
@@ -201,21 +371,47 @@ export function bootstrapApp() {
         closeStockQuickDrawer();
         switchWorkspace(tabKey, { historyMode: "push", ...(opts || {}) });
     });
-    on("nav:stock", ({ code }) => {
+    on("nav:stock", ({ code, meta }) => {
         closeStockQuickDrawer();
-        switchWorkspace("stock", { code, historyMode: "push" });
+        switchWorkspace("stock", { code, meta: meta || {}, historyMode: "push" });
+    });
+    on("nav:hash-synced", (h) => {
+        if (typeof h === "string") lastBrowserHash = h;
     });
     on("nav:return-origin", () => {
         closeStockQuickDrawer();
-        const ori = store.lastNonStockOrigin;
+        const ori = store.lastNonStockOrigin || loadPersistedOrigin();
         if (ori && ori.tabKey && ori.tabKey !== "stock") {
+            store.lastNonStockOrigin = ori;
+            const canUseHistoryBack = Boolean(
+                Number(ori.historyDepth) === 1
+                && typeof window !== "undefined"
+                && window.history?.state?.aqmFromTab === ori.tabKey
+                && typeof window.history?.back === "function"
+            );
+            if (canUseHistoryBack) {
+                pendingOriginRestore = { ...ori };
+                window.history.back();
+                backFallbackTimer = setTimeout(() => {
+                    backFallbackTimer = null;
+                    if (store.activeTab === "stock") {
+                        pendingOriginRestore = null;
+                        switchWorkspace(ori.tabKey, {
+                            subView: ori.tabKey === "index" ? ori.macroSubView : undefined,
+                            restoreScroll: true,
+                            historyMode: "replace",
+                        });
+                    }
+                }, 140);
+                return;
+            }
             switchWorkspace(ori.tabKey, {
                 subView: ori.tabKey === "index" ? ori.macroSubView : undefined,
                 restoreScroll: true,
-                historyMode: "push",
+                historyMode: "replace",
             });
         } else {
-            switchWorkspace("atlas", { historyMode: "push" });
+            switchWorkspace("index", { subView: "single", historyMode: "replace" });
         }
     });
     on("nav:macro-index", ({ symbol, market }) => {
@@ -233,22 +429,14 @@ export function bootstrapApp() {
     on("macro:subview-changed", (subView) => {
         if (store.activeTab !== "index" || typeof window === "undefined") return;
         const nextHash = buildHashRoute("index", { subView });
-        if (window.location.hash !== nextHash) {
-            if (typeof window.history?.pushState === "function") {
-                window.history.pushState(null, "", nextHash);
-            } else if (typeof window.history?.replaceState === "function") {
-                window.history.replaceState(null, "", nextHash);
-            }
-        }
+        updateBrowserHash(nextHash, "push", { aqmTab: "index", subView });
     });
     on("date:changed", ({ date }) => {
         setWorkspacePollingPaused(Boolean(date));
         updateReplayNotice();
         if (typeof window !== "undefined" && window.location) {
             const nextHash = buildHashRoute(store.activeTab, { date });
-            if (window.location.hash !== nextHash && typeof window.history?.replaceState === "function") {
-                window.history.replaceState(null, "", nextHash);
-            }
+            updateBrowserHash(nextHash, "replace", window.history?.state || null);
         }
         const reg = WORKSPACE_REGISTRY[store.activeTab];
         if (reg && mountedWorkspaces.has(store.activeTab)) {
@@ -265,7 +453,6 @@ export function bootstrapApp() {
     });
 
     if (typeof window !== "undefined") {
-        let lastBrowserHash = "";
         const syncFromLocation = () => {
             const curHash = window.location?.hash || "";
             if (curHash === lastBrowserHash) return;
@@ -274,6 +461,9 @@ export function bootstrapApp() {
             const { tab, opts } = parseHashRoute(curHash);
             if ((opts.date || null) !== store.selectedDate) {
                 setSelectedDate(opts.date || null);
+            }
+            if (tab === "stock" && window.history?.state?.aqmOrigin) {
+                store.lastNonStockOrigin = window.history.state.aqmOrigin;
             }
             switchWorkspace(tab, { ...opts, fromHash: true });
         };
@@ -285,12 +475,23 @@ export function bootstrapApp() {
     }
 
     const initial = parseHashRoute(typeof window !== "undefined" ? window.location.hash : "");
+    // F5 刷新停在个股页时，从 history.state / sessionStorage 完整恢复来源页，确保返回按钮直达原处
+    if (initial.tab === "stock") {
+        const stateOrigin = typeof window !== "undefined" ? window.history?.state?.aqmOrigin : null;
+        const recovered = (stateOrigin && stateOrigin.tabKey && stateOrigin.tabKey !== "stock")
+            ? stateOrigin
+            : loadPersistedOrigin();
+        if (recovered) {
+            store.lastNonStockOrigin = { ...recovered, historyDepth: 0 };
+        }
+    }
     if (initial.opts.date) {
         setSelectedDate(initial.opts.date);
     }
     setWorkspacePollingPaused(Boolean(store.selectedDate));
     switchWorkspace(initial.tab, { ...initial.opts, fromHash: true });
     updateReplayNotice();
+    connectRealtime();
     startPoller();
 }
 
@@ -301,4 +502,3 @@ if (typeof document !== "undefined" && typeof document.addEventListener === "fun
         bootstrapApp();
     }
 }
-

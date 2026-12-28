@@ -1,7 +1,7 @@
 /**
  * 大盘 10 日波动阈值穿越概率（冰点面板）
  */
-import { createRequestGuard } from "../../core/api.js";
+import { createAbortableGuard, isAbortError } from "../../core/api.js";
 import { store } from "../../core/store.js";
 
 export const ICE_INDEX_NAMES = {
@@ -11,19 +11,35 @@ export const ICE_INDEX_NAMES = {
     "sh000688": "科创50",
 };
 
-const iceGuard = createRequestGuard();
+const iceGuard = createAbortableGuard();
+const iceCache = new Map();
+let lastIceSig = "";
+
+export function abortIceRequest() {
+    iceGuard.abort();
+}
 
 export async function loadIceRebound(symbol, opts = {}) {
     symbol = symbol || store.currentMacroSymbol || "sh000001";
     const dateStr = opts.date !== undefined ? opts.date : store.selectedDate;
-    const requestId = iceGuard.next();
+    const silent = !!opts.silent;
+    if (silent && dateStr) return;
+    const cacheKey = `${symbol}:${dateStr || ""}`;
+    const { token: requestId, signal } = iceGuard.next();
+
     if (symbol === store.currentMacroSymbol) {
-        renderIcePanel({ symbol, message: dateStr ? `正在读取 ${dateStr} 波动率回放…` : "正在读取历史估计…" });
+        if (iceCache.has(cacheKey)) {
+            // 已有同标的同日期缓存时不再先清空成 "--"，直接保持画面等待最新响应（失败仍严格清盘）
+            if (!silent) renderIcePanel(iceCache.get(cacheKey));
+        } else if (!silent) {
+            renderIcePanel({ symbol, message: dateStr ? `正在读取 ${dateStr} 波动率回放…` : "正在读取历史估计…" });
+        }
     }
     try {
         const qs = new URLSearchParams({ symbol });
         if (dateStr) qs.set("date", dateStr);
-        const res = await fetch(`/api/index/ice?${qs.toString()}`);
+        const fetchOpts = signal ? { signal } : {};
+        const res = await fetch(`/api/index/ice?${qs.toString()}`, fetchOpts);
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const json = await res.json();
         if (
@@ -31,9 +47,22 @@ export async function loadIceRebound(symbol, opts = {}) {
             && symbol === store.currentMacroSymbol
             && (store.selectedDate || null) === (dateStr || null)
         ) {
-            renderIcePanel({ ...json, symbol });
+            const payload = { ...json, symbol };
+            if (json.status === "success" && Number.isFinite(json.rebound_prob_10d_pct)) {
+                iceCache.set(cacheKey, payload);
+            } else {
+                iceCache.delete(cacheKey);
+            }
+            const sig = `${cacheKey}|${payload.status}|${payload.update_time || ""}|${payload.rebound_prob_10d_pct ?? ""}|${payload.ice_score_0_100 ?? ""}|${payload.live_sentiment?.up_count ?? ""}`;
+            if (!silent || sig !== lastIceSig || json.status !== "success") {
+                lastIceSig = sig;
+                renderIcePanel(payload);
+            }
         }
     } catch (e) {
+        if (isAbortError(e)) return;
+        iceCache.delete(cacheKey);
+        lastIceSig = "";
         if (iceGuard.isLatest(requestId) && symbol === store.currentMacroSymbol) {
             renderIcePanel({ symbol, message: "请求失败，历史估计暂不可用" });
         }

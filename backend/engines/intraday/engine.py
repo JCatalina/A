@@ -16,7 +16,8 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import requests
 
-from core.http_client import ThreadLocalHttpClient
+from core.http_client import ThreadLocalHttpClient, get_request_priority, request_priority
+from core.realtime_hub import realtime_hub
 from engines.intraday.decision import _build_compare_rows, compute_sentiment_score, evaluate_participation_decision
 from engines.intraday.ecology import compare_zt_themes, parse_zdfenbu, summarize_limit_pools
 from engines.intraday.themes import (
@@ -1047,6 +1048,34 @@ class IntradaySentimentEngine:
         target_date: Optional[str] = None,
     ) -> Dict[str, Any]:
         now_orig = now
+        now_orig = now
+        is_live_call = (now_orig is None and target_date is None)
+        # 实时快路径：先检查内存/磁盘 SWR 快照，绝不在 SWR 命中前同步调用 resolve_dates() 打东财网络！
+        if is_live_call and not force:
+            now_fast = now_cn()
+            now_ts = time.time()
+            # 根据上海时间快速判定盘中/盘后 TTL（与 _phase_info 保持一致）
+            t_hm = now_fast.time()
+            in_session_fast = (
+                now_fast.weekday() < 5
+                and (dtime(9, 25) <= t_hm <= dtime(11, 35) or dtime(12, 55) <= t_hm <= dtime(15, 5))
+            )
+            fast_ttl = 20.0 if in_session_fast else 180.0
+            latest_mem: Optional[Tuple[float, Dict[str, Any]]] = None
+            with self._mem_lock:
+                for mk, mv in self._mem.items():
+                    if mk.startswith("intraday:") and isinstance(mv[1], dict):
+                        if latest_mem is None or mv[0] > latest_mem[0]:
+                            latest_mem = mv
+            if latest_mem is not None and (now_ts - latest_mem[0]) < fast_ttl:
+                return latest_mem[1]
+            stale_snap = latest_mem[1] if latest_mem is not None else self._disk_load(self._disk_path("live_latest.json"))
+            if isinstance(stale_snap, dict) and stale_snap.get("type") == "intraday":
+                self._trigger_live_swr_refresh()
+                out = dict(stale_snap)
+                out["stale_refreshing"] = True
+                return out
+
         now = now or now_cn()
         cal = self.resolve_dates(now)
         if target_date and target_date != cal["today"]:
@@ -1060,12 +1089,18 @@ class IntradaySentimentEngine:
 
         def _compute() -> Dict[str, Any]:
             t0 = time.time()
+            prio = get_request_priority()
+
+            def _p(fn, *args):
+                with request_priority(prio):
+                    return fn(*args)
+
             with ThreadPoolExecutor(5) as ex:
-                f_tv = ex.submit(self.fetch_turnover_comparison, today, prev)
-                f_lim = ex.submit(self.fetch_limit_comparison, today, prev)
-                f_br = ex.submit(self.fetch_breadth, today, prev)
-                f_cf = ex.submit(self.fetch_capital_flow, today, prev)
-                f_idx = ex.submit(self.fetch_indices_and_style)
+                f_tv = ex.submit(_p, self.fetch_turnover_comparison, today, prev)
+                f_lim = ex.submit(_p, self.fetch_limit_comparison, today, prev)
+                f_br = ex.submit(_p, self.fetch_breadth, today, prev)
+                f_cf = ex.submit(_p, self.fetch_capital_flow, today, prev)
+                f_idx = ex.submit(_p, self.fetch_indices_and_style)
                 turnover = f_tv.result()
                 limits = f_lim.result()
                 breadth = f_br.result()
@@ -1146,25 +1181,11 @@ class IntradaySentimentEngine:
                 "disclaimer": "本页面所有情绪温度分、风控闸门与参与建议均为盘面客观指标规则评估，不构成未来涨跌概率预测或投资建议。",
             }
 
-        is_live_call = (now_orig is None and target_date is None)
-        if is_live_call and not force:
-            now_ts = time.time()
-            with self._mem_lock:
-                hit = self._mem.get(key)
-                if hit and now_ts - hit[0] < ttl:
-                    return hit[1]
-            # 内存未命中或已过期：先尝试返回旧内存/磁盘快照并后台单飞刷新
-            stale_snap = hit[1] if hit else self._disk_load(self._disk_path("live_latest.json"))
-            if isinstance(stale_snap, dict) and stale_snap.get("type") == "intraday":
-                self._trigger_live_swr_refresh()
-                out = dict(stale_snap)
-                out["stale_refreshing"] = True
-                return out
-
         with self._build_lock:
             res = self._cached(key, ttl, _compute, force=force)
         if is_live_call and isinstance(res, dict) and res.get("type") == "intraday":
             self._disk_save(self._disk_path("live_latest.json"), res)
+            realtime_hub.publish("intraday", updated_at=res.get("generated_at"))
         return res
 
     def _trigger_live_swr_refresh(self) -> None:
@@ -1175,7 +1196,8 @@ class IntradaySentimentEngine:
 
         def _worker() -> None:
             try:
-                self.build_intraday(force=True)
+                with request_priority("background"):
+                    self.build_intraday(force=True)
             except Exception as exc:
                 logger.warning("intraday SWR background refresh failed: %s", exc)
             finally:
@@ -1320,8 +1342,12 @@ class IntradaySentimentEngine:
             return self._cached(key, 1800.0, _load, force=force)
 
     def sample_intraday(self) -> Optional[Dict[str, Any]]:
-        """供调度器盘中定时保活并采样轨迹点"""
+        """供调度器盘中定时保活并采样轨迹点（25s 内已有新算结果时直接复用，避免连续双算）"""
         try:
+            with self._mem_lock:
+                for k, (ts, val) in self._mem.items():
+                    if k.startswith("intraday:") and (time.time() - ts) < 25.0 and isinstance(val, dict):
+                        return val
             return self.build_intraday(force=True)
         except Exception as e:
             logger.warning("sample_intraday failed: %s", e)

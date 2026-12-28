@@ -1,7 +1,9 @@
 import logging
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone, timedelta
 from core.cn_calendar import now_cn
+from core.http_client import get_request_priority, request_priority
 from typing import Any, Dict, List, Optional
 try:
     from zoneinfo import ZoneInfo
@@ -77,6 +79,7 @@ class USIndexEngine(IndexEngine):
     META_MAP = US_INDEX_META_MAP
     DEFAULT_SYMBOL = "usdji"
     DEFAULT_SCALE = "day"
+    CHANNEL_PREFIX = "us_macro"
 
     # 腾讯美股成交量单位为股、成交额单位为美元, 均无需像 A 股那样做 手->股 / 万元->元 换算
     US_VOL_UNIT = 1.0
@@ -98,8 +101,7 @@ class USIndexEngine(IndexEngine):
         quote_code = self._quote_code(symbol)
         url = f"http://qt.gtimg.cn/q={quote_code}"
         try:
-            with self._http_lock:
-                resp = self.session.get(url, timeout=5)
+            resp = self._http_get_direct(url, timeout=5)
             resp.encoding = "gbk"
             text = resp.text.strip()
             if "pv_none_match" in text:
@@ -171,8 +173,7 @@ class USIndexEngine(IndexEngine):
         )
         df = pd.DataFrame()
         try:
-            with self._http_lock:
-                resp = self.session.get(url, timeout=8)
+            resp = self._http_get_direct(url, timeout=8)
             js = resp.json()
             node = (js.get("data") or {}).get(quote_code) or {}
             raw = node.get(f"qfq{kind}") or node.get(kind) or []
@@ -376,13 +377,22 @@ class USIndexEngine(IndexEngine):
         return super().analyze_index_macro(symbol, scale, asof_date=asof_date)
 
     def _analyze_sync(self, symbol: str, scale: str, asof_date: Optional[str] = None) -> Dict[str, Any]:
-        """同步计算美股研判: 拉取日/周/月三周期K线 + 指标/聚类/结论"""
+        """同步计算美股研判: 并发拉取日/周/月三周期K线 + 指标/聚类/结论"""
         meta = self.META_MAP[symbol]
         counts = self.PERIOD_COUNTS
+        prio = get_request_priority()
 
-        df_daily = self.fetch_index_kline(symbol, scale="day", count=counts["day"])
-        df_weekly = self.fetch_index_kline(symbol, scale="week", count=counts["week"])
-        df_monthly = self.fetch_index_kline(symbol, scale="month", count=counts["month"])
+        def _load_sc(sc: str) -> pd.DataFrame:
+            with request_priority(prio):
+                return self.fetch_index_kline(symbol, scale=sc, count=counts[sc])
+
+        with ThreadPoolExecutor(max_workers=3) as ex:
+            f_d = ex.submit(_load_sc, "day")
+            f_w = ex.submit(_load_sc, "week")
+            f_m = ex.submit(_load_sc, "month")
+            df_daily = f_d.result()
+            df_weekly = f_w.result()
+            df_monthly = f_m.result()
 
         if df_daily.empty:
             return {}
@@ -544,17 +554,27 @@ class USIndexEngine(IndexEngine):
         }
 
     def get_us_indices(self) -> List[Dict[str, Any]]:
-        """美股指数行情条 (四大指数快照, 复用 10s 实时缓存)"""
-        out: List[Dict[str, Any]] = []
-        for sym, meta in self.META_MAP.items():
-            rt = self.fetch_index_realtime(sym)
+        """美股指数行情条 (四大指数并发快照, 复用 10s 实时缓存)"""
+        prio = get_request_priority()
+        syms = list(self.META_MAP.keys())
+
+        def _fetch_one(s: str) -> Optional[Dict[str, Any]]:
+            with request_priority(prio):
+                rt = self.fetch_index_realtime(s)
             if not rt:
-                continue
-            out.append({
-                "code": sym,
+                return None
+            meta = self.META_MAP[s]
+            return {
+                "code": s,
                 "name": meta["name"],
                 "price": rt["close"],
                 "change_pct": rt["change_pct"],
                 "quote_time": rt.get("quote_time", ""),
-            })
+            }
+
+        out: List[Dict[str, Any]] = []
+        with ThreadPoolExecutor(max_workers=4) as ex:
+            for item in ex.map(_fetch_one, syms):
+                if item:
+                    out.append(item)
         return out

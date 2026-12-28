@@ -61,8 +61,9 @@ def _effective_live_trade_date(now_dt: Optional[datetime] = None) -> str:
     if is_cn_trading_day(cur.date()):
         return cur.strftime("%Y-%m-%d")
     return str(latest_completed_cn_trade_date(cur))
-from core.http_client import CircuitOpenError, throttled_request
+from core.http_client import CircuitOpenError, request_priority, throttled_request
 from core.market_rules import is_limit_up_pct
+from core.realtime_hub import realtime_hub
 from indicator_engine import IndicatorEngine
 from rebound_picks_engine import (
     _full_symbol,
@@ -2696,10 +2697,12 @@ class AtlasPickerEngine:
 
         def _worker() -> None:
             try:
-                base = self._compute_live()
+                with request_priority("background"):
+                    base = self._compute_live()
                 with self._lock:
                     self._live_cache = (time.time(), base)
                 self._save_live_snapshot(base)
+                realtime_hub.publish("atlas", updated_at=base.get("updated_at"))
             except Exception as e:
                 logger.warning("atlas background refresh failed: %s", e)
             finally:

@@ -16,7 +16,8 @@ import time
 from typing import Any, Dict
 from core.auth import SESSION_COOKIE_NAME, is_using_default_weak_password, verify_session_token
 from core.cn_calendar import now_cn
-from core.http_client import get_http_health_snapshot
+from core.http_client import get_http_health_snapshot, request_priority
+from core.realtime_hub import realtime_hub
 from core.runtime import FRONTEND_DIR, services, start_prewarm_threads
 from routers.auth_router import router as auth_router
 from routers.intraday_router import router as intraday_router
@@ -24,6 +25,7 @@ from routers.macro_router import router as macro_router
 from routers.news_router import router as news_router
 from routers.report_router import router as report_router
 from routers.stock_router import router as stock_router
+from routers.stream_router import router as stream_router
 from routers.watchlist_router import router as watchlist_router
 from scheduler import RefreshScheduler
 
@@ -80,10 +82,14 @@ async def lifespan(_app: FastAPI):
         bottom_signal_engine=services.bottom_signal_engine,
         smart_money_engine=services.smart_money_engine,
         signal_journal=services.signal_journal,
+        global_style_engine=services.global_style_engine,
+        volume_surge_engine=services.volume_surge_engine,
     )
+    realtime_hub.reopen()
     _scheduler.start()
     yield
     _scheduler.stop()
+    realtime_hub.close_all()
 
 
 app = FastAPI(
@@ -108,6 +114,7 @@ app.include_router(news_router)
 app.include_router(report_router)
 app.include_router(intraday_router)
 app.include_router(watchlist_router)
+app.include_router(stream_router)
 
 _STARTED_AT = time.monotonic()
 _PUBLIC_PATHS = {"/login", "/api/auth/login", "/api/auth/logout", "/api/auth/status", "/api/health", "/favicon.ico"}
@@ -187,6 +194,28 @@ def health_datasources():
     }
 
 
+_PATH_TO_CHANNEL = (
+    ("/api/index/resonance", "resonance"),
+    ("/api/index/rebound-picks", "rebound_picks"),
+    ("/api/index/volume-pulse", "volume_pulse"),
+    ("/api/index/bottom-signal", "bottom_signal"),
+    ("/api/index/ice", "ice"),
+    ("/api/index/analysis", "macro"),
+    ("/api/us/", "us_macro"),
+    ("/api/intraday/", "intraday"),
+    ("/api/market/core-flow", "core_flow"),
+    ("/api/market/org-leaderboard", "org_leaderboard"),
+    ("/api/atlas/", "atlas"),
+    ("/api/screener/volume-surge", "volume_surge"),
+    ("/api/screener/", "screener"),
+    ("/api/stock/", "stock"),
+    ("/api/news/", "news"),
+    ("/api/report/review", "review"),
+    ("/api/report/focus", "focus"),
+    ("/api/prediction/journal", "journal"),
+)
+
+
 @app.middleware("http")
 async def auth_gate_middleware(request: Request, call_next):
     path = request.url.path
@@ -194,7 +223,15 @@ async def auth_gate_middleware(request: Request, call_next):
         return await call_next(request)
     token = request.cookies.get(SESSION_COOKIE_NAME)
     if verify_session_token(token):
-        response = await call_next(request)
+        if path.startswith("/api/"):
+            for prefix, ch in _PATH_TO_CHANNEL:
+                if path.startswith(prefix):
+                    realtime_hub.touch_channel(ch)
+                    break
+            with request_priority("interactive"):
+                response = await call_next(request)
+        else:
+            response = await call_next(request)
         if path.startswith("/static/") and path.endswith((".js", ".mjs", ".css")):
             response.headers.setdefault("Cache-Control", "no-cache")
         return response

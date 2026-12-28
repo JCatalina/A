@@ -1,10 +1,13 @@
 import logging
 import concurrent.futures
 import threading
+import time
+from collections import OrderedDict
 from typing import Dict, List, Any, Optional
 import pandas as pd
 
-from data_fetcher import DataFetcher
+from core.http_client import get_request_priority, request_priority
+from data_fetcher import DataFetcher, is_placeholder_stock_name
 from indicator_engine import IndicatorEngine
 from cluster_engine import ClusterEngine
 from prediction_engine import PredictionEngine
@@ -34,6 +37,9 @@ class ScannerEngine:
         self.has_scan_results = False          # 是否已产生过真实扫描结果（防止演示数据反向覆盖）
         self._demo_lock = threading.Lock()     # 演示数据填充互斥锁（避免并发请求重复分析/惊群）
         self._scan_lock = threading.Lock()     # 扫描状态位互斥 (检查-置位原子化, 防并发重复全池扫描)
+        self._single_cache_lock = threading.Lock()
+        self._single_cache: "OrderedDict[tuple, tuple]" = OrderedDict()
+        self._single_refreshing: set = set()
 
     def analyze_single_stock(
         self,
@@ -48,15 +54,87 @@ class ScannerEngine:
         """
         try:
             asof = str(asof_date).strip()[:10] if asof_date else None
+            use_cache = stock_info is None
+            ck = (str(code).strip(), str(period), asof or "live")
+            if use_cache:
+                now_ts = time.time()
+                ttl = 300.0 if asof else 20.0
+                with self._single_cache_lock:
+                    hit = self._single_cache.get(ck)
+                if hit:
+                    if (now_ts - hit[0]) < ttl:
+                        cached_res = hit[1]
+                        if isinstance(cached_res, dict) and is_placeholder_stock_name(cached_res.get("name"), code):
+                            fixed_name = self.fetcher.get_stock_name(code, allow_remote=True)
+                            if fixed_name and not is_placeholder_stock_name(fixed_name, code):
+                                cached_res = dict(cached_res, name=fixed_name)
+                                with self._single_cache_lock:
+                                    self._single_cache[ck] = (hit[0], cached_res)
+                        return cached_res
+                    # 实时分析过期 SWR：先秒返旧值，后台单飞刷新
+                    if asof is None:
+                        need_bg = False
+                        with self._single_cache_lock:
+                            if ck not in self._single_refreshing:
+                                self._single_refreshing.add(ck)
+                                need_bg = True
+                        if need_bg:
+                            def _bg_single() -> None:
+                                try:
+                                    with request_priority("background"):
+                                        res_bg = self._analyze_single_stock_sync(code, None, period, None)
+                                    if res_bg:
+                                        with self._single_cache_lock:
+                                            self._single_cache[ck] = (time.time(), res_bg)
+                                            self._single_cache.move_to_end(ck)
+                                            while len(self._single_cache) > 80:
+                                                self._single_cache.popitem(last=False)
+                                finally:
+                                    with self._single_cache_lock:
+                                        self._single_refreshing.discard(ck)
+                            threading.Thread(target=_bg_single, daemon=True, name=f"stock-swr-{code}").start()
+                        return hit[1]
+
+            res = self._analyze_single_stock_sync(code, stock_info, period, asof)
+            if res and use_cache:
+                with self._single_cache_lock:
+                    self._single_cache[ck] = (time.time(), res)
+                    self._single_cache.move_to_end(ck)
+                    while len(self._single_cache) > 80:
+                        self._single_cache.popitem(last=False)
+            return res
+        except Exception as e:
+            logger.error(f"Error analyzing stock {code}: {e}", exc_info=True)
+            return None
+
+    def _analyze_single_stock_sync(
+        self,
+        code: str,
+        stock_info: Optional[Dict[str, Any]],
+        period: str,
+        asof: Optional[str],
+    ) -> Optional[Dict[str, Any]]:
+        try:
             # 如果未传入 stock_info，自动从股票列表检索补全
             if not stock_info:
                 all_stocks = self.fetcher.get_stock_list()
                 stock_info = next((s for s in all_stocks if s["code"] == code), None)
 
-            # 1. 获取日K线 (回放模式取500根再截断，保证截断后仍保留>=250根分析窗口)
-            #    <60根(次新股)直接放弃: 趋势/回测维度无法计算，输出只会误导
+            # 1 & 2. 并发获取日K线与周K线（将原本串行双路网络请求耗时砍半）
             daily_count = 500 if asof else 250
-            df_daily = self.fetcher.get_kline(code, period="daily", count=daily_count)
+            weekly_count = 300 if asof else 260
+            prio = get_request_priority()
+
+            def _fetch_k(p_name: str, cnt: int):
+                with request_priority(prio):
+                    return self.fetcher.get_kline(code, period=p_name, count=cnt)
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:
+                f_d = ex.submit(_fetch_k, "daily", daily_count)
+                f_w = ex.submit(_fetch_k, "weekly", weekly_count)
+                df_daily = f_d.result()
+                df_weekly = f_w.result()
+
             if asof and not df_daily.empty:
                 daily_attrs = dict(df_daily.attrs)
                 df_daily = df_daily[df_daily["date"].astype(str).str[:10] <= asof].reset_index(drop=True)
@@ -64,9 +142,6 @@ class ScannerEngine:
             if df_daily.empty or len(df_daily) < 60:
                 return None
 
-            # 2. 获取周K线 (v2.6: 80→260根, 回放300根, 保证周MA120/MA250为真实窗口而非expanding伪值)
-            weekly_count = 300 if asof else 260
-            df_weekly = self.fetcher.get_kline(code, period="weekly", count=weekly_count)
             if asof and not df_weekly.empty:
                 weekly_attrs = dict(df_weekly.attrs)
                 df_weekly = df_weekly[df_weekly["date"].astype(str).str[:10] <= asof].reset_index(drop=True)
@@ -134,8 +209,12 @@ class ScannerEngine:
                         logger.warning(f"factor score failed {code}: {e}")
                         factor_model = {"available": False, "reason": f"error: {e}"}
 
-            # 7. 提取基础信息 (字典内为权威中文名称，字典外回退实时列表名称)
-            name = self.fetcher.get_stock_name(code, fallback=(stock_info or {}).get("name"))
+            # 7. 提取基础信息 (权威字典 -> 运行时学习缓存 -> 实时列表 -> 本地PIT -> 腾讯简版反查，彻底杜绝 '标的xxxxxx')
+            name = self.fetcher.get_stock_name(
+                code,
+                fallback=(stock_info or {}).get("name"),
+                allow_remote=True,
+            )
             industry = self.fetcher.get_stock_industry(code)
 
             # 根据请求的周期选择图表主数据源 (日K 或 周K)

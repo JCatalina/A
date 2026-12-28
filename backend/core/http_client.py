@@ -14,6 +14,7 @@ import threading
 import time
 from collections import OrderedDict, deque
 from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Any, Callable, Deque, Dict, Iterator, List, Optional, Tuple
 from urllib.parse import urlparse
 
@@ -21,6 +22,24 @@ import requests
 from requests.adapters import HTTPAdapter
 
 logger = logging.getLogger(__name__)
+
+# 请求优先级上下文：前台用户 API 请求默认为 "interactive"，后台定时任务/预热/SWR 刷新设为 "background"
+_REQUEST_PRIORITY: ContextVar[str] = ContextVar("quant_http_priority", default="interactive")
+
+
+def get_request_priority() -> str:
+    return _REQUEST_PRIORITY.get()
+
+
+@contextmanager
+def request_priority(priority: str = "background") -> Iterator[None]:
+    """标记当前线程/协程发起的外部 HTTP 请求优先级（interactive / background）。"""
+    val = "background" if str(priority).lower() == "background" else "interactive"
+    tok = _REQUEST_PRIORITY.set(val)
+    try:
+        yield
+    finally:
+        _REQUEST_PRIORITY.reset(tok)
 
 _UA_POOL: Tuple[str, ...] = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
@@ -98,9 +117,7 @@ class HostRateLimiter:
 
     def __init__(self) -> None:
         self._guard = threading.Lock()
-        self._semaphores: Dict[str, threading.Semaphore] = {}
-        self._locks: Dict[str, threading.Lock] = {}
-        self._last_ts: Dict[str, float] = {}
+        self._buckets: Dict[str, Dict[str, Any]] = {}
 
     @classmethod
     def _bucket_and_rule(cls, url: str) -> Tuple[str, int, float]:
@@ -112,35 +129,71 @@ class HostRateLimiter:
                     return suf, max_conc, round(min_gap * gap_scale, 4)
         return host or "default", cls.FALLBACK_RULE[0], round(cls.FALLBACK_RULE[1] * gap_scale, 4)
 
-    def _get_controls(self, url: str) -> Tuple[threading.Semaphore, threading.Lock, str, float]:
+    def _get_bucket_state(self, url: str) -> Tuple[Dict[str, Any], str, int, float]:
         bucket, max_conc, min_gap = self._bucket_and_rule(url)
         with self._guard:
-            sem = self._semaphores.get(bucket)
-            if sem is None:
-                sem = threading.Semaphore(max_conc)
-                self._semaphores[bucket] = sem
-            lk = self._locks.get(bucket)
-            if lk is None:
-                lk = threading.Lock()
-                self._locks[bucket] = lk
-        return sem, lk, bucket, min_gap
+            st = self._buckets.get(bucket)
+            if st is None:
+                cond = threading.Condition(threading.Lock())
+                st = {
+                    "cond": cond,
+                    "active": 0,
+                    "active_bg": 0,
+                    "waiting_fg": 0,
+                    "gap_lock": threading.Lock(),
+                    "last_ts": 0.0,
+                }
+                self._buckets[bucket] = st
+        return st, bucket, max_conc, min_gap
 
     @contextmanager
     def acquire(self, url: str) -> Iterator[None]:
-        sem, lk, bucket, min_gap = self._get_controls(url)
-        sem.acquire()
+        """
+        支持前后台优先级的域名级并发信号量 + 最小间隔控制：
+        - 前台 interactive 请求：可使用全部 max_conc 槽位，且优先于 background 排队获取槽位；
+        - 后台 background 请求：当 max_conc >= 2 时最多占 max_conc - 1 槽位（永远为前台保留 >=1 条 VIP 通道），
+          且一旦有前台请求等待即主动礼让，杜绝后台 240 股批量刷新饿死前台切 Tab。
+        """
+        st, bucket, max_conc, min_gap = self._get_bucket_state(url)
+        is_bg = (get_request_priority() == "background")
+        bg_cap = max(1, max_conc - 1) if max_conc >= 2 else 1
+        cond: threading.Condition = st["cond"]
+
+        with cond:
+            if not is_bg:
+                st["waiting_fg"] += 1
+                try:
+                    while st["active"] >= max_conc:
+                        cond.wait()
+                finally:
+                    st["waiting_fg"] -= 1
+                st["active"] += 1
+            else:
+                while (
+                    st["active"] >= max_conc
+                    or st["active_bg"] >= bg_cap
+                    or st["waiting_fg"] > 0
+                ):
+                    cond.wait()
+                st["active"] += 1
+                st["active_bg"] += 1
+
         try:
             if min_gap > 0:
-                with lk:
+                gap_lock: threading.Lock = st["gap_lock"]
+                with gap_lock:
                     now = time.monotonic()
-                    last = self._last_ts.get(bucket, 0.0)
-                    wait_sec = last + min_gap - now
+                    wait_sec = st["last_ts"] + min_gap - now
                     if wait_sec > 0:
                         time.sleep(wait_sec)
-                    self._last_ts[bucket] = time.monotonic()
+                    st["last_ts"] = time.monotonic()
             yield
         finally:
-            sem.release()
+            with cond:
+                st["active"] = max(0, st["active"] - 1)
+                if is_bg:
+                    st["active_bg"] = max(0, st["active_bg"] - 1)
+                cond.notify_all()
 
 
 class CircuitOpenError(RuntimeError):

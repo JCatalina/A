@@ -2,19 +2,24 @@
 from __future__ import annotations
 
 import logging
-from typing import Optional
+import threading
+import time
+from typing import Any, Dict, Optional, Tuple
 
 from fastapi import APIRouter, Query
 from fastapi.responses import JSONResponse
 
+from core.http_client import request_priority
 from core.runtime import services
 
 logger = logging.getLogger("A-Stock-Quant-Server")
 
 router = APIRouter(tags=["report"])
 
-
 _DATE_PATTERN = r"^\d{4}-\d{2}-\d{2}$"
+_TRADING_DATES_LOCK = threading.Lock()
+_TRADING_DATES_CACHE: Dict[int, Tuple[float, Dict[str, Any]]] = {}
+_TRADING_DATES_REFRESHING: set = set()
 
 
 @router.get("/api/report/review")
@@ -47,61 +52,90 @@ def get_market_focus(date: Optional[str] = Query(None, pattern=_DATE_PATTERN, de
         return JSONResponse(status_code=500, content={"status": "error", "message": "服务内部异常，请稍后重试"})
 
 
+def _compute_trading_dates_payload(limit: int) -> Dict[str, Any]:
+    cal = services.market_report.resolve_dates()
+    all_dates = list(cal.get("trading_dates") or [])
+    recent = list(reversed(all_dates[-limit:]))
+    latest_trade = recent[0] if recent else cal.get("base")
+    yesterday_trade = recent[1] if len(recent) > 1 else cal.get("prev")
+
+    rep_arch = services.market_report.archived_dates()
+    rev_set = set(rep_arch.get("review") or [])
+    foc_set = set(rep_arch.get("focus") or [])
+    snap_set = set(rep_arch.get("snapshot") or [])
+
+    intra_arch = services.intraday_engine.archived_intraday_dates()
+    full_set = set(intra_arch.get("full") or [])
+    prev_close_set = set(intra_arch.get("prev_close") or [])
+    tl_set = set(intra_arch.get("timeline") or [])
+
+    pulse_set = set(services.volume_pulse_engine.archived_pulse_dates())
+
+    week_cn = "一二三四五六日"
+    from datetime import datetime as _dt
+    items = []
+    for idx, d in enumerate(recent):
+        try:
+            wd = "周" + week_cn[_dt.strptime(d, "%Y-%m-%d").weekday()]
+        except Exception:
+            wd = ""
+        items.append({
+            "date": d,
+            "weekday": wd,
+            "is_latest": idx == 0,
+            "is_yesterday": idx == 1,
+            "coverage": {
+                "review_archived": d in rev_set,
+                "focus_archived": d in foc_set,
+                "breadth_snapshot": d in snap_set,
+                "intraday_full": d in full_set,
+                "intraday_prev_close": d in prev_close_set,
+                "intraday_timeline": d in tl_set,
+                "pulse_archived": d in pulse_set,
+            },
+        })
+
+    return {
+        "latest": latest_trade,
+        "yesterday": yesterday_trade,
+        "base_report": cal.get("base"),
+        "dates": items,
+    }
+
+
 @router.get("/api/market/trading-dates")
 def get_trading_dates(limit: int = Query(30, ge=1, le=90, description="返回最近交易日数量")):
-    """统一全局历史交易日历与各模块存档覆盖情况"""
+    """统一全局历史交易日历与各模块存档覆盖情况（60s SWR 内存缓存，不阻塞首屏）"""
     try:
-        cal = services.market_report.resolve_dates()
-        all_dates = list(cal.get("trading_dates") or [])
-        recent = list(reversed(all_dates[-limit:]))
-        latest_trade = recent[0] if recent else cal.get("base")
-        yesterday_trade = recent[1] if len(recent) > 1 else cal.get("prev")
+        now_ts = time.time()
+        with _TRADING_DATES_LOCK:
+            hit = _TRADING_DATES_CACHE.get(limit)
+            if hit and (now_ts - hit[0]) < 60.0:
+                return {"status": "success", "data": hit[1]}
+            stale = hit[1] if hit else None
+            need_bg = stale is not None and limit not in _TRADING_DATES_REFRESHING
+            if need_bg:
+                _TRADING_DATES_REFRESHING.add(limit)
+        if stale is not None:
+            if need_bg:
+                def _bg() -> None:
+                    try:
+                        with request_priority("background"):
+                            val = _compute_trading_dates_payload(limit)
+                        with _TRADING_DATES_LOCK:
+                            _TRADING_DATES_CACHE[limit] = (time.time(), val)
+                    except Exception:
+                        pass
+                    finally:
+                        with _TRADING_DATES_LOCK:
+                            _TRADING_DATES_REFRESHING.discard(limit)
+                threading.Thread(target=_bg, daemon=True, name=f"trading-dates-swr-{limit}").start()
+            return {"status": "success", "data": stale}
 
-        rep_arch = services.market_report.archived_dates()
-        rev_set = set(rep_arch.get("review") or [])
-        foc_set = set(rep_arch.get("focus") or [])
-        snap_set = set(rep_arch.get("snapshot") or [])
-
-        intra_arch = services.intraday_engine.archived_intraday_dates()
-        full_set = set(intra_arch.get("full") or [])
-        prev_close_set = set(intra_arch.get("prev_close") or [])
-        tl_set = set(intra_arch.get("timeline") or [])
-
-        pulse_set = set(services.volume_pulse_engine.archived_pulse_dates())
-
-        week_cn = "一二三四五六日"
-        from datetime import datetime as _dt
-        items = []
-        for idx, d in enumerate(recent):
-            try:
-                wd = "周" + week_cn[_dt.strptime(d, "%Y-%m-%d").weekday()]
-            except Exception:
-                wd = ""
-            items.append({
-                "date": d,
-                "weekday": wd,
-                "is_latest": idx == 0,
-                "is_yesterday": idx == 1,
-                "coverage": {
-                    "review_archived": d in rev_set,
-                    "focus_archived": d in foc_set,
-                    "breadth_snapshot": d in snap_set,
-                    "intraday_full": d in full_set,
-                    "intraday_prev_close": d in prev_close_set,
-                    "intraday_timeline": d in tl_set,
-                    "pulse_archived": d in pulse_set,
-                },
-            })
-
-        return {
-            "status": "success",
-            "data": {
-                "latest": latest_trade,
-                "yesterday": yesterday_trade,
-                "base_report": cal.get("base"),
-                "dates": items,
-            },
-        }
+        data = _compute_trading_dates_payload(limit)
+        with _TRADING_DATES_LOCK:
+            _TRADING_DATES_CACHE[limit] = (time.time(), data)
+        return {"status": "success", "data": data}
     except Exception:
         logger.exception("trading dates failed")
         return JSONResponse(status_code=500, content={"status": "error", "message": "服务内部异常，请稍后重试"})
