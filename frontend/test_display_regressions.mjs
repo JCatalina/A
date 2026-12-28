@@ -193,8 +193,8 @@ async function main() {
     assert.ok(allCss.includes("@media (max-width: 768px)"));
 
     const shellHtml = fs.readFileSync(path.join(__dirname, "index.html"), "utf8");
-    assert.ok(shellHtml.includes('/static/styles/main.css?v=4.11.4'));
-    assert.ok(shellHtml.includes('type="module" src="/static/main.js?v=4.11.4"'));
+    assert.ok(shellHtml.includes('/static/styles/main.css?v=4.11.5'));
+    assert.ok(shellHtml.includes('type="module" src="/static/main.js?v=4.11.5"'));
     assert.ok(shellHtml.includes('id="tabAtlasView"'));
     assert.ok(shellHtml.includes('id="tabVolumeSurgeView"'));
     assert.ok(shellHtml.includes('id="globalDateBar"'));
@@ -1494,8 +1494,12 @@ async function main() {
     assert.doesNotMatch(respCss, /\.gsb-chip-price\s*\{\s*display\s*:\s*none/i, "严禁在窄屏隐藏外围/风格现价点位 .gsb-chip-price");
     assert.doesNotMatch(respCss, /\.chips-viewport\s*\{\s*display\s*:\s*none/i, "严禁在移动端强制隐藏默认勾选的筹码图 .chips-viewport");
     assert.doesNotMatch(macroCss, /(^|[\r\n])\s*\.macro-indicator-bar\s*\{\s*display\s*:\s*none/i, "严禁直接隐藏公共 .macro-indicator-bar（会误杀美股页副图/图层栏）");
+    const stockCss = fs.readFileSync(path.join(__dirname, "styles", "stock.css"), "utf8");
+    const compCss = fs.readFileSync(path.join(__dirname, "styles", "components.css"), "utf8");
     assert.match(baseCss, /\.market-ticker\s*\{[\s\S]*grid-template-columns:\s*repeat\(5,\s*minmax\(0,\s*1fr\)\)/, "桌面端 .market-ticker 应采用 5 列等宽自适应栅格");
     assert.match(respCss, /\.ticker-item:last-child:nth-child\(odd\)\s*\{[\s\S]*grid-column:\s*1\s*\/\s*-1/, "移动端 5 个指数时第 5 张应横跨整行避免半行留白");
+    assert.match(stockCss, /\.charts-master-container\.no-chips\s*\{[\s\S]*grid-template-columns:\s*1fr/, "桌面端隐藏筹码图或切分时做T时 .charts-master-container.no-chips 应撑满单列");
+    assert.match(compCss, /\.search-box-wrapper\.is-mobile-open\s+input[\s\S]*flex:\s*1/, "移动端弹出搜索框输入框应弹性撑满避免右侧留白");
 
     // 16.2 chartTheme() 启用 containLabel 防 Y 轴刻度左裁切
     assert.equal(formatMod.chartTheme().grid?.containLabel, true, "chartTheme 必须开启 containLabel 防止长数字 Y 轴裁切");

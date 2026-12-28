@@ -198,6 +198,10 @@
     box-shadow: var(--shadow-card);
 }
 
+.charts-master-container.no-chips {
+    grid-template-columns: 1fr;
+}
+
 .kline-viewport {
     width: 100%;
     height: 100%;

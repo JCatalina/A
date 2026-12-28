@@ -11,7 +11,7 @@ from typing import Dict, List, Optional, Any
 from datetime import datetime
 from core.atomic_io import atomic_write_json
 from core.cn_calendar import is_cn_trading_day, latest_completed_cn_trade_date, now_cn
-from core.http_client import CircuitOpenError, ThreadLocalHttpClient, _normalize_timeout, request_priority, throttled_request
+from core.http_client import CircuitOpenError, ThreadLocalHttpClient, _normalize_timeout, get_request_priority, request_priority, throttled_request
 from core.market_rules import get_limit_pct, normalize_a_share_code
 from core.realtime_hub import realtime_hub
 
@@ -1007,10 +1007,15 @@ class DataFetcher:
         now = time.time()
         indices: List[Dict[str, Any]] = []
         csi2000: Optional[Dict[str, Any]] = None
+        prio = get_request_priority()
+
+        def _run_with_prio(fn):
+            with request_priority(prio):
+                return fn()
 
         with ThreadPoolExecutor(max_workers=2) as pool:
-            fut_core = pool.submit(self._fetch_tencent_core_indices)
-            fut_csi = pool.submit(self._fetch_csi2000_index)
+            fut_core = pool.submit(_run_with_prio, self._fetch_tencent_core_indices)
+            fut_csi = pool.submit(_run_with_prio, self._fetch_csi2000_index)
             try:
                 indices = fut_core.result() or []
             except Exception as e:

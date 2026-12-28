@@ -8,6 +8,7 @@ services:
     environment:
       TZ: Asia/Shanghai
       APP_HOST: 0.0.0.0
+      PORT: 8000
       APP_PORT: 8000
       APP_AUTH_USER: ${APP_AUTH_USER:-lwj}
       # 生产/非回环部署必须通过环境变量或 .env 注入 APP_AUTH_PASSWORD 或 APP_AUTH_PASS_SALT（否则启动会被拒绝）

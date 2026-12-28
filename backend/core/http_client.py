@@ -590,6 +590,8 @@ class ThreadLocalHttpClient:
                                     return data
                                 if r.status_code == 429 or r.status_code >= 500:
                                     probe.mark_error(f"HTTP {r.status_code}")
+                                elif r.status_code >= 400:
+                                    probe.mark_client_error(f"HTTP {r.status_code}")
                         except Exception:
                             pass
                     logger.warning("http json fast-fail (circuit open) %s: %s", req_url[:80], e)
@@ -670,6 +672,8 @@ class ThreadLocalHttpClient:
                                     return txt
                                 if r.status_code == 429 or r.status_code >= 500:
                                     probe.mark_error(f"HTTP {r.status_code}")
+                                elif r.status_code >= 400:
+                                    probe.mark_client_error(f"HTTP {r.status_code}")
                         except Exception:
                             pass
                     logger.warning("http text fast-fail (circuit open) %s: %s", req_url[:80], e)

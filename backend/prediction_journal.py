@@ -444,6 +444,9 @@ class PredictionJournalEngine:
         self.news_engine = news_engine
         self.journal_dir = journal_dir
         self._lock = threading.RLock()
+        self._sync_lock = threading.Lock()
+        self._sync_cache: Optional[Tuple[float, Dict[str, Any]]] = None
+        self._sync_bg_running: bool = False
 
     def _path(self, target_date: str) -> str:
         return os.path.join(self.journal_dir, f"journal_{target_date}.json")
@@ -625,39 +628,52 @@ class PredictionJournalEngine:
 
     def sync_and_verify_all(self, now: Optional[datetime] = None) -> Dict[str, Any]:
         """自动验证所有已到收盘时刻的历史待核对预判, 并确保当期预判存在（前台访问 60s SWR 秒返）"""
+        sync_lock = getattr(self, "_sync_lock", None)
+        if sync_lock is None:
+            sync_lock = threading.Lock()
+            self._sync_lock = sync_lock
         if now is None:
             now_ts = time.time()
-            cached = getattr(self, "_sync_cache", None)
-            if cached and (now_ts - cached[0]) < 60.0:
-                return cached[1]
+            with sync_lock:
+                cached = getattr(self, "_sync_cache", None)
+                if cached and (now_ts - cached[0]) < 60.0:
+                    return cached[1]
             # 若磁盘已有台账记录，先毫秒返磁盘台账，后台单飞执行验证与补生成
             if os.path.isdir(self.journal_dir) and any(
                 f.startswith("journal_") and f.endswith(".json") for f in os.listdir(self.journal_dir)
             ):
-                if not getattr(self, "_sync_bg_running", False):
-                    self._sync_bg_running = True
-
+                need_bg = False
+                with sync_lock:
+                    if not getattr(self, "_sync_bg_running", False):
+                        self._sync_bg_running = True
+                        need_bg = True
+                if need_bg:
                     def _bg_sync() -> None:
                         try:
                             with request_priority("background"):
                                 res_bg = self._sync_and_verify_all_sync(now_cn())
-                            self._sync_cache = (time.time(), res_bg)
+                            with sync_lock:
+                                self._sync_cache = (time.time(), res_bg)
                             realtime_hub.publish("journal")
                         except Exception as exc:
                             logger.warning("journal bg sync failed: %s", exc)
                         finally:
-                            self._sync_bg_running = False
+                            with sync_lock:
+                                self._sync_bg_running = False
 
                     threading.Thread(target=_bg_sync, daemon=True, name="journal-swr").start()
                 if cached:
                     return cached[1]
                 snap = self.get_journal()
-                self._sync_cache = (now_ts - 55.0, snap)
+                with sync_lock:
+                    if self._sync_cache is None:
+                        self._sync_cache = (now_ts - 55.0, snap)
                 return snap
 
         res = self._sync_and_verify_all_sync(now or now_cn())
         if now is None:
-            self._sync_cache = (time.time(), res)
+            with sync_lock:
+                self._sync_cache = (time.time(), res)
             realtime_hub.publish("journal")
         return res
 

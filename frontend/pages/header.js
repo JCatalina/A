@@ -371,6 +371,10 @@ export function mountHeader() {
         }, 250);
     });
 
+    const closeMobileSearch = () => {
+        document.getElementById("headerSearchWrapper")?.classList?.remove?.("is-mobile-open");
+    };
+
     searchDropdown?.addEventListener("click", (e) => {
         const item = e.target.closest(".search-item");
         if (item) {
@@ -378,6 +382,7 @@ export function mountHeader() {
             const nm = item.dataset.name || resolveStockName(code);
             if (searchInput) searchInput.value = "";
             searchDropdown.style.display = "none";
+            closeMobileSearch();
             if (code) navigateToStock(code, { name: nm });
         }
     });
@@ -386,6 +391,7 @@ export function mountHeader() {
         const val = searchInput?.value.trim();
         if (val) {
             if (searchDropdown) searchDropdown.style.display = "none";
+            closeMobileSearch();
             navigateToStock(val);
         }
     });
@@ -395,6 +401,7 @@ export function mountHeader() {
             const val = searchInput.value.trim();
             if (val) {
                 if (searchDropdown) searchDropdown.style.display = "none";
+                closeMobileSearch();
                 navigateToStock(val);
             }
         }

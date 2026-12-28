@@ -114,6 +114,7 @@
     .chart-toolbar { flex-wrap: wrap; gap: 8px; padding: 8px 10px; }
     .period-toggle-group, .indicator-layers-group, .subchart-toggle-group { flex-wrap: wrap; gap: 6px; }
     .charts-master-container { grid-template-columns: 1fr 78px; height: 390px; }
+    .charts-master-container.no-chips { grid-template-columns: 1fr; }
     .screener-tabs { flex-wrap: wrap; }
 
     .levels-grid { grid-template-columns: 1fr; }

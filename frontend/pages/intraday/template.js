@@ -50,14 +50,14 @@ export const intradayTemplate = `
                 </div>
                 <div class="report-cards" id="intradayCompareCards"></div>
                 <div class="intraday-style-bar" id="intradayStyleBar"></div>
-                <section class="aqm-disclosure is-subtle" data-disc-key="intraday:compare_table" data-disc-default="closed">
+                <section class="aqm-disclosure is-subtle is-flush" data-disc-key="intraday:compare_table" data-disc-default="closed">
                     <div class="aqm-disc-head">
                         <button type="button" class="aqm-disc-toggle" aria-expanded="false">
                             <span class="aqm-disc-title">📋 全维度今昨指标对比明细表</span>
                             <span class="aqm-disc-caret">展开 ▾</span>
                         </button>
                     </div>
-                    <div class="aqm-disc-body is-flush">
+                    <div class="aqm-disc-body">
                         <div class="report-table-wrap aqm-table-scroll" id="intradayCompareTable"></div>
                     </div>
                 </section>

@@ -11,7 +11,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, time as dtime
-from core.cn_calendar import now_cn
+from core.cn_calendar import is_cn_trading_day, now_cn
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import requests
@@ -1048,16 +1048,15 @@ class IntradaySentimentEngine:
         target_date: Optional[str] = None,
     ) -> Dict[str, Any]:
         now_orig = now
-        now_orig = now
         is_live_call = (now_orig is None and target_date is None)
         # 实时快路径：先检查内存/磁盘 SWR 快照，绝不在 SWR 命中前同步调用 resolve_dates() 打东财网络！
         if is_live_call and not force:
             now_fast = now_cn()
             now_ts = time.time()
-            # 根据上海时间快速判定盘中/盘后 TTL（与 _phase_info 保持一致）
+            # 根据上海时间与A股交易日历快速判定盘中/盘后 TTL（与 _phase_info 保持一致）
             t_hm = now_fast.time()
             in_session_fast = (
-                now_fast.weekday() < 5
+                is_cn_trading_day(now_fast.date())
                 and (dtime(9, 25) <= t_hm <= dtime(11, 35) or dtime(12, 55) <= t_hm <= dtime(15, 5))
             )
             fast_ttl = 20.0 if in_session_fast else 180.0
